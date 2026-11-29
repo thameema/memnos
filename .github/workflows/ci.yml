@@ -283,8 +283,9 @@ jobs:
         run: PGPASSWORD=memnos_ci psql -h localhost -p 5433 -U memnos -d memnos -c "CREATE EXTENSION IF NOT EXISTS vector"
       - name: Run unit tests (including speaker-aware extraction & batch embedding parity)
         run: cargo test --lib
-      - name: Run PG16 SQL integration tests (async extraction queue, heartbeat audit, rename guard)
+      - name: Run PG16 SQL integration tests (async extraction queue, concurrency deadlock guard, heartbeat audit, rename guard)
         run: |
           cargo test --lib runtime_async_extraction_queue -- --ignored --test-threads=1 --nocapture
+          cargo test --lib runtime_sync_and_async_concurrent_writes_no_deadlock -- --ignored --test-threads=1 --nocapture
           cargo test --lib runtime_heartbeat_audit_suppression -- --ignored --test-threads=1 --nocapture
           cargo test --lib runtime_workspace_rename_blocks -- --ignored --test-threads=1 --nocapture

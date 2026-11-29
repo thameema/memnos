@@ -310,6 +310,52 @@ pub fn assistant_fact_cap() -> usize {
         .unwrap_or(6)
 }
 
+/// Normalize an extracted predicate identically to Python's `core/service.py`:
+/// `str(f.get("predicate", "")).strip().lower().replace(" ", "_")`.
+pub fn normalize_predicate(raw: &str) -> String {
+    raw.trim().to_lowercase().replace(' ', "_")
+}
+
+fn json_field_str(obj: &serde_json::Map<String, Value>, key: &str) -> String {
+    match obj.get(key) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    }
+}
+
+/// Parse and normalize the LLM's `{"facts": [...]}` payload with parity to
+/// `core/service.py:_extract` (trims all fields, normalizes predicate to snake_case lowercase,
+/// drops entries with empty statements).
+pub fn parse_extracted_facts(raw_json: &Value) -> Result<Vec<ExtractedFact>, String> {
+    let Some(facts_val) = raw_json.get("facts") else {
+        return Ok(Vec::new());
+    };
+    let arr = facts_val
+        .as_array()
+        .ok_or_else(|| "extraction facts field is not a JSON array".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let statement = json_field_str(obj, "statement").trim().to_string();
+        if statement.is_empty() {
+            continue;
+        }
+        let subject = json_field_str(obj, "subject").trim().to_string();
+        let predicate = normalize_predicate(&json_field_str(obj, "predicate"));
+        let object = json_field_str(obj, "object").trim().to_string();
+        out.push(ExtractedFact {
+            subject,
+            predicate,
+            object,
+            statement,
+        });
+    }
+    Ok(out)
+}
+
 /// Deterministic narrowing of facts extracted from an ASSISTANT turn (parity with
 /// `core/service.py:filter_assistant_facts`).
 pub fn filter_assistant_facts_with_cap(
@@ -317,9 +363,10 @@ pub fn filter_assistant_facts_with_cap(
     cap: usize,
 ) -> Vec<ExtractedFact> {
     let mut kept: Vec<(u8, usize, ExtractedFact)> = Vec::new();
-    for f in facts {
-        let pred = f.predicate.trim().to_ascii_lowercase();
-        let subj = f.subject.trim().to_ascii_lowercase();
+    for mut f in facts {
+        let pred = normalize_predicate(&f.predicate);
+        f.predicate = pred.clone();
+        let subj = f.subject.trim().to_lowercase();
         if ASSISTANT_DROP_PREDICATES.contains(&pred.as_str()) {
             continue;
         }
@@ -478,11 +525,7 @@ impl Extractor {
             .ok_or_else(|| "extraction response missing choices[0].message.content".to_string())?;
         let raw_json: Value = serde_json::from_str(content)
             .map_err(|e| format!("extraction content invalid JSON: {}", e))?;
-        let parsed: Vec<ExtractedFact> = match raw_json.get("facts") {
-            Some(f) => serde_json::from_value(f.clone())
-                .map_err(|e| format!("extraction facts array invalid: {}", e))?,
-            None => Vec::new(),
-        };
+        let parsed = parse_extracted_facts(&raw_json)?;
         Ok((parsed, tin, tout))
     }
 
@@ -602,5 +645,34 @@ mod tests {
         assert!(has_hard_identifier("Merged as a1b2c3d."));
         assert!(!has_hard_identifier("Merged as deadbeef."));
         assert!(!has_hard_identifier("Merged as 1234567."));
+    }
+
+    #[test]
+    fn parse_and_filter_normalize_predicates_like_python() {
+        let payload = json!({
+            "facts": [
+                {"subject": "  AcmeApp  ", "predicate": "  Deployed Version ", "object": " v0.2.6 ", "statement": "  AcmeApp deployed v0.2.6.  "},
+                {"subject": "agent", "predicate": "Did Activity", "object": "ran tests", "statement": "The agent ran the test suite."},
+                {"subject": "payments-sync", "predicate": "Is Blocked By", "object": "ticket #42", "statement": "payments-sync is blocked by ticket #42."},
+                {"subject": "ignored", "predicate": "Uses", "object": null, "statement": "   "}
+            ]
+        });
+        let parsed = parse_extracted_facts(&payload).unwrap();
+        assert_eq!(parsed.len(), 3, "empty statement must be skipped");
+        assert_eq!(parsed[0].subject, "AcmeApp");
+        assert_eq!(parsed[0].predicate, "deployed_version");
+        assert_eq!(parsed[0].object, "v0.2.6");
+        assert_eq!(parsed[0].statement, "AcmeApp deployed v0.2.6.");
+        assert_eq!(parsed[1].predicate, "did_activity");
+        assert_eq!(parsed[2].predicate, "is_blocked_by");
+
+        // Also verify filter_assistant_facts normalizes raw un-normalized inputs directly
+        let raw_asst = vec![
+            f("agent", "Did Activity", "ran tests", "The agent ran tests on PR #99."),
+            f("flaky test", "Root Cause", "stale lock", "Root cause was a stale lock."),
+        ];
+        let kept = filter_assistant_facts_with_cap(raw_asst, 6);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].predicate, "root_cause");
     }
 }
