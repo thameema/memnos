@@ -742,8 +742,7 @@ pub fn dispatch_tool_call(ctx: &McpContext, name: &str, args: &Value) -> Result<
             match ctx.post("/remember", &body, 30) {
                 Ok(out) => {
                     let _ = offline_queue::drain(&config_dir(), &ctx.url, &ctx.token, 5);
-                    let tid = out.get("turn_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                    Ok(format!("remembered in '{}' (turn {})", ns, tid))
+                    Ok(format_remember_reply("remembered", &ns, &out))
                 }
                 Err(e) => {
                     if e.starts_with("transport error") {
@@ -776,11 +775,7 @@ pub fn dispatch_tool_call(ctx: &McpContext, name: &str, args: &Value) -> Result<
                 body["code_anchors"] = serde_json::to_value(anchors).unwrap_or(json!([]));
             }
             match ctx.post("/remember", &body, 30) {
-                Ok(out) => Ok(format!(
-                    "recorded fix in '{}' (turn {})",
-                    ns,
-                    out.get("turn_id").and_then(|v| v.as_i64()).unwrap_or(0)
-                )),
+                Ok(out) => Ok(format_remember_reply("recorded fix", &ns, &out)),
                 Err(e) => Ok(format!("(memnos record_fix: {})", e)),
             }
         }
@@ -1350,4 +1345,60 @@ pub fn run_stdio(ns_override: Option<String>) -> i32 {
         }
     }
     0
+}
+
+fn format_remember_reply(verb: &str, ns: &str, out: &Value) -> String {
+    let tid = out.get("turn_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    if let Some(err) = out
+        .get("facts_error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if out.get("extraction").and_then(|v| v.as_str()) == Some("queued_retry") {
+            return format!(
+                "{} in '{}' (turn {}; WARNING: sync fact write failed: {}; queued for background retry)",
+                verb, ns, tid, err
+            );
+        }
+        return format!(
+            "{} in '{}' (turn {}; WARNING: fact write failed: {})",
+            verb, ns, tid, err
+        );
+    }
+    format!("{} in '{}' (turn {})", verb, ns, tid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_remember_reply_surfaces_facts_error_and_retry_state() {
+        let ok = json!({"ok": true, "turn_id": 42, "facts_written": 3});
+        assert_eq!(
+            format_remember_reply("remembered", "proj:demo", &ok),
+            "remembered in 'proj:demo' (turn 42)"
+        );
+
+        let err_queued = json!({
+            "ok": true,
+            "turn_id": 43,
+            "facts_written": 0,
+            "facts_error": "deadlock detected",
+            "extraction": "queued_retry"
+        });
+        let s1 = format_remember_reply("remembered", "proj:demo", &err_queued);
+        assert!(s1.contains("WARNING: sync fact write failed: deadlock detected"));
+        assert!(s1.contains("queued for background retry"));
+
+        let err_plain = json!({
+            "ok": true,
+            "turn_id": 44,
+            "facts_written": 0,
+            "facts_error": "connection reset"
+        });
+        let s2 = format_remember_reply("recorded fix", "proj:demo", &err_plain);
+        assert!(s2.contains("recorded fix in 'proj:demo' (turn 44; WARNING: fact write failed: connection reset)"));
+    }
 }

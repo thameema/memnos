@@ -257,3 +257,35 @@ jobs:
           curl -sf http://127.0.0.1:8900/healthz
           memnos status
           memnos stop
+
+  engine-tests:
+    name: Engine unit + PG16 queue/SQL suite
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: memnos
+          POSTGRES_PASSWORD: memnos_ci
+          POSTGRES_DB: memnos
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U memnos -d memnos"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      MEMNOS_TEST_DSN: postgresql://memnos:memnos_ci@localhost:5433/memnos
+      MEMNOS_RERANK: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Enable pgvector
+        run: PGPASSWORD=memnos_ci psql -h localhost -p 5433 -U memnos -d memnos -c "CREATE EXTENSION IF NOT EXISTS vector"
+      - name: Run unit tests (including speaker-aware extraction & batch embedding parity)
+        run: cargo test --lib
+      - name: Run PG16 SQL integration tests (async extraction queue, concurrency deadlock guard, heartbeat audit, rename guard)
+        run: |
+          cargo test --lib runtime_async_extraction_queue -- --ignored --test-threads=1 --nocapture
+          cargo test --lib runtime_sync_and_async_concurrent_writes_no_deadlock -- --ignored --test-threads=1 --nocapture
+          cargo test --lib runtime_heartbeat_audit_suppression -- --ignored --test-threads=1 --nocapture
+          cargo test --lib runtime_workspace_rename_blocks -- --ignored --test-threads=1 --nocapture

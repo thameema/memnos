@@ -13,7 +13,10 @@
 use crate::code_anchors;
 use crate::control::Control;
 use crate::embed::{canonical_embed_family, vlit, Embedder};
-use crate::extract::{estimate_cost_usd, extract_developer_signals, ExtractedFact, Extractor};
+use crate::extract::{
+    estimate_cost_usd, extract_developer_signals, filter_assistant_facts, is_assistant_speaker,
+    normalize_predicate, ExtractProfile, ExtractedFact, Extractor,
+};
 use crate::predicates::supersedable;
 use crate::redact::redact;
 use crate::temporal;
@@ -203,6 +206,8 @@ CREATE TABLE IF NOT EXISTS @S@.extraction_queue(
   max_attempts int NOT NULL DEFAULT 5,
   next_retry_at timestamptz NOT NULL DEFAULT now(),
   claimed_at timestamptz,
+  lease_until timestamptz,
+  worker_id text,
   completed_at timestamptz,
   last_error text,
   facts_written int NOT NULL DEFAULT 0,
@@ -210,6 +215,8 @@ CREATE TABLE IF NOT EXISTS @S@.extraction_queue(
   principal_id bigint,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE @S@.extraction_queue ADD COLUMN IF NOT EXISTS lease_until timestamptz;
+ALTER TABLE @S@.extraction_queue ADD COLUMN IF NOT EXISTS worker_id text;
 CREATE INDEX IF NOT EXISTS ext_q_ready ON @S@.extraction_queue (status, next_retry_at, id) WHERE status IN ('pending', 'processing');
 CREATE INDEX IF NOT EXISTS ext_q_ns ON @S@.extraction_queue (namespace, status);
 "#;
@@ -774,6 +781,14 @@ pub struct ExtractionBatchStats {
     pub superseded: usize,
 }
 
+pub fn extraction_lease_secs() -> i64 {
+    std::env::var("MEMNOS_EXTRACT_LEASE_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(120)
+        .clamp(10, 3600)
+}
+
 pub struct BrainStore {
     pool: Pool,
     schema: String,
@@ -784,6 +799,7 @@ pub struct BrainStore {
     explain: Mutex<VecDeque<Value>>,
     repo_root: Option<PathBuf>,
     extract_notify: Arc<Notify>,
+    worker_id: String,
 }
 
 impl BrainStore {
@@ -797,6 +813,9 @@ impl BrainStore {
         let schema = schema.unwrap_or("tenant_memnos").to_string();
         check_ident(&schema)?;
         let dim = embedder.dim;
+        let mut rnd = [0u8; 6];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
+        let worker_id = format!("w-{}-{}", std::process::id(), hex::encode(rnd));
         Ok(Self {
             pool,
             schema,
@@ -806,7 +825,12 @@ impl BrainStore {
             explain: Mutex::new(VecDeque::new()),
             repo_root: std::env::var("MEMNOS_REPO_ROOT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
             extract_notify: Arc::new(Notify::new()),
+            worker_id,
         })
+    }
+
+    pub fn worker_id(&self) -> &str {
+        &self.worker_id
     }
 
     pub fn extract_notify(&self) -> Arc<Notify> {
@@ -1278,33 +1302,64 @@ impl BrainStore {
         }
     }
 
-    /// LLM/regex fact extraction (no DB held): model facts when an extractor is configured, plus
-    /// deterministic developer signals (PR refs, SHAs, versions); de-duplicated by statement.
+    /// Speaker-aware LLM/regex fact extraction (no DB held):
+    /// - `memory_type == Some("constraint")` bypasses extraction completely (guardrails are stored verbatim).
+    /// - `speaker == Some("assistant")` uses the narrow `DeveloperAssistant` profile + deterministic
+    ///   `filter_assistant_facts` allowlist & `MEMNOS_ASSISTANT_FACT_CAP` (default 6).
+    /// - All other speakers (`user`, `file`, `None`) use the `Developer` profile with no assistant filter.
     /// Propagates LLM transport/HTTP/parse errors so durable queue workers can retry.
     async fn extract_with_usage(
         &self,
         text: &str,
         observed: DateTime<Utc>,
+        speaker: Option<&str>,
+        memory_type: Option<&str>,
     ) -> Result<(Vec<ExtractedFact>, u32, u32), String> {
+        if memory_type == Some("constraint") {
+            return Ok((vec![], 0, 0));
+        }
         let date = observed.format("%Y-%m-%d").to_string();
+        let assistant = is_assistant_speaker(speaker);
         let (mut out, tin, tout) = if self.extractor.enabled() {
-            self.extractor.try_extract_facts(text, &date).await?
+            let profile = if assistant {
+                ExtractProfile::DeveloperAssistant
+            } else {
+                ExtractProfile::Developer
+            };
+            self.extractor
+                .try_extract_facts_with_profile(text, &date, profile)
+                .await?
         } else {
             (vec![], 0, 0)
         };
         out.extend(extract_developer_signals(text));
         let mut seen = HashSet::new();
         out.retain(|f| !f.statement.trim().is_empty() && seen.insert(f.statement.trim().to_lowercase()));
+        if assistant {
+            out = filter_assistant_facts(out);
+        }
         Ok((out, tin, tout))
     }
 
-    async fn extract(&self, text: &str, observed: DateTime<Utc>) -> Vec<ExtractedFact> {
-        match self.extract_with_usage(text, observed).await {
+    async fn extract(
+        &self,
+        text: &str,
+        observed: DateTime<Utc>,
+        speaker: Option<&str>,
+        memory_type: Option<&str>,
+    ) -> Vec<ExtractedFact> {
+        if memory_type == Some("constraint") {
+            return vec![];
+        }
+        match self.extract_with_usage(text, observed, speaker, memory_type).await {
             Ok((facts, _, _)) => facts,
             Err(_) => {
                 let mut out = extract_developer_signals(text);
                 let mut seen = HashSet::new();
                 out.retain(|f| !f.statement.trim().is_empty() && seen.insert(f.statement.trim().to_lowercase()));
+                if is_assistant_speaker(speaker) {
+                    out = filter_assistant_facts(out);
+                }
                 out
             }
         }
@@ -1337,7 +1392,8 @@ impl BrainStore {
             ents: Vec<(String, bool, usize)>,
         }
         let mut plans = Vec::with_capacity(facts.len());
-        for f in facts {
+        for mut f in facts {
+            f.predicate = normalize_predicate(&f.predicate);
             let stmt_idx = intern(&f.statement);
             let mut ents = Vec::new();
             if let Some(subj) = nonempty(&f.subject, 100) {
@@ -1480,9 +1536,16 @@ impl BrainStore {
         let (facts, ext_tin, ext_tout) = if async_extract || !should_extract {
             (vec![], 0u32, 0u32)
         } else {
-            match self.extract_with_usage(&clean, observed).await {
+            match self
+                .extract_with_usage(&clean, observed, speaker, memory_type)
+                .await
+            {
                 Ok(x) => x,
-                Err(_) => (self.extract(&clean, observed).await, 0, 0),
+                Err(_) => (
+                    self.extract(&clean, observed, speaker, memory_type).await,
+                    0,
+                    0,
+                ),
             }
         };
         let (prepared, facts_emb_toks) = if facts.is_empty() {
@@ -1571,22 +1634,91 @@ impl BrainStore {
         let spk: Option<String> = speaker.map(|x| x.chars().take(40).collect());
         let (mut ids, mut superseded, mut restated) = (Vec::new(), 0usize, 0usize);
         let mut facts_error: Option<String> = None;
-        for pf in &prepared {
-            match self.write_fact(&mut c, namespace, pf, observed, turn_id, memory_type, spk.as_deref(), author, &anchors_json).await {
-                Ok((Some(id), n)) => {
-                    ids.push(id);
-                    superseded += n;
+        let mut queued_retry = false;
+        if !prepared.is_empty() {
+            match c.transaction().await.map_err(de) {
+                Ok(tx) => {
+                    // Serialize whole-turn fact commits per namespace (seed=1, distinct from
+                    // per-fact seed=0 locks inside supersede_predicate) so concurrent multi-fact
+                    // turns with overlapping subjects/entities cannot deadlock.
+                    let mut tx_ok = match tx
+                        .execute(
+                            "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 1))",
+                            &[&namespace],
+                        )
+                        .await
+                        .map_err(de)
+                    {
+                        Ok(_) => true,
+                        Err(e) => {
+                            facts_error = Some(e);
+                            false
+                        }
+                    };
+                    if tx_ok {
+                        for pf in &prepared {
+                            match self
+                                .write_fact_on(
+                                    &*tx,
+                                    namespace,
+                                    pf,
+                                    observed,
+                                    turn_id,
+                                    memory_type,
+                                    spk.as_deref(),
+                                    author,
+                                    &anchors_json,
+                                )
+                                .await
+                            {
+                                Ok((Some(id), n)) => {
+                                    ids.push(id);
+                                    superseded += n;
+                                }
+                                Ok((None, _)) => restated += 1,
+                                Err(e) => {
+                                    facts_error = Some(e);
+                                    tx_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if tx_ok {
+                        if let Err(e) = tx.commit().await.map_err(de) {
+                            facts_error = Some(e);
+                            ids.clear();
+                            superseded = 0;
+                            restated = 0;
+                        }
+                    } else {
+                        ids.clear();
+                        superseded = 0;
+                        restated = 0;
+                    }
                 }
-                Ok((None, _)) => restated += 1,
-                // The turn is already committed: report the failure but return Ok so a retrying
-                // caller does not insert the turn a second time.
                 Err(e) => {
                     facts_error = Some(e);
-                    break;
                 }
             }
         }
+        if facts_error.is_some() && should_extract {
+            let q_sql = format!(
+                "INSERT INTO {}.extraction_queue(turn_id, namespace, principal_id) \
+                 VALUES($1, $2, $3) ON CONFLICT (turn_id) DO NOTHING",
+                self.schema
+            );
+            if c.execute(q_sql.as_str(), &[&turn_id, &namespace, &principal_id])
+                .await
+                .is_ok()
+            {
+                queued_retry = true;
+            }
+        }
         drop(c);
+        if queued_retry {
+            self.extract_notify.notify_one();
+        }
         let total_emb_toks = turn_emb_toks.saturating_add(facts_emb_toks);
         let emb_model = self.embedder.model_name();
         let emb_cost = estimate_cost_usd(&emb_model, total_emb_toks, 0);
@@ -1627,6 +1759,9 @@ impl BrainStore {
         });
         if let Some(e) = facts_error {
             out["facts_error"] = json!(e);
+            if queued_retry {
+                out["extraction"] = json!("queued_retry");
+            }
         }
         if let Some(s) = &cs {
             out["constraint_subject"] = json!(s);
@@ -1640,51 +1775,84 @@ impl BrainStore {
 
     // --- durable async extraction queue & backlog ------------------------------------------
 
-    /// Reset `processing` rows left behind by a crash or restart back to `pending`.
-    /// Pass `stale_after_secs = 0` on server startup for immediate recovery.
-    pub async fn requeue_stale_extractions(&self, stale_after_secs: i64) -> Result<u64, String> {
+    /// Requeue `processing` rows whose worker lease (`lease_until`) has expired.
+    /// Legacy rows without `lease_until` fall back to `claimed_at <= now() - fallback_secs`.
+    /// Never steals an actively leased job during a zero-downtime reload or multi-server run.
+    pub async fn requeue_stale_extractions(&self, fallback_secs: i64) -> Result<u64, String> {
         let c = self.conn().await?;
-        let secs = stale_after_secs.max(0) as f64;
+        let secs = fallback_secs.max(1) as f64;
         let sql = format!(
             "UPDATE {}.extraction_queue \
              SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END, \
                  next_retry_at = now(), \
-                 last_error = COALESCE(last_error, 'requeued after restart/stale lease'), \
+                 lease_until = NULL, \
+                 worker_id = NULL, \
+                 last_error = COALESCE(last_error, 'requeued after expired worker lease'), \
                  updated_at = now() \
              WHERE status = 'processing' \
-               AND (claimed_at IS NULL OR claimed_at <= now() - ($1::float8 * interval '1 second'))",
+               AND ( \
+                 (lease_until IS NOT NULL AND lease_until <= now()) \
+                 OR (lease_until IS NULL AND (claimed_at IS NULL OR claimed_at <= now() - ($1::float8 * interval '1 second'))) \
+               )",
             self.schema
         );
         c.execute(sql.as_str(), &[&secs]).await.map_err(de)
     }
 
     /// Claim and process up to `limit` ready jobs from `{schema}.extraction_queue`.
-    /// Never holds a DB connection across LLM or embedding calls; retries transient errors with
-    /// exponential backoff up to `max_attempts`.
+    /// - Claims ONE job at a time with `FOR UPDATE SKIP LOCKED`, stamping `worker_id` and a fresh
+    ///   `lease_until` right as that job begins (so unstarted jobs never sit with ticking leases
+    ///   behind slow earlier jobs, and sibling workers can drain in parallel).
+    /// - Renews `lease_until` periodically while LLM + embedding work runs so long jobs (>120s)
+    ///   stay owned while the worker is alive, while crashed workers expire after `lease_secs`.
+    /// - Never holds a DB connection across LLM or embedding calls.
+    /// - Serializes per-namespace commits with `pg_advisory_xact_lock(hashtextextended(ns, 1))`,
+    ///   verifies lease ownership with `FOR UPDATE`, writes ALL facts for the turn AND marks the
+    ///   queue row `done` inside ONE Postgres transaction (all-or-nothing).
+    /// - Retries transient errors with exponential backoff up to `max_attempts`.
     pub async fn process_extraction_batch(&self, limit: i64) -> Result<ExtractionBatchStats, String> {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         let lim = limit.clamp(1, 64);
-        let claimed_rows = {
-            let c = self.conn().await?;
-            let sql = format!(
-                "UPDATE {s}.extraction_queue \
-                 SET status = 'processing', claimed_at = now(), updated_at = now(), attempts = attempts + 1 \
-                 WHERE id IN ( \
-                   SELECT id FROM {s}.extraction_queue \
-                   WHERE status = 'pending' AND next_retry_at <= now() \
-                   ORDER BY id ASC LIMIT $1 FOR UPDATE SKIP LOCKED \
-                 ) \
-                 RETURNING id, turn_id, namespace, attempts, max_attempts, principal_id",
-                s = self.schema
-            );
-            c.query(sql.as_str(), &[&lim]).await.map_err(de)?
-        };
+        let lease_secs_i64 = extraction_lease_secs();
+        let lease_secs = lease_secs_i64 as f64;
+        let renew_every = std::time::Duration::from_secs(((lease_secs_i64 / 2).max(5)) as u64);
+        let wid = self.worker_id.clone();
+        let mut stats = ExtractionBatchStats::default();
 
-        let mut stats = ExtractionBatchStats {
-            claimed: claimed_rows.len(),
-            ..Default::default()
-        };
+        for _ in 0..lim {
+            let job = {
+                let c = self.conn().await?;
+                let sql = format!(
+                    "UPDATE {s}.extraction_queue \
+                     SET status = 'processing', \
+                         claimed_at = now(), \
+                         lease_until = now() + ($1::float8 * interval '1 second'), \
+                         worker_id = $2, \
+                         updated_at = now(), \
+                         attempts = attempts + 1 \
+                     WHERE id = ( \
+                       SELECT id FROM {s}.extraction_queue \
+                       WHERE status = 'pending' AND next_retry_at <= now() \
+                       ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED \
+                     ) \
+                     RETURNING id, turn_id, namespace, attempts, max_attempts, principal_id",
+                    s = self.schema
+                );
+                c.query_opt(sql.as_str(), &[&lease_secs, &wid])
+                    .await
+                    .map_err(de)?
+            };
+            let Some(job) = job else {
+                break;
+            };
+            stats.claimed += 1;
 
-        for job in claimed_rows {
             let qid: i64 = job.get("id");
             let turn_id: i64 = job.get("turn_id");
             let ns: String = job.get("namespace");
@@ -1707,10 +1875,12 @@ impl BrainStore {
                 // Raw turn was deleted after enqueueing; mark done cleanly.
                 let c = self.conn().await?;
                 let sql = format!(
-                    "UPDATE {}.extraction_queue SET status='done', completed_at=now(), updated_at=now(), last_error=NULL WHERE id=$1",
+                    "UPDATE {}.extraction_queue \
+                     SET status='done', completed_at=now(), lease_until=NULL, updated_at=now(), last_error=NULL \
+                     WHERE id=$1 AND status='processing' AND worker_id=$2",
                     self.schema
                 );
-                let _ = c.execute(sql.as_str(), &[&qid]).await;
+                let _ = c.execute(sql.as_str(), &[&qid, &wid]).await;
                 stats.succeeded += 1;
                 continue;
             };
@@ -1719,10 +1889,12 @@ impl BrainStore {
             if memory_type.as_deref() == Some("constraint") {
                 let c = self.conn().await?;
                 let sql = format!(
-                    "UPDATE {}.extraction_queue SET status='done', completed_at=now(), updated_at=now(), last_error=NULL WHERE id=$1",
+                    "UPDATE {}.extraction_queue \
+                     SET status='done', completed_at=now(), lease_until=NULL, updated_at=now(), last_error=NULL \
+                     WHERE id=$1 AND status='processing' AND worker_id=$2",
                     self.schema
                 );
-                let _ = c.execute(sql.as_str(), &[&qid]).await;
+                let _ = c.execute(sql.as_str(), &[&qid, &wid]).await;
                 stats.succeeded += 1;
                 continue;
             }
@@ -1733,108 +1905,163 @@ impl BrainStore {
             let author: Option<String> = tr.get("author_principal");
             let anchors_json: Option<String> = tr.get("code_anchors_text");
 
-            // Network/CPU extraction + batched embeddings happen with NO DB connection held.
-            let step_res: Result<(usize, usize), String> = async {
-                let (facts, ext_tin, ext_tout) = self.extract_with_usage(&text, observed).await?;
+            // Network/CPU extraction + batched embeddings happen with NO DB connection held,
+            // while a lightweight lease heartbeat keeps `lease_until` fresh during slow LLM calls.
+            let step_res: Result<(bool, usize, usize, u32, u32, u32), String> = async {
+                let renew_guard = {
+                    let pool = self.pool.clone();
+                    let schema = self.schema.clone();
+                    let wid_hb = wid.clone();
+                    AbortOnDrop(tokio::spawn(async move {
+                        let sql = format!(
+                            "UPDATE {}.extraction_queue \
+                             SET lease_until = now() + ($3::float8 * interval '1 second'), \
+                                 updated_at = now() \
+                             WHERE id = $1 AND status = 'processing' AND worker_id = $2",
+                            schema
+                        );
+                        loop {
+                            tokio::time::sleep(renew_every).await;
+                            let Ok(c) = pool.get().await else { continue };
+                            match c.execute(sql.as_str(), &[&qid, &wid_hb, &lease_secs]).await {
+                                Ok(0) => break,
+                                Ok(_) | Err(_) => {}
+                            }
+                        }
+                    }))
+                };
+                let (facts, ext_tin, ext_tout) = self
+                    .extract_with_usage(&text, observed, speaker.as_deref(), memory_type.as_deref())
+                    .await?;
                 let (prepared, facts_emb_toks) = if facts.is_empty() {
                     (vec![], 0u32)
                 } else {
                     self.prepare_facts_with_usage(facts).await?
                 };
+                // Stop lease heartbeat before opening commit tx so it cannot contend on the queue row.
+                drop(renew_guard);
                 let spk: Option<String> = speaker.as_deref().map(|x| x.chars().take(40).collect());
+
+                // Atomic single-transaction commit:
+                // 1) Acquire namespace advisory xact lock (seed=1) first to stay strictly acyclic
+                //    with sync remember_ex commits and per-fact seed=0 locks inside write_fact_on.
+                // 2) Verify lease ownership with FOR UPDATE.
+                // 3) Write ALL facts for this turn (all-or-nothing) and mark the queue row `done`.
+                let mut c = self.conn().await?;
+                let tx = c.transaction().await.map_err(de)?;
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 1))",
+                    &[&ns],
+                )
+                .await
+                .map_err(de)?;
+                let lock_sql = format!(
+                    "SELECT status, worker_id FROM {}.extraction_queue WHERE id=$1 FOR UPDATE",
+                    self.schema
+                );
+                let qrow = tx.query_opt(lock_sql.as_str(), &[&qid]).await.map_err(de)?;
+                let still_owner = qrow.as_ref().map_or(false, |r| {
+                    r.get::<_, String>("status") == "processing"
+                        && r.get::<_, Option<String>>("worker_id").as_deref() == Some(wid.as_str())
+                });
+                if !still_owner {
+                    // Lease expired and another worker reclaimed/completed this job — abort cleanly.
+                    drop(tx);
+                    return Ok((false, 0, 0, ext_tin, ext_tout, facts_emb_toks));
+                }
+
                 let (mut written, mut superseded) = (0usize, 0usize);
                 if !prepared.is_empty() {
-                    let mut c = self.conn().await?;
-                    // Idempotency guard for retries: skip any statement already extracted from
-                    // this exact `turn_id` so partial failures + retries never duplicate facts
-                    // or inflate restatement counts.
-                    let existing_rows = c
-                        .query(
+                    // Defensive check: if facts already exist for this exact turn_id (e.g.
+                    // manual re-enqueue), skip writing duplicates.
+                    let existing_cnt: i64 = tx
+                        .query_one(
                             &format!(
-                                "SELECT lower(trim(statement)) AS st FROM {}.semantic \
+                                "SELECT count(*)::bigint FROM {}.semantic \
                                  WHERE namespace=$1 AND source_turn_ids @> ARRAY[$2::bigint]",
                                 self.schema
                             ),
                             &[&ns, &turn_id],
                         )
                         .await
-                        .map_err(de)?;
-                    let already_for_turn: HashSet<String> = existing_rows
-                        .into_iter()
-                        .map(|r| r.get::<_, String>("st"))
-                        .collect();
-                    for pf in &prepared {
-                        if already_for_turn.contains(&pf.f.statement.trim().to_lowercase()) {
-                            continue;
-                        }
-                        match self
-                            .write_fact(
-                                &mut c,
-                                &ns,
-                                pf,
-                                observed,
-                                turn_id,
-                                memory_type.as_deref(),
-                                spk.as_deref(),
-                                author.as_deref(),
-                                &anchors_json,
-                            )
-                            .await?
-                        {
-                            (Some(_), n) => {
-                                written += 1;
-                                superseded += n;
+                        .map_err(de)?
+                        .get(0);
+                    if existing_cnt == 0 {
+                        for pf in &prepared {
+                            match self
+                                .write_fact_on(
+                                    &*tx,
+                                    &ns,
+                                    pf,
+                                    observed,
+                                    turn_id,
+                                    memory_type.as_deref(),
+                                    spk.as_deref(),
+                                    author.as_deref(),
+                                    &anchors_json,
+                                )
+                                .await?
+                            {
+                                (Some(_), n) => {
+                                    written += 1;
+                                    superseded += n;
+                                }
+                                (None, _) => {}
                             }
-                            (None, _) => {}
                         }
                     }
                 }
-                let emb_model = self.embedder.model_name();
-                let emb_cost = estimate_cost_usd(&emb_model, facts_emb_toks, 0);
-                if ext_tin > 0 || ext_tout > 0 {
-                    let ext_cost = estimate_cost_usd(&self.extractor.model, ext_tin, ext_tout);
-                    self.record_usage_best_effort(
-                        principal_id,
-                        &ns,
-                        "remember",
-                        &self.extractor.model,
-                        ext_tin,
-                        ext_tout,
-                        ext_cost + emb_cost,
-                    )
-                    .await;
-                } else if facts_emb_toks > 0 {
-                    self.record_usage_best_effort(
-                        principal_id,
-                        &ns,
-                        "remember",
-                        &emb_model,
-                        facts_emb_toks,
-                        0,
-                        emb_cost,
-                    )
-                    .await;
-                }
-                Ok((written, superseded))
+                let done_sql = format!(
+                    "UPDATE {}.extraction_queue \
+                     SET status='done', completed_at=now(), lease_until=NULL, updated_at=now(), \
+                         last_error=NULL, facts_written=$2, superseded=$3 \
+                     WHERE id=$1 AND status='processing' AND worker_id=$4",
+                    self.schema
+                );
+                tx.execute(
+                    done_sql.as_str(),
+                    &[&qid, &(written as i32), &(superseded as i32), &wid],
+                )
+                .await
+                .map_err(de)?;
+                tx.commit().await.map_err(de)?;
+                Ok((true, written, superseded, ext_tin, ext_tout, facts_emb_toks))
             }
             .await;
 
             match step_res {
-                Ok((written, superseded)) => {
-                    let c = self.conn().await?;
-                    let sql = format!(
-                        "UPDATE {}.extraction_queue \
-                         SET status='done', completed_at=now(), updated_at=now(), last_error=NULL, \
-                             facts_written=$2, superseded=$3 \
-                         WHERE id=$1",
-                        self.schema
-                    );
-                    c.execute(sql.as_str(), &[&qid, &(written as i32), &(superseded as i32)])
-                        .await
-                        .map_err(de)?;
-                    stats.succeeded += 1;
-                    stats.facts_written += written;
-                    stats.superseded += superseded;
+                Ok((committed, written, superseded, ext_tin, ext_tout, facts_emb_toks)) => {
+                    let emb_model = self.embedder.model_name();
+                    let emb_cost = estimate_cost_usd(&emb_model, facts_emb_toks, 0);
+                    if ext_tin > 0 || ext_tout > 0 {
+                        let ext_cost = estimate_cost_usd(&self.extractor.model, ext_tin, ext_tout);
+                        self.record_usage_best_effort(
+                            principal_id,
+                            &ns,
+                            "remember",
+                            &self.extractor.model,
+                            ext_tin,
+                            ext_tout,
+                            ext_cost + emb_cost,
+                        )
+                        .await;
+                    } else if facts_emb_toks > 0 {
+                        self.record_usage_best_effort(
+                            principal_id,
+                            &ns,
+                            "remember",
+                            &emb_model,
+                            facts_emb_toks,
+                            0,
+                            emb_cost,
+                        )
+                        .await;
+                    }
+                    if committed {
+                        stats.succeeded += 1;
+                        stats.facts_written += written;
+                        stats.superseded += superseded;
+                    }
                 }
                 Err(err) => {
                     let err_clamped: String = err.chars().take(1000).collect();
@@ -1842,30 +2069,36 @@ impl BrainStore {
                     if attempts >= max_attempts {
                         let sql = format!(
                             "UPDATE {}.extraction_queue \
-                             SET status='failed', last_error=$2, updated_at=now() \
-                             WHERE id=$1",
+                             SET status='failed', lease_until=NULL, last_error=$2, updated_at=now() \
+                             WHERE id=$1 AND status='processing' AND worker_id=$3",
                             self.schema
                         );
-                        let _ = c.execute(sql.as_str(), &[&qid, &err_clamped]).await;
-                        eprintln!(
-                            "[memnos] extraction job #{} (turn_id={}, ns={}) failed permanently after {}/{} attempts: {}",
-                            qid, turn_id, ns, attempts, max_attempts, err_clamped
-                        );
-                        stats.failed += 1;
+                        let n = c.execute(sql.as_str(), &[&qid, &err_clamped, &wid]).await.unwrap_or(0);
+                        if n > 0 {
+                            eprintln!(
+                                "[memnos] extraction job #{} (turn_id={}, ns={}) failed permanently after {}/{} attempts: {}",
+                                qid, turn_id, ns, attempts, max_attempts, err_clamped
+                            );
+                            stats.failed += 1;
+                        }
                     } else {
                         let shift = (attempts - 1).clamp(0, 8) as u32;
                         let backoff_secs = (30i64.saturating_mul(1i64 << shift)).min(3600) as f64;
                         let sql = format!(
                             "UPDATE {}.extraction_queue \
-                             SET status='pending', next_retry_at=now() + ($2::float8 * interval '1 second'), \
+                             SET status='pending', lease_until=NULL, worker_id=NULL, \
+                                 next_retry_at=now() + ($2::float8 * interval '1 second'), \
                                  last_error=$3, updated_at=now() \
-                             WHERE id=$1",
+                             WHERE id=$1 AND status='processing' AND worker_id=$4",
                             self.schema
                         );
-                        let _ = c
-                            .execute(sql.as_str(), &[&qid, &backoff_secs, &err_clamped])
-                            .await;
-                        stats.retried += 1;
+                        let n = c
+                            .execute(sql.as_str(), &[&qid, &backoff_secs, &err_clamped, &wid])
+                            .await
+                            .unwrap_or(0);
+                        if n > 0 {
+                            stats.retried += 1;
+                        }
                     }
                 }
             }
@@ -2132,10 +2365,6 @@ impl BrainStore {
         }
     }
 
-    async fn insert_semantic(&self, c: &Client, n: &NewSem<'_>) -> Result<i64, String> {
-        self.insert_semantic_g(c, n).await
-    }
-
     async fn insert_semantic_g<C: GenericClient>(&self, c: &C, n: &NewSem<'_>) -> Result<i64, String> {
         let src: Option<Vec<i64>> = if n.src_turns.is_empty() { None } else { Some(n.src_turns.clone()) };
         let sql = format!(
@@ -2155,12 +2384,13 @@ impl BrainStore {
         Ok(row.get(0))
     }
 
-    /// Write ONE extracted fact. Returns `(Some(new_id), superseded)` or `(None, 0)` when the fact
-    /// was a near-duplicate restatement that only reinforced an existing live fact.
+    /// Write ONE extracted fact inside an existing caller-managed transaction/client.
+    /// Returns `(Some(new_id), superseded)` or `(None, 0)` when the fact was a near-duplicate
+    /// restatement that only reinforced an existing live fact.
     #[allow(clippy::too_many_arguments)]
-    async fn write_fact(
+    async fn write_fact_on<C: GenericClient>(
         &self,
-        c: &mut deadpool_postgres::Object,
+        c: &C,
         ns: &str,
         pf: &PreparedFact,
         observed: DateTime<Utc>,
@@ -2177,11 +2407,6 @@ impl BrainStore {
         let ev = temporal::parse_event_date(stmt, Some(observed)).unwrap_or(observed);
         let vec_lit = vlit(&pf.vec);
 
-        // Restatement of a LIVE fact reinforces it instead of inserting a duplicate. The object must
-        // not contradict, or "lives in Austin" -> "lives in Seattle" would be eaten as a duplicate.
-        // 0.03 cosine distance matches the Python engine. A looser value (0.06) was measured to
-        // swallow two distinct statements differing in one identifier (distance 0.045), and a
-        // reversal ("no longer blocked") is never a restatement of what it reverses.
         let thresh = env_f64("MEMNOS_DEDUPE_THRESHOLD", 0.03);
         if thresh > 0.0 && !REVERSAL_RE.is_match(stmt) {
             static HARD_ID_RE: Lazy<Regex> =
@@ -2203,12 +2428,12 @@ impl BrainStore {
                 s = self.schema,
                 v = cast
             );
-            let cands = jq(c, &sql, &[&ns, &subj, &obj, &vec_lit, &thresh]).await?;
+            let cands = jq_g(c, &sql, &[&ns, &subj, &obj, &vec_lit, &thresh]).await?;
             if let Some(d) = cands
                 .iter()
                 .find(|r| ids_of(s_of(r, "statement")) == new_ids)
             {
-                self.bump_restatement(c, i_of(d, "id"), &[turn_id]).await?;
+                self.bump_restatement_g(c, i_of(d, "id"), &[turn_id]).await?;
                 return Ok((None, 0));
             }
         }
@@ -2239,21 +2464,15 @@ impl BrainStore {
             && supersedable(pred.as_deref().unwrap_or(""), obj.as_deref())
             && !(hist && explicit_ev.is_none());
         if belief_change {
-            // One transaction under an advisory lock so concurrent writers on the same
-            // (namespace, subject, predicate) cannot both land live.
-            // `Transaction` rolls back on drop, so a cancelled future cannot leak an open
-            // transaction (or its advisory lock) back into the pool.
-            let tx = c.transaction().await.map_err(de)?;
-            let (id, n) = self.supersede_and_insert(&*tx, &new, ev, observed, hist, explicit_ev).await?;
-            tx.commit().await.map_err(de)?;
+            let (id, n) = self
+                .supersede_and_insert(c, &new, ev, observed, hist, explicit_ev)
+                .await?;
             fid = id;
             n_super = n;
         } else {
-            fid = self.insert_semantic(c, &new).await?;
+            fid = self.insert_semantic_g(c, &new).await?;
         }
 
-        // Reversal/negation ("no longer blocked") has no usable predicate, so close out the nearest
-        // live facts when the guard passes (cue + distance + subject + salient-token overlap).
         let neg = env_f64("MEMNOS_NEGATION_THRESHOLD", 0.40);
         if n_super == 0 && neg > 0.0 && REVERSAL_RE.is_match(stmt) {
             let cast = self.ensure_vt_cast(2);
@@ -2264,26 +2483,47 @@ impl BrainStore {
                 s = self.schema,
                 v = cast
             );
-            let cands = jq(c, &sql, &[&ns, &vec_lit, &fid, &observed]).await?;
+            let cands = jq_g(c, &sql, &[&ns, &vec_lit, &fid, &observed]).await?;
             for id in negation_targets(stmt, subj.as_deref(), &cands, neg) {
-                n_super += self.close_out(c, ns, id, ev, Some(fid)).await?;
+                n_super += self.close_out_g(c, ns, id, ev, Some(fid)).await?;
             }
         }
 
-        // Entity graph from the SPO triple: valid named concepts only, never literals/clauses.
         let mut subj_id: Option<i64> = None;
         for (name, is_obj, v) in &pf.ents {
-            let eid = self.upsert_entity(c, ns, name, Some(vlit(v))).await?;
-            self.add_mention(c, eid, fid, "semantic").await?;
+            let eid = self.upsert_entity_g(c, ns, name, Some(vlit(v))).await?;
+            self.add_mention_g(c, eid, fid, "semantic").await?;
             if *is_obj {
                 if let Some(sid) = subj_id {
-                    self.bump_edge(c, ns, sid, eid, 1.0).await?;
+                    self.bump_edge_g(c, ns, sid, eid, 1.0).await?;
                 }
             } else {
                 subj_id = Some(eid);
             }
         }
         Ok((Some(fid), n_super))
+    }
+
+    /// Write ONE extracted fact in its own transaction (convenience wrapper for standalone callers/tests).
+    #[allow(clippy::too_many_arguments, dead_code)]
+    async fn write_fact(
+        &self,
+        c: &mut deadpool_postgres::Object,
+        ns: &str,
+        pf: &PreparedFact,
+        observed: DateTime<Utc>,
+        turn_id: i64,
+        memory_type: Option<&str>,
+        speaker: Option<&str>,
+        author: Option<&str>,
+        anchors: &Option<String>,
+    ) -> Result<(Option<i64>, usize), String> {
+        let tx = c.transaction().await.map_err(de)?;
+        let res = self
+            .write_fact_on(&*tx, ns, pf, observed, turn_id, memory_type, speaker, author, anchors)
+            .await?;
+        tx.commit().await.map_err(de)?;
+        Ok(res)
     }
 
     async fn supersede_and_insert<C: GenericClient>(
@@ -2341,10 +2581,6 @@ impl BrainStore {
     }
 
     /// Close out (never delete) a live fact: `valid_to` clamped to never precede its own start.
-    async fn close_out(&self, c: &Client, ns: &str, id: i64, valid_to: DateTime<Utc>, by: Option<i64>) -> Result<usize, String> {
-        self.close_out_g(c, ns, id, valid_to, by).await
-    }
-
     async fn close_out_g<C: GenericClient>(&self, c: &C, ns: &str, id: i64, valid_to: DateTime<Utc>, by: Option<i64>) -> Result<usize, String> {
         let n = c
             .execute(
@@ -2364,7 +2600,12 @@ impl BrainStore {
 
     /// Reinforce a live fact: provenance union always; restatement counter and salience only when
     /// a restating turn is not an assistant echo (assistant echoes are not independent evidence).
-    async fn bump_restatement(&self, c: &Client, fact_id: i64, turns: &[i64]) -> Result<(), String> {
+    async fn bump_restatement_g<C: GenericClient>(
+        &self,
+        c: &C,
+        fact_id: i64,
+        turns: &[i64],
+    ) -> Result<(), String> {
         let ids: Vec<i64> = turns.to_vec();
         let s = &self.schema;
         c.execute(
@@ -4483,7 +4724,8 @@ impl BrainStore {
                 continue;
             }
             let turns: Vec<i64> = d["source_turn_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-            self.bump_restatement(&c, keep, &turns).await?;
+            let client: &Client = &c;
+            self.bump_restatement_g(client, keep, &turns).await?;
             c.execute(format!("UPDATE {s}.semantic SET expired_at=now(), valid_to=COALESCE(valid_to, now()), superseded_by=$1 WHERE id=$2").as_str(), &[&keep, &dup]).await.map_err(de)?;
             merged += 1;
         }
@@ -5544,11 +5786,16 @@ mod tests {
 
     /// End-to-end test for Stop-hook `async: true` durable extraction queue:
     /// - enqueues into `{schema}.extraction_queue`
+    /// - verifies speaker-aware prompts (`developer` vs `developer_assistant` + user_name + `_EXTRACT_TAIL`),
+    ///   `filter_assistant_facts` + cap=6, and constraint bypass (0 LLM calls)
     /// - retries transient HTTP 503 errors with backoff
-    /// - survives a simulated restart (`status='processing'` + fresh `BrainStore`)
-    /// - writes extracted facts and runs bi-temporal supersession on a second async turn
+    /// - protects active leases from being stolen during zero-downtime reload / multi-server
+    /// - recovers expired leases after a crash/restart on a fresh `BrainStore`
+    /// - commits all facts for a turn + `status='done'` atomically in one transaction (rollback on
+    ///   partial failure leaves 0 orphan facts so retry with different wording never duplicates)
+    /// - runs bi-temporal supersession on a second async turn
     /// - records usage into `memnos_control.usage_ledger`
-    /// - reports dry-run backlog counts and enqueues unprocessed turns
+    /// - reports dry-run backlog counts, enqueues unprocessed turns, and surfaces permanent failures
     /// - verifies per-stage recall `timings_ms`
     #[tokio::test]
     #[ignore]
@@ -5569,18 +5816,23 @@ mod tests {
             .await
             .unwrap();
 
-        // Spin up a local mock OpenAI chat/completions server:
-        // call 1 -> HTTP 503 (triggers retry)
-        // call 2 -> returns canary fact
-        // call 3 -> returns stable fact (must supersede canary!)
-        // call 4 -> returns backfill fact
-        let calls = Arc::new(AtomicUsize::new(0));
+        #[derive(Clone)]
+        struct MockState {
+            calls: Arc<AtomicUsize>,
+            prompts: Arc<Mutex<Vec<String>>>,
+        }
+        let mstate = MockState {
+            calls: Arc::new(AtomicUsize::new(0)),
+            prompts: Arc::new(Mutex::new(Vec::new())),
+        };
         let mock_app = Router::new()
             .route(
                 "/chat/completions",
                 post(
-                    |State(counter): State<Arc<AtomicUsize>>, Json(body): Json<Value>| async move {
-                        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    |State(st): State<MockState>, Json(body): Json<Value>| async move {
+                        let n = st.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let sys_txt = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                        st.prompts.lock().unwrap().push(sys_txt);
                         let user_txt = body["messages"][1]["content"].as_str().unwrap_or("");
                         if n == 1 || user_txt.contains("PERMANENT_FAIL") {
                             return (
@@ -5602,6 +5854,32 @@ mod tests {
                                 "object": "stable",
                                 "statement": "AcmeApp current_channel is stable."
                             }])
+                        } else if user_txt.contains("ASSISTANT_VERBOSE_REPORT") {
+                            // 10 facts (mix of activity narration + high-value outcomes) -> must be narrowed to <= 6
+                            json!([
+                                {"subject": "agent", "predicate": "did_activity", "object": "edited files", "statement": "The agent edited files."},
+                                {"subject": "assistant", "predicate": "did_activity", "object": "ran tests", "statement": "The assistant ran tests."},
+                                {"subject": "test suite", "predicate": "result", "object": "42 passed", "statement": "The test suite result was 42 passed, 0 failed."},
+                                {"subject": "payments-sync", "predicate": "root_cause", "object": "stale lease", "statement": "Root cause was a stale lease on payments-sync."},
+                                {"subject": "PR #251", "predicate": "status", "object": "opened", "statement": "PR #251 was opened for payments-sync."},
+                                {"subject": "PR #251", "predicate": "merged_as", "object": "a1b2c3d", "statement": "PR #251 merged as a1b2c3d."},
+                                {"subject": "AcmeApp", "predicate": "deployed_version", "object": "v0.2.6", "statement": "AcmeApp deployed v0.2.6 to host3."},
+                                {"subject": "worker", "predicate": "status", "object": "green", "statement": "Worker CI is green for PR #251."},
+                                {"subject": "worker", "predicate": "decided", "object": "atomic tx", "statement": "Decided to use a single transaction per turn."},
+                                {"subject": "assistant", "predicate": "plans_to", "object": "check logs", "statement": "The assistant plans to check logs next."}
+                            ])
+                        } else if user_txt.contains("ATOMIC_ROLLBACK_TEST") {
+                            if user_txt.contains("RETRY_REWORD") {
+                                json!([
+                                    {"subject": "AcmeApp", "predicate": "uses", "object": "pgvector", "statement": "AcmeApp uses pgvector for vector search (reworded)."},
+                                    {"subject": "AcmeApp", "predicate": "runs_on", "object": "PG16", "statement": "AcmeApp runs on PG16 (reworded)."}
+                                ])
+                            } else {
+                                json!([
+                                    {"subject": "AcmeApp", "predicate": "uses", "object": "pgvector", "statement": "AcmeApp uses pgvector."},
+                                    {"subject": "AcmeApp", "predicate": "runs_on", "object": "PG16", "statement": "AcmeApp TRIGGER_ABORT second fact."}
+                                ])
+                            }
                         } else {
                             json!([{
                                 "subject": "payments-sync",
@@ -5627,7 +5905,7 @@ mod tests {
                     },
                 ),
             )
-            .with_state(calls.clone());
+            .with_state(mstate.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5636,13 +5914,36 @@ mod tests {
         });
 
         let emb = Arc::new(Embedder::synthetic_for_test(384, "test-extq"));
-        let ext = Arc::new(Extractor::with_endpoint(
+        let ext = Arc::new(Extractor::with_endpoint_and_user(
             "gpt-4o-mini",
             format!("http://{}", addr),
             "sk-mock",
+            Some("Alex Rivera".to_string()),
         ));
         let st = BrainStore::new(pool.clone(), Some(&schema), emb.clone(), ext.clone()).unwrap();
         st.init_schema().await.unwrap();
+
+        // 0. Constraint bypass: memory_type='constraint' must NOT enqueue or invoke LLM
+        let calls_before_cons = mstate.calls.load(Ordering::SeqCst);
+        let rc = st
+            .remember_ex_with_principal(
+                ns,
+                "NEVER deploy on Fridays without a verified backup.",
+                Some("user"),
+                Some("sess-1"),
+                Some("constraint"),
+                Some("deploy-rule"),
+                Some("alice"),
+                Some(pid),
+                None,
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rc["extraction"], "skipped");
+        assert_eq!(mstate.calls.load(Ordering::SeqCst), calls_before_cons);
 
         // 1. Save turn 1 the way the Stop hook does (`async_extract = true`)
         let t1 = Utc::now();
@@ -5672,6 +5973,14 @@ mod tests {
         assert_eq!(b1.retried, 1);
         assert_eq!(b1.succeeded, 0);
 
+        // Verify developer prompt was sent with user_name & change/reversal rule
+        {
+            let prompts = mstate.prompts.lock().unwrap();
+            assert!(prompts[0].contains("software developer"));
+            assert!(prompts[0].contains("\"Alex Rivera\""));
+            assert!(prompts[0].contains("CHANGES or REVERSES a previous state"));
+        }
+
         // Verify queue row is pending with attempts=1 and last_error set
         let q1 = st
             .q(
@@ -5684,12 +5993,16 @@ mod tests {
         assert_eq!(q1[0]["attempts"], 1);
         assert!(q1[0]["last_error"].as_str().unwrap_or("").contains("503"));
 
-        // 2. Simulate crash mid-processing + server restart with a brand-new BrainStore instance
+        // 2. Lease safety across zero-downtime reload / multi-server:
+        // An ACTIVE lease held by another worker must NOT be stolen on boot!
         {
             let c = st.conn().await.unwrap();
             c.execute(
                 &format!(
-                    "UPDATE {}.extraction_queue SET status='processing', claimed_at=now(), next_retry_at=now() WHERE turn_id=$1",
+                    "UPDATE {}.extraction_queue \
+                     SET status='processing', claimed_at=now(), lease_until=now() + interval '60 seconds', \
+                         worker_id='live-sibling-worker', next_retry_at=now() \
+                     WHERE turn_id=$1",
                     schema
                 ),
                 &[&turn1_id],
@@ -5699,15 +6012,31 @@ mod tests {
         }
         let st_restarted = BrainStore::new(pool.clone(), Some(&schema), emb.clone(), ext.clone()).unwrap();
         st_restarted.init_schema().await.unwrap();
-        let requeued = st_restarted.requeue_stale_extractions(0).await.unwrap();
-        assert_eq!(requeued, 1, "restart must recover interrupted processing jobs");
+        let stolen = st_restarted.requeue_stale_extractions(120).await.unwrap();
+        assert_eq!(stolen, 0, "boot/reload must NOT steal an active lease held by another server");
+
+        // Now expire the lease (simulating a real crash after lease_until passes) -> MUST recover!
+        {
+            let c = st_restarted.conn().await.unwrap();
+            c.execute(
+                &format!(
+                    "UPDATE {}.extraction_queue SET lease_until = now() - interval '1 second' WHERE turn_id=$1",
+                    schema
+                ),
+                &[&turn1_id],
+            )
+            .await
+            .unwrap();
+        }
+        let requeued = st_restarted.requeue_stale_extractions(120).await.unwrap();
+        assert_eq!(requeued, 1, "expired lease must be reclaimed after crash/restart");
 
         let b2 = st_restarted.process_extraction_batch(8).await.unwrap();
         assert_eq!(b2.succeeded, 1);
         assert_eq!(b2.facts_written, 1);
         assert_eq!(b2.superseded, 0);
 
-        // 2b. Verify re-processing the same turn on retry does NOT duplicate facts or inflate restatements
+        // 2b. Verify re-processing the same turn on manual re-enqueue does NOT duplicate facts or inflate restatements
         {
             let c = st_restarted.conn().await.unwrap();
             c.execute(
@@ -5775,6 +6104,130 @@ mod tests {
         assert_eq!(sem_rows[0]["superseded_by"], sem_rows[1]["id"]);
         assert_eq!(sem_rows[1]["object"], "stable");
         assert!(sem_rows[1]["valid_to"].is_null(), "new fact must be live");
+
+        // 3b. Speaker-aware assistant extraction: uses DeveloperAssistant prompt + filters & caps at 6
+        let r_asst = st_restarted
+            .remember_ex_with_principal(
+                ns,
+                "ASSISTANT_VERBOSE_REPORT status summary",
+                Some("assistant"),
+                Some("sess-1"),
+                None,
+                None,
+                Some("alice"),
+                Some(pid),
+                Some(t1 + chrono::Duration::seconds(20)),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let asst_tid = r_asst["turn_id"].as_i64().unwrap();
+        let b_asst = st_restarted.process_extraction_batch(8).await.unwrap();
+        assert_eq!(b_asst.succeeded, 1);
+        assert_eq!(b_asst.facts_written, 6, "assistant turn must be filtered and capped at 6");
+        {
+            let prompts = mstate.prompts.lock().unwrap();
+            let last_p = prompts.last().unwrap();
+            assert!(last_p.contains("AI coding ASSISTANT"), "assistant speaker must use DeveloperAssistant profile");
+        }
+        let asst_facts = st_restarted
+            .q(
+                &format!(
+                    "SELECT predicate FROM {}.semantic WHERE namespace=$1 AND source_turn_ids @> ARRAY[$2::bigint]",
+                    schema
+                ),
+                &[&ns, &asst_tid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(asst_facts.len(), 6);
+        for row in &asst_facts {
+            assert_ne!(row["predicate"], "did_activity", "did_activity must be dropped on assistant turns");
+        }
+
+        // 3c. Atomic single-transaction rollback on partial write failure:
+        // Inject a trigger that aborts on the 2nd fact -> 1st fact MUST roll back too so a retry
+        // with different wording produces exactly 2 facts, never 3!
+        let r_atom = st_restarted
+            .remember_ex_with_principal(
+                ns,
+                "ATOMIC_ROLLBACK_TEST initial turn",
+                Some("user"),
+                Some("sess-1"),
+                None,
+                None,
+                Some("alice"),
+                Some(pid),
+                Some(t1 + chrono::Duration::seconds(30)),
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let atom_tid = r_atom["turn_id"].as_i64().unwrap();
+        {
+            let c = st_restarted.conn().await.unwrap();
+            c.batch_execute(&format!(
+                "CREATE OR REPLACE FUNCTION {s}.abort_on_marker() RETURNS trigger AS $$ \
+                 BEGIN IF NEW.statement LIKE '%TRIGGER_ABORT%' THEN RAISE EXCEPTION 'injected partial failure'; END IF; RETURN NEW; END; \
+                 $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER trg_abort_marker BEFORE INSERT ON {s}.semantic FOR EACH ROW EXECUTE FUNCTION {s}.abort_on_marker();",
+                s = schema
+            ))
+            .await
+            .unwrap();
+        }
+        let b_atom_fail = st_restarted.process_extraction_batch(8).await.unwrap();
+        assert_eq!(b_atom_fail.retried, 1);
+        assert_eq!(b_atom_fail.succeeded, 0);
+        let atom_cnt_after_fail: i64 = st_restarted
+            .q(
+                &format!(
+                    "SELECT count(*)::bigint AS n FROM {}.semantic WHERE namespace=$1 AND source_turn_ids @> ARRAY[$2::bigint]",
+                    schema
+                ),
+                &[&ns, &atom_tid],
+            )
+            .await
+            .unwrap()[0]["n"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            atom_cnt_after_fail, 0,
+            "partial write failure must roll back ALL facts for that turn atomically"
+        );
+        // Drop trigger, simulate different LLM wording on retry -> must commit cleanly with exactly 2 facts
+        {
+            let c = st_restarted.conn().await.unwrap();
+            c.batch_execute(&format!(
+                "DROP TRIGGER trg_abort_marker ON {s}.semantic; DROP FUNCTION {s}.abort_on_marker(); \
+                 UPDATE {s}.raw_turns SET text = 'ATOMIC_ROLLBACK_TEST RETRY_REWORD' WHERE id = {tid}; \
+                 UPDATE {s}.extraction_queue SET next_retry_at = now() WHERE turn_id = {tid};",
+                s = schema,
+                tid = atom_tid
+            ))
+            .await
+            .unwrap();
+        }
+        let b_atom_ok = st_restarted.process_extraction_batch(8).await.unwrap();
+        assert_eq!(b_atom_ok.succeeded, 1);
+        assert_eq!(b_atom_ok.facts_written, 2);
+        let atom_cnt_after_ok: i64 = st_restarted
+            .q(
+                &format!(
+                    "SELECT count(*)::bigint AS n FROM {}.semantic WHERE namespace=$1 AND source_turn_ids @> ARRAY[$2::bigint]",
+                    schema
+                ),
+                &[&ns, &atom_tid],
+            )
+            .await
+            .unwrap()[0]["n"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(atom_cnt_after_ok, 2, "retry after atomic rollback must leave zero duplicates");
 
         // 4. Verify usage_ledger recorded extraction usage for this principal
         let usage_rows = {
@@ -5896,6 +6349,252 @@ mod tests {
         srv.abort();
         let conn = st_restarted.conn().await.unwrap();
         let _ = conn.execute("DELETE FROM memnos_control.usage_ledger WHERE principal_id=$1", &[&pid]).await;
+        conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_sync_and_async_concurrent_writes_no_deadlock() {
+        use axum::{routing::post, Json, Router};
+
+        let dsn = std::env::var("MEMNOS_TEST_DSN").expect("MEMNOS_TEST_DSN required");
+        let pool = crate::db::build_pool(&dsn, 24).expect("pool");
+        let schema = format!("t_conc_{}", std::process::id());
+        let ns = "proj:conc-stress";
+
+        // Mock OpenAI extraction server returning 6 facts per turn sharing the same 6 subjects
+        // in permuted order (exact repro of multi-fact whole-turn deadlock across concurrent writers),
+        // using spaced/mixed-case predicates to also verify normalization under concurrency.
+        let mock_app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let user_txt = body
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .and_then(|a| a.get(1))
+                    .and_then(|m| m.get("content"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let seed: usize = user_txt
+                    .split("SEED=")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                let subjects = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+                let mut indices: Vec<usize> = (0..6).collect();
+                if seed % 2 == 1 {
+                    indices.reverse();
+                }
+                indices.rotate_left(seed % 6);
+                let facts: Vec<Value> = indices
+                    .into_iter()
+                    .map(|idx| {
+                        let subj = subjects[idx];
+                        let next_subj = subjects[(idx + 1) % 6];
+                        json!({
+                            "subject": subj,
+                            "predicate": "Current Status",
+                            "object": format!("{} r{} {}", next_subj, seed, idx),
+                            "statement": format!(
+                                "Service {} depends on {} at checkpoint r{}-i{}.",
+                                subj, next_subj, seed, idx
+                            )
+                        })
+                    })
+                    .collect();
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({ "facts": facts }).to_string()
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 80, "completion_tokens": 40 }
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let emb = Arc::new(Embedder::synthetic_for_test(384, "test-conc"));
+        let ext = Arc::new(Extractor::with_endpoint(
+            "gpt-4o-mini",
+            format!("http://{}", addr),
+            "sk-mock",
+        ));
+        let st = Arc::new(BrainStore::new(pool.clone(), Some(&schema), emb.clone(), ext.clone()).unwrap());
+        st.init_schema().await.unwrap();
+
+        // 1. Stress test: 25 rounds x 8 concurrent remember_ex(async=false) = 200 turns in one namespace
+        let mut total_turns = 0usize;
+        for round in 0..25usize {
+            let mut handles = Vec::with_capacity(8);
+            for w in 0..8usize {
+                let st_c = Arc::clone(&st);
+                let seed = round * 8 + w;
+                handles.push(tokio::spawn(async move {
+                    let text = format!("SEED={} concurrent sync turn round={} worker={}", seed, round, w);
+                    st_c.remember_ex(
+                        ns,
+                        &text,
+                        Some("user"),
+                        Some("sess-stress"),
+                        None,
+                        None,
+                        Some("alice"),
+                        None,
+                        None,
+                        true,
+                        false,
+                    )
+                    .await
+                }));
+            }
+            for h in handles {
+                let res = h.await.unwrap().expect("sync remember_ex must not return Err");
+                assert!(
+                    res.get("facts_error").is_none(),
+                    "sync remember_ex must have 0 deadlock/facts_error, got: {res}"
+                );
+                let written = res["facts_written"].as_u64().unwrap_or(0);
+                let restated = res["facts_restated"].as_u64().unwrap_or(0);
+                assert_eq!(
+                    written + restated,
+                    6,
+                    "every concurrent sync turn must persist/restate all 6 facts, got: {res}"
+                );
+                total_turns += 1;
+            }
+        }
+        assert_eq!(total_turns, 200);
+
+        // 2. Mixed sync + 4 concurrent async workers on the same namespace & overlapping subjects
+        for i in 0..16usize {
+            let text = format!("SEED={} async mixed turn {}", 300 + i, i);
+            let r = st
+                .remember_ex(ns, &text, Some("user"), Some("sess-mixed"), None, None, Some("alice"), None, None, true, true)
+                .await
+                .unwrap();
+            assert_eq!(r["extraction"], "queued");
+        }
+        let mut mixed_handles = Vec::new();
+        for w in 0..4usize {
+            let worker = Arc::new(BrainStore::new(pool.clone(), Some(&schema), emb.clone(), ext.clone()).unwrap());
+            mixed_handles.push(tokio::spawn(async move {
+                let mut done = 0usize;
+                for _ in 0..8 {
+                    let b = worker.process_extraction_batch(4).await.unwrap();
+                    assert_eq!(b.retried, 0, "worker {w} must have 0 deadlock retries");
+                    assert_eq!(b.failed, 0, "worker {w} must have 0 failures");
+                    done += b.succeeded;
+                    if b.claimed == 0 {
+                        break;
+                    }
+                }
+                done
+            }));
+        }
+        let mut sync_handles = Vec::new();
+        for i in 0..8usize {
+            let st_c = Arc::clone(&st);
+            sync_handles.push(tokio::spawn(async move {
+                let text = format!("SEED={} sync alongside workers {}", 400 + i, i);
+                st_c.remember_ex(ns, &text, Some("user"), Some("sess-mixed"), None, None, Some("alice"), None, None, true, false)
+                    .await
+            }));
+        }
+        let mut async_done = 0usize;
+        for h in mixed_handles {
+            async_done += h.await.unwrap();
+        }
+        assert_eq!(async_done, 16, "all 16 queued async turns must finish cleanly across 4 concurrent workers");
+        for h in sync_handles {
+            let res = h.await.unwrap().unwrap();
+            assert!(res.get("facts_error").is_none(), "mixed sync turn errored: {res}");
+            assert_eq!(
+                res["facts_written"].as_u64().unwrap_or(0) + res["facts_restated"].as_u64().unwrap_or(0),
+                6
+            );
+        }
+
+        // 3. Verify predicate normalization across all stored semantic facts (no spaces or uppercase)
+        let bad_preds: i64 = st
+            .q(
+                &format!(
+                    "SELECT count(*)::bigint AS n FROM {}.semantic \
+                     WHERE namespace=$1 AND predicate IS NOT NULL AND (predicate ~ '[A-Z ]')",
+                    schema
+                ),
+                &[&ns],
+            )
+            .await
+            .unwrap()[0]["n"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(bad_preds, 0, "all stored predicates must be lowercase snake_case");
+
+        // 4. Sync failure fallback: if a sync fact tx fails, response surfaces facts_error AND queues retry
+        {
+            let c = st.conn().await.unwrap();
+            c.batch_execute(&format!(
+                "CREATE OR REPLACE FUNCTION {s}.abort_sync_once() RETURNS trigger AS $$ \
+                 BEGIN \
+                   IF NEW.statement LIKE '%r999-%' THEN \
+                     RAISE EXCEPTION 'simulated transient sync tx error'; \
+                   END IF; \
+                   RETURN NEW; \
+                 END; $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER trg_abort_sync_once BEFORE INSERT ON {s}.semantic \
+                 FOR EACH ROW EXECUTE FUNCTION {s}.abort_sync_once();",
+                s = schema
+            ))
+            .await
+            .unwrap();
+        }
+        let fail_sync = st
+            .remember_ex(
+                ns,
+                "SEED=999 sync failure fallback test",
+                Some("user"),
+                Some("sess-fallback"),
+                None,
+                None,
+                Some("alice"),
+                None,
+                None,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            fail_sync["facts_error"].as_str().unwrap_or("").contains("simulated transient sync tx error"),
+            "sync tx error must be surfaced in facts_error: {fail_sync}"
+        );
+        assert_eq!(
+            fail_sync["extraction"], "queued_retry",
+            "failed sync fact tx must enqueue turn for background retry: {fail_sync}"
+        );
+        {
+            let c = st.conn().await.unwrap();
+            c.batch_execute(&format!(
+                "DROP TRIGGER trg_abort_sync_once ON {s}.semantic; DROP FUNCTION {s}.abort_sync_once();",
+                s = schema
+            ))
+            .await
+            .unwrap();
+        }
+        let b_rec = st.process_extraction_batch(4).await.unwrap();
+        assert_eq!(b_rec.succeeded, 1);
+        assert_eq!(b_rec.facts_written, 6, "queued retry after sync failure must recover all 6 facts");
+
+        srv.abort();
+        let conn = st.conn().await.unwrap();
         conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
     }
 }
