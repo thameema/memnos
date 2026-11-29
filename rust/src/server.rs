@@ -2424,7 +2424,7 @@ async fn workspace_api_handler(
             let _ = Control::create_namespace(&st.pool, ns, Some(pid), None).await;
             match st
                 .store
-                .remember_ex(
+                .remember_ex_with_principal(
                     ns,
                     text,
                     Some("user"),
@@ -2432,6 +2432,7 @@ async fn workspace_api_handler(
                     Some("constraint"),
                     subject,
                     p_name.as_deref(),
+                    Some(pid),
                     None,
                     None,
                     true,
@@ -3408,7 +3409,7 @@ async fn api_post_handler(
 
             match st
                 .store
-                .remember_ex(
+                .remember_ex_with_principal(
                     &ns,
                     text,
                     speaker,
@@ -3416,6 +3417,7 @@ async fn api_post_handler(
                     mtype,
                     csubj,
                     principal_name.as_deref(),
+                    Some(pid),
                     None,
                     code_anchors,
                     do_extract,
@@ -3567,6 +3569,7 @@ async fn api_post_handler(
                     limit,
                     deadline,
                     viewer: principal_name.clone(),
+                    principal_id: Some(pid),
                     repo_root,
                 };
                 match st.store.recall_wide(&ordered, query, &opts).await {
@@ -3632,6 +3635,7 @@ async fn api_post_handler(
                     limit,
                     deadline,
                     viewer: principal_name.clone(),
+                    principal_id: Some(pid),
                     repo_root,
                 };
                 let res = match path {
@@ -4938,22 +4942,24 @@ async fn api_post_handler(
                 .clone()
                 .or_else(|| principal_name.clone())
                 .unwrap_or_else(|| format!("p:{}", pid));
-            if let Some(ref sess_name) = actor_hint {
-                let clean_sn = sess_name.trim_start_matches('@');
-                let model_up = actor_model_hint.as_deref().unwrap_or("");
-                if !clean_sn.is_empty() && !ns.is_empty() {
-                    if let Ok(c) = st.pool.get().await {
-                        let _ = c
-                            .execute(
-                                "UPDATE memnos_control.agent_sessions
-                                 SET last_heartbeat_at = now(),
-                                     expires_at = GREATEST(expires_at, now() + interval '30 minutes'),
-                                     status = CASE WHEN status = 'offline' THEN 'online' ELSE status END,
-                                     model = CASE WHEN $3 <> '' THEN $3 ELSE model END
-                                 WHERE namespace = $1 AND name = $2",
-                                &[&ns, &clean_sn, &model_up],
-                            )
-                            .await;
+            if action != "session/unregister" {
+                if let Some(ref sess_name) = actor_hint {
+                    let clean_sn = sess_name.trim_start_matches('@');
+                    let model_up = actor_model_hint.as_deref().unwrap_or("");
+                    if !clean_sn.is_empty() && !ns.is_empty() {
+                        if let Ok(c) = st.pool.get().await {
+                            let _ = c
+                                .execute(
+                                    "UPDATE memnos_control.agent_sessions
+                                     SET last_heartbeat_at = now(),
+                                         expires_at = GREATEST(expires_at, now() + interval '30 minutes'),
+                                         status = CASE WHEN status = 'offline' THEN 'online' ELSE status END,
+                                         model = CASE WHEN $3 <> '' THEN $3 ELSE model END
+                                     WHERE namespace = $1 AND name = $2 AND principal_id = $4",
+                                    &[&ns, &clean_sn, &model_up, &pid],
+                                )
+                                .await;
+                        }
                     }
                 }
             }
@@ -4976,23 +4982,27 @@ async fn api_post_handler(
                     final_detail = format!("{} unread delivered", mc + ic);
                 }
             }
-            let audit_detail = if action != "session/heartbeat" {
-                Some(json!({ "actor": actor, "detail": final_detail }))
-            } else {
-                None
-            };
-            let _ = Control::audit(
-                &st.pool,
-                Some(pid),
-                action,
-                Some(&ns),
-                code.is_success(),
-                audit_detail,
-                Some(elapsed_ms),
-                None,
-                Some(code.as_u16() as i32),
-            )
-            .await;
+            // Skip audit-logging successful session heartbeats (keep failures; last_heartbeat_at
+            // is already updated on agent_sessions).
+            if !(action == "session/heartbeat" && code.is_success()) {
+                let audit_detail = if action != "session/heartbeat" {
+                    Some(json!({ "actor": actor, "detail": final_detail }))
+                } else {
+                    Some(json!({ "actor": actor, "error": payload.get("error").cloned().unwrap_or(Value::Null) }))
+                };
+                let _ = Control::audit(
+                    &st.pool,
+                    Some(pid),
+                    action,
+                    Some(&ns),
+                    code.is_success(),
+                    audit_detail,
+                    Some(elapsed_ms),
+                    None,
+                    Some(code.as_u16() as i32),
+                )
+                .await;
+            }
             if !matches!(action, "session/heartbeat" | "channel/list") && !is_empty_poll {
                 let _ = st.event_tx.send(json!({
                     "type": "activity",
@@ -5180,6 +5190,52 @@ pub async fn run_server_opts(
         }
     });
 
+    // Durable async extraction queue worker (survives restarts + retries transient failures)
+    {
+        let ext_store = store.clone();
+        let ext_ready = embed_configured.clone();
+        let ext_notify = ext_store.extract_notify();
+        tokio::spawn(async move {
+            let mut recovered_on_boot = false;
+            let mut last_requeue = Instant::now();
+            loop {
+                if !ext_ready.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                if !recovered_on_boot {
+                    if let Ok(n) = ext_store.requeue_stale_extractions(0).await {
+                        if n > 0 {
+                            eprintln!(
+                                "[memnos] extraction worker requeued {} interrupted job(s) after restart",
+                                n
+                            );
+                        }
+                    }
+                    recovered_on_boot = true;
+                    last_requeue = Instant::now();
+                } else if last_requeue.elapsed() >= Duration::from_secs(60) {
+                    let _ = ext_store.requeue_stale_extractions(300).await;
+                    last_requeue = Instant::now();
+                }
+
+                match ext_store.process_extraction_batch(8).await {
+                    Ok(stats) if stats.claimed > 0 => {
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("[memnos] extraction worker batch error: {}", e);
+                    }
+                }
+                tokio::select! {
+                    _ = ext_notify.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {},
+                }
+            }
+        });
+    }
+
     // Optional parent gateway watcher (`MEMNOS_GATEWAY_PID`)
     let (gw_dead_tx, mut gw_dead_rx) = tokio::sync::mpsc::channel::<()>(1);
     if let Ok(gw_pid_str) = env::var("MEMNOS_GATEWAY_PID") {
@@ -5276,4 +5332,198 @@ pub async fn run_server_opts(
         })
         .await
         .map_err(|e| format!("server error: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies:
+    /// 1. Successful `POST /session/heartbeat` updates `last_heartbeat_at` and does NOT write to `audit_log`.
+    /// 2. Failed `POST /session/heartbeat` (404 for unregistered session) DOES write to `audit_log`.
+    /// 3. `POST /session/unregister` leaves `status = 'offline'` (not resurrected back to `'online'`).
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_heartbeat_audit_suppression_and_unregister_offline() {
+        let Ok(pg_dsn) = env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = build_pool(&pg_dsn, 4).unwrap();
+        Control::init(&pool).await.unwrap();
+        let schema = format!("t_srv_hb_{}", std::process::id());
+        let embedder = Arc::new(Embedder::synthetic_for_test(384, "test-srv-hb"));
+        let extractor = Arc::new(Extractor::from_env(None));
+        let store = Arc::new(
+            BrainStore::new(pool.clone(), Some(&schema), embedder.clone(), extractor.clone())
+                .unwrap(),
+        );
+        store.init_schema().await.unwrap();
+
+        let ns = format!("proj:hb-audit-{}", std::process::id());
+        let pid = Control::create_principal(
+            &pool,
+            &format!("hb-user-{}", std::process::id()),
+            "user",
+        )
+        .await
+        .unwrap();
+        let tok = Control::mint_token(&pool, pid, Some("hb-test"), None)
+            .await
+            .unwrap();
+        Control::create_namespace(&pool, &ns, Some(pid), None).await.unwrap();
+        Control::grant(&pool, pid, &ns, true, true).await.unwrap();
+
+        let (event_tx, _) = tokio::sync::broadcast::channel::<Value>(64);
+        let state = AppState {
+            port: 0,
+            pg_dsn: pg_dsn.clone(),
+            pool: pool.clone(),
+            store: store.clone(),
+            embedder,
+            extractor,
+            channel_notify: Arc::new(Notify::new()),
+            event_tx,
+            warm_proven: Arc::new(AtomicBool::new(true)),
+            embed_configured: Arc::new(AtomicBool::new(true)),
+            setup_reason: Arc::new(Mutex::new(String::new())),
+            ns_cache: Arc::new(Mutex::new(None)),
+            mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_semaphore: Arc::new(Semaphore::new(8)),
+            spawner: crate::spawner::HeadlessSpawner::new(),
+            copilot: crate::copilot::CopilotEngine::new(),
+            started_at: Instant::now(),
+        };
+        let app = Router::new()
+            .fallback(any(api_post_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}", addr);
+
+        // Register session
+        let reg = client
+            .post(format!("{}/session/register", base))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "namespace": ns,
+                "name": "agy-webapp",
+                "harness": "antigravity"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::OK);
+
+        let before_ts: chrono::DateTime<chrono::Utc> = {
+            let c = pool.get().await.unwrap();
+            c.query_one(
+                "SELECT last_heartbeat_at FROM memnos_control.agent_sessions WHERE namespace=$1 AND name='agy-webapp'",
+                &[&ns],
+            )
+            .await
+            .unwrap()
+            .get(0)
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 1. Successful heartbeat: 200 OK, last_heartbeat_at advances, ZERO heartbeat rows in audit_log
+        let hb_ok = client
+            .post(format!("{}/session/heartbeat", base))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "namespace": ns,
+                "name": "agy-webapp",
+                "status": "active",
+                "publish_status": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb_ok.status(), StatusCode::OK);
+
+        let after_ts: chrono::DateTime<chrono::Utc> = {
+            let c = pool.get().await.unwrap();
+            c.query_one(
+                "SELECT last_heartbeat_at FROM memnos_control.agent_sessions WHERE namespace=$1 AND name='agy-webapp'",
+                &[&ns],
+            )
+            .await
+            .unwrap()
+            .get(0)
+        };
+        assert!(after_ts > before_ts, "last_heartbeat_at must advance on successful heartbeat");
+
+        let ok_audit_cnt: i64 = {
+            let c = pool.get().await.unwrap();
+            c.query_one(
+                "SELECT count(*) FROM memnos_control.audit_log WHERE namespace=$1 AND action='session/heartbeat' AND ok=true",
+                &[&ns],
+            )
+            .await
+            .unwrap()
+            .get(0)
+        };
+        assert_eq!(ok_audit_cnt, 0, "successful session heartbeats must not be audit-logged");
+
+        // 2. Failed heartbeat (unregistered session -> 404): MUST still be audit-logged
+        let hb_fail = client
+            .post(format!("{}/session/heartbeat", base))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "namespace": ns,
+                "name": "missing-session",
+                "publish_status": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb_fail.status(), StatusCode::NOT_FOUND);
+
+        let fail_audit_cnt: i64 = {
+            let c = pool.get().await.unwrap();
+            c.query_one(
+                "SELECT count(*) FROM memnos_control.audit_log WHERE namespace=$1 AND action='session/heartbeat' AND ok=false",
+                &[&ns],
+            )
+            .await
+            .unwrap()
+            .get(0)
+        };
+        assert_eq!(fail_audit_cnt, 1, "failed session heartbeats must remain audit-logged");
+
+        // 3. Unregister must leave status='offline' (not immediately flipped back to 'online')
+        let unreg = client
+            .post(format!("{}/session/unregister", base))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "namespace": ns,
+                "name": "agy-webapp"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unreg.status(), StatusCode::OK);
+        let st_after: String = {
+            let c = pool.get().await.unwrap();
+            c.query_one(
+                "SELECT status FROM memnos_control.agent_sessions WHERE namespace=$1 AND name='agy-webapp'",
+                &[&ns],
+            )
+            .await
+            .unwrap()
+            .get(0)
+        };
+        assert_eq!(st_after, "offline", "unregister must keep status='offline'");
+
+        srv.abort();
+        let c = pool.get().await.unwrap();
+        let _ = c.execute("DELETE FROM memnos_control.audit_log WHERE namespace=$1", &[&ns]).await;
+        let _ = Control::delete_namespace(&pool, &ns, false).await;
+        c.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
+    }
 }

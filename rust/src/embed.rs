@@ -8,6 +8,8 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::env;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -88,6 +90,10 @@ pub struct Embedder {
     cache: QueryEmbedCache,
     #[cfg(test)]
     test_synthetic: bool,
+    #[cfg(test)]
+    single_calls: AtomicUsize,
+    #[cfg(test)]
+    batch_calls: AtomicUsize,
 }
 
 impl Embedder {
@@ -140,6 +146,10 @@ impl Embedder {
             cache: QueryEmbedCache::new(ttl_s, 1024),
             #[cfg(test)]
             test_synthetic: false,
+            #[cfg(test)]
+            single_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            batch_calls: AtomicUsize::new(0),
         }
     }
 
@@ -154,7 +164,48 @@ impl Embedder {
             http: Client::new(),
             cache: QueryEmbedCache::new(60.0, 256),
             test_synthetic: true,
+            single_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub fn test_call_counts(&self) -> (usize, usize) {
+        (
+            self.single_calls.load(Ordering::Relaxed),
+            self.batch_calls.load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn reset_test_call_counts(&self) {
+        self.single_calls.store(0, Ordering::Relaxed);
+        self.batch_calls.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn synthetic_vec(&self, clamped: &str) -> Vec<f32> {
+        use sha2::{Digest, Sha256};
+        let mut vec = vec![0.0f32; self.dim];
+        for (i, w) in clamped
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            let d = Sha256::digest(format!("{}:{}", i, w).as_bytes());
+            let idx = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize % self.dim;
+            vec[idx] += 1.0;
+        }
+        let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 1e-8 {
+            for x in &mut vec {
+                *x /= norm;
+            }
+        } else if !vec.is_empty() {
+            vec[0] = 1.0;
+        }
+        vec
     }
 
     pub fn model_name(&self) -> String {
@@ -200,26 +251,9 @@ impl Embedder {
         }
         #[cfg(test)]
         if self.test_synthetic {
-            use sha2::{Digest, Sha256};
-            let mut vec = vec![0.0f32; self.dim];
-            for (i, w) in clamped
-                .to_ascii_lowercase()
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|s| !s.is_empty())
-                .enumerate()
-            {
-                let d = Sha256::digest(format!("{}:{}", i, w).as_bytes());
-                let idx = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize % self.dim;
-                vec[idx] += 1.0;
-            }
-            let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 1e-8 {
-                for x in &mut vec {
-                    *x /= norm;
-                }
-            } else if !vec.is_empty() {
-                vec[0] = 1.0;
-            }
+            self.single_calls.fetch_add(1, Ordering::Relaxed);
+            let vec = self.synthetic_vec(&clamped);
+            self.cache.put(&clamped, &cache_tag, vec.clone());
             return Ok((vec, 0));
         }
         if let Some(ref key) = self.openai_key {
@@ -304,86 +338,198 @@ impl Embedder {
         ))
     }
 
-    /// Batched embedding forward pass for fast `memnos migrate-embeddings` (~1,200+ rows/s on short facts).
+    /// Batched embedding forward pass for `prepare_facts` and `memnos migrate-embeddings`.
     pub async fn try_embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        if texts.is_empty() {
-            return Ok(vec![]);
-        }
-        let clamped: Vec<String> = texts.iter().map(|t| t.chars().take(16_000).collect()).collect();
-        let active_model = self.model_name();
+        self.try_embed_batch_with_usage(texts).await.map(|(v, _)| v)
+    }
 
-        if let Some(ref key) = self.openai_key {
-            if self.dim == 1536 {
-                let mut out = Vec::with_capacity(clamped.len());
-                for chunk in clamped.chunks(128) {
-                    let resp = self
-                        .http
-                        .post(format!("{}/embeddings", self.base_url))
-                        .bearer_auth(key)
-                        .json(&json!({
-                            "model": active_model,
-                            "input": chunk,
-                        }))
-                        .send()
-                        .await
-                        .map_err(|e| format!("OpenAI batch embeddings failed: {}", e))?;
-                    let status = resp.status();
-                    if !status.is_success() {
-                        let body = resp.text().await.unwrap_or_default();
-                        return Err(format!(
-                            "OpenAI batch embeddings returned HTTP {}: {}",
-                            status,
-                            body.chars().take(300).collect::<String>()
-                        ));
-                    }
-                    let val = resp
-                        .json::<Value>()
-                        .await
-                        .map_err(|e| format!("OpenAI batch JSON parse error: {}", e))?;
-                    let data = val
-                        .get("data")
-                        .and_then(|d| d.as_array())
-                        .ok_or_else(|| "OpenAI batch response missing data[]".to_string())?;
-                    for item in data {
-                        let arr = item
-                            .get("embedding")
-                            .and_then(|e| e.as_array())
-                            .ok_or_else(|| "OpenAI batch item missing embedding".to_string())?;
-                        let vec: Vec<f32> = arr.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect();
-                        if vec.len() != self.dim {
-                            return Err(format!(
-                                "OpenAI batch dimension mismatch: expected {}, got {}",
-                                self.dim,
-                                vec.len()
-                            ));
-                        }
-                        out.push(vec);
-                    }
-                }
-                return Ok(out);
+    /// Batched passage embedding that checks the cache, deduplicates misses, and returns
+    /// `(vectors, prompt_tokens)` so callers can record exact API usage.
+    pub async fn try_embed_batch_with_usage(
+        &self,
+        texts: &[String],
+    ) -> Result<(Vec<Vec<f32>>, u32), String> {
+        if texts.is_empty() {
+            return Ok((vec![], 0));
+        }
+        let clamped: Vec<String> = texts
+            .iter()
+            .map(|t| t.chars().take(16_000).collect())
+            .collect();
+        let active_model = self.model_name();
+        let cache_tag = format!("{}:p", active_model);
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; clamped.len()];
+        let mut miss_texts: Vec<String> = Vec::new();
+        let mut miss_index: HashMap<String, usize> = HashMap::new();
+        let mut slot_to_miss: Vec<Option<usize>> = vec![None; clamped.len()];
+
+        for (i, c) in clamped.iter().enumerate() {
+            if let Some(hit) = self.cache.get(c, &cache_tag) {
+                results[i] = Some(hit);
+            } else {
+                let mi = *miss_index.entry(c.clone()).or_insert_with(|| {
+                    let idx = miss_texts.len();
+                    miss_texts.push(c.clone());
+                    idx
+                });
+                slot_to_miss[i] = Some(mi);
             }
         }
 
-        if self.dim == 384 {
-            let model_for_task = active_model.clone();
-            let v = tokio::task::spawn_blocking(move || {
-                crate::rerank::global_local_embed_batch(&model_for_task, &clamped, false)
-            })
-            .await
-            .map_err(|e| format!("local batch embedding join error: {}", e))?
-            .map_err(|e| {
-                format!(
-                    "local batch embedding model '{}' failed: {} (run `memnos models pull` first)",
-                    active_model, e
-                )
-            })?;
-            return Ok(v);
+        if miss_texts.is_empty() {
+            return Ok((
+                results.into_iter().map(|o| o.unwrap_or_default()).collect(),
+                0,
+            ));
         }
 
-        Err(format!(
-            "no batch embedder configured for {}-d vectors",
-            self.dim
+        let (miss_vecs, total_toks): (Vec<Vec<f32>>, u32) = {
+            #[cfg(test)]
+            if self.test_synthetic {
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                let vecs = miss_texts.iter().map(|t| self.synthetic_vec(t)).collect();
+                (vecs, 0)
+            } else if let Some(ref key) = self.openai_key {
+                if self.dim == 1536 {
+                    self.embed_batch_openai(key, &active_model, &miss_texts).await?
+                } else if self.dim == 384 {
+                    (self.embed_batch_local(&active_model, &miss_texts).await?, 0)
+                } else {
+                    return Err(format!("no batch embedder configured for {}-d vectors", self.dim));
+                }
+            } else if self.dim == 384 {
+                (self.embed_batch_local(&active_model, &miss_texts).await?, 0)
+            } else {
+                return Err(format!("no batch embedder configured for {}-d vectors", self.dim));
+            }
+            #[cfg(not(test))]
+            if let Some(ref key) = self.openai_key {
+                if self.dim == 1536 {
+                    self.embed_batch_openai(key, &active_model, &miss_texts).await?
+                } else if self.dim == 384 {
+                    (self.embed_batch_local(&active_model, &miss_texts).await?, 0)
+                } else {
+                    return Err(format!("no batch embedder configured for {}-d vectors", self.dim));
+                }
+            } else if self.dim == 384 {
+                (self.embed_batch_local(&active_model, &miss_texts).await?, 0)
+            } else {
+                return Err(format!("no batch embedder configured for {}-d vectors", self.dim));
+            }
+        };
+
+        if miss_vecs.len() != miss_texts.len() {
+            return Err(format!(
+                "batch embedder returned {} vectors for {} inputs",
+                miss_vecs.len(),
+                miss_texts.len()
+            ));
+        }
+        for (txt, vec) in miss_texts.iter().zip(miss_vecs.iter()) {
+            self.cache.put(txt, &cache_tag, vec.clone());
+        }
+        for (i, slot) in slot_to_miss.into_iter().enumerate() {
+            if let Some(mi) = slot {
+                results[i] = Some(miss_vecs[mi].clone());
+            }
+        }
+        Ok((
+            results.into_iter().map(|o| o.unwrap_or_default()).collect(),
+            total_toks,
         ))
+    }
+
+    async fn embed_batch_openai(
+        &self,
+        key: &str,
+        active_model: &str,
+        texts: &[String],
+    ) -> Result<(Vec<Vec<f32>>, u32), String> {
+        let mut out = Vec::with_capacity(texts.len());
+        let mut total_toks: u32 = 0;
+        for chunk in texts.chunks(128) {
+            let resp = self
+                .http
+                .post(format!("{}/embeddings", self.base_url))
+                .bearer_auth(key)
+                .json(&json!({
+                    "model": active_model,
+                    "input": chunk,
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("OpenAI batch embeddings failed: {}", e))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!(
+                    "OpenAI batch embeddings returned HTTP {}: {}",
+                    status,
+                    body.chars().take(300).collect::<String>()
+                ));
+            }
+            let val = resp
+                .json::<Value>()
+                .await
+                .map_err(|e| format!("OpenAI batch JSON parse error: {}", e))?;
+            total_toks = total_toks.saturating_add(
+                val.get("usage")
+                    .and_then(|u| u.get("prompt_tokens"))
+                    .and_then(|t| t.as_u64())
+                    .unwrap_or(0) as u32,
+            );
+            let data = val
+                .get("data")
+                .and_then(|d| d.as_array())
+                .ok_or_else(|| "OpenAI batch response missing data[]".to_string())?;
+            let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+            for (pos, item) in data.iter().enumerate() {
+                let idx = item
+                    .get("index")
+                    .and_then(|i| i.as_u64())
+                    .map(|i| i as usize)
+                    .unwrap_or(pos);
+                let arr = item
+                    .get("embedding")
+                    .and_then(|e| e.as_array())
+                    .ok_or_else(|| "OpenAI batch item missing embedding".to_string())?;
+                let vec: Vec<f32> = arr.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect();
+                if vec.len() != self.dim {
+                    return Err(format!(
+                        "OpenAI batch dimension mismatch: expected {}, got {}",
+                        self.dim,
+                        vec.len()
+                    ));
+                }
+                indexed.push((idx, vec));
+            }
+            indexed.sort_by_key(|(idx, _)| *idx);
+            for (_, vec) in indexed {
+                out.push(vec);
+            }
+        }
+        Ok((out, total_toks))
+    }
+
+    async fn embed_batch_local(
+        &self,
+        active_model: &str,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let model_for_task = active_model.to_string();
+        let owned = texts.to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::rerank::global_local_embed_batch(&model_for_task, &owned, false)
+        })
+        .await
+        .map_err(|e| format!("local batch embedding join error: {}", e))?
+        .map_err(|e| {
+            format!(
+                "local batch embedding model '{}' failed: {} (run `memnos models pull` first)",
+                active_model, e
+            )
+        })
     }
 }
 

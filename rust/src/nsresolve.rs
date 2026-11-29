@@ -515,6 +515,39 @@ pub fn save_active_session(name: &str, cwd: &Path, namespace: &str) {
     save_active_session_for_tty(name, &cwd_key, namespace, &tty, &harness);
 }
 
+/// Returns `true` when `name` carries an explicit harness prefix that conflicts with `harness`
+/// (e.g. a `claude-code` terminal must never auto-resolve or overwrite an `agy-*` session).
+pub fn is_cross_harness_name(name: &str, harness: &str) -> bool {
+    let n = name.trim().trim_start_matches('@').to_ascii_lowercase();
+    if n.is_empty() || harness.is_empty() {
+        return false;
+    }
+    match harness {
+        "claude-code" | "claude-desktop" => {
+            n.starts_with("agy-") || n.starts_with("gemini-") || n.starts_with("cursor-")
+        }
+        "antigravity" => {
+            n.starts_with("claude-")
+                || n.starts_with("tommy-")
+                || n.starts_with("gemini-")
+                || n.starts_with("cursor-")
+        }
+        "gemini" => {
+            n.starts_with("claude-")
+                || n.starts_with("tommy-")
+                || n.starts_with("agy-")
+                || n.starts_with("cursor-")
+        }
+        "cursor" => {
+            n.starts_with("claude-")
+                || n.starts_with("tommy-")
+                || n.starts_with("agy-")
+                || n.starts_with("gemini-")
+        }
+        _ => false,
+    }
+}
+
 pub fn save_active_session_for_tty(
     name: &str,
     cwd_key: &str,
@@ -522,6 +555,9 @@ pub fn save_active_session_for_tty(
     tty: &str,
     harness: &str,
 ) {
+    if is_cross_harness_name(name, harness) {
+        return;
+    }
     let p = config_dir().join("active_sessions.json");
     let mut map: serde_json::Map<String, Value> = fs::read_to_string(&p)
         .ok()
@@ -535,11 +571,19 @@ pub fn save_active_session_for_tty(
     });
     if !tty.is_empty() {
         let suffix = format!("::{}", tty);
-        // Update any stale subdirectory entries belonging to this exact interactive TTY!
+        // Only update stale subdirectory entries belonging to this exact interactive TTY AND harness.
         let stale_tty_keys: Vec<String> = map
-            .keys()
-            .filter(|k| k.ends_with(&suffix))
-            .cloned()
+            .iter()
+            .filter(|(k, v)| {
+                if !k.ends_with(&suffix) {
+                    return false;
+                }
+                let saved_h = v.get("harness").and_then(|x| x.as_str()).unwrap_or("");
+                let same_harness = !harness.is_empty() && saved_h == harness;
+                let same_cwd = !cwd_key.is_empty() && k.starts_with(cwd_key);
+                same_harness && same_cwd
+            })
+            .map(|(k, _)| k.clone())
             .collect();
         for k in stale_tty_keys {
             if let Some(obj) = map.get_mut(&k).and_then(|v| v.as_object_mut()) {
@@ -633,7 +677,9 @@ pub fn resolve_active_session_with_data(cwd: &Path, data: Option<&Value>) -> Str
                         .unwrap_or("");
                     if saved_h.is_empty() || harness.is_empty() || saved_h == harness {
                         if let Some(n) = entry.get("name").and_then(|v| v.as_str()) {
-                            return n.to_string();
+                            if !is_cross_harness_name(n, &harness) {
+                                return n.to_string();
+                            }
                         }
                     }
                 }
@@ -645,7 +691,9 @@ pub fn resolve_active_session_with_data(cwd: &Path, data: Option<&Value>) -> Str
                     .and_then(|v| v.get("name"))
                     .and_then(|v| v.as_str())
                 {
-                    return n.to_string();
+                    if !is_cross_harness_name(n, &harness) {
+                        return n.to_string();
+                    }
                 }
             }
             if let Some(bare) = map.get(&cwd_key) {
@@ -653,22 +701,11 @@ pub fn resolve_active_session_with_data(cwd: &Path, data: Option<&Value>) -> Str
                     .get("harness")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if (bare_h.is_empty() || harness.is_empty() || bare_h == harness)
-                    && (harness.is_empty()
-                        || !bare
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .starts_with(if harness == "claude-code" {
-                                "agy-"
-                            } else if harness == "antigravity" {
-                                "tommy-"
-                            } else {
-                                "\0"
-                            }))
-                {
+                if bare_h.is_empty() || harness.is_empty() || bare_h == harness {
                     if let Some(n) = bare.get("name").and_then(|v| v.as_str()) {
-                        return n.to_string();
+                        if !is_cross_harness_name(n, &harness) {
+                            return n.to_string();
+                        }
                     }
                 }
             }
@@ -841,5 +878,26 @@ pub fn detect_terminal_session(cwd: &Path) -> TerminalSessionInfo {
         orca_pane_key,
         orca_worktree_id,
         tmux_pane,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_harness_name_guard_blocks_mismatched_prefixes() {
+        assert!(is_cross_harness_name("agy-memnos", "claude-code"));
+        assert!(is_cross_harness_name("@agy-webapp", "claude-code"));
+        assert!(is_cross_harness_name("gemini-critic", "claude-code"));
+        assert!(!is_cross_harness_name("claude-webapp", "claude-code"));
+        assert!(!is_cross_harness_name("tommy-webapp", "claude-code"));
+
+        assert!(is_cross_harness_name("claude-webapp", "antigravity"));
+        assert!(is_cross_harness_name("tommy-webapp", "antigravity"));
+        assert!(!is_cross_harness_name("agy-webapp", "antigravity"));
+
+        assert!(!is_cross_harness_name("agy-webapp", ""));
+        assert!(!is_cross_harness_name("shared-worker", "claude-code"));
     }
 }

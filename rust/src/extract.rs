@@ -95,7 +95,10 @@ pub fn extract_developer_signals(text: &str) -> Vec<ExtractedFact> {
 pub fn estimate_cost_usd(model: &str, prompt_tokens: u32, completion_tokens: u32) -> f64 {
     let (pin, pout) = match model {
         "text-embedding-3-small" => (0.02, 0.0),
+        "text-embedding-3-large" => (0.13, 0.0),
         "gpt-4o-mini" => (0.15, 0.60),
+        "gpt-4.1-mini" => (0.40, 1.60),
+        "gpt-4.1-nano" => (0.10, 0.40),
         "gpt-4o" => (2.50, 10.00),
         _ => (0.0, 0.0),
     };
@@ -133,13 +136,32 @@ impl Extractor {
         }
     }
 
+    pub fn with_endpoint(model: impl Into<String>, base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            model: model.into(),
+            api_key: Some(api_key.into()),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            http,
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         self.api_key.is_some()
     }
 
-    pub async fn extract_facts(&self, text: &str, date_iso: &str) -> (Vec<ExtractedFact>, u32, u32) {
+    /// Extract atomic facts via the configured LLM endpoint, propagating transport/HTTP/parse
+    /// failures as `Err` so durable background workers can retry with backoff.
+    pub async fn try_extract_facts(
+        &self,
+        text: &str,
+        date_iso: &str,
+    ) -> Result<(Vec<ExtractedFact>, u32, u32), String> {
         let Some(ref key) = self.api_key else {
-            return (Vec::new(), 0, 0);
+            return Ok((Vec::new(), 0, 0));
         };
         let sys_prompt = format!(
             "Extract atomic, self-contained facts from the user text (reference date: {}). \
@@ -162,17 +184,22 @@ impl Extractor {
                 ]
             }))
             .send()
-            .await;
+            .await
+            .map_err(|e| format!("extraction request failed: {}", e))?;
 
-        let Ok(r) = resp else {
-            return (Vec::new(), 0, 0);
-        };
-        if !r.status().is_success() {
-            return (Vec::new(), 0, 0);
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "extraction endpoint returned HTTP {}: {}",
+                status,
+                body.chars().take(300).collect::<String>()
+            ));
         }
-        let Ok(val) = r.json::<Value>().await else {
-            return (Vec::new(), 0, 0);
-        };
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("extraction response JSON parse error: {}", e))?;
         let tin = val
             .get("usage")
             .and_then(|u| u.get("prompt_tokens"))
@@ -189,12 +216,20 @@ impl Extractor {
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("content"))
             .and_then(|s| s.as_str())
-            .unwrap_or("{}");
-        let parsed: Vec<ExtractedFact> = serde_json::from_str::<Value>(content)
-            .ok()
-            .and_then(|v| v.get("facts").cloned())
-            .and_then(|f| serde_json::from_value(f).ok())
-            .unwrap_or_default();
-        (parsed, tin, tout)
+            .ok_or_else(|| "extraction response missing choices[0].message.content".to_string())?;
+        let raw_json: Value = serde_json::from_str(content)
+            .map_err(|e| format!("extraction content invalid JSON: {}", e))?;
+        let parsed: Vec<ExtractedFact> = match raw_json.get("facts") {
+            Some(f) => serde_json::from_value(f.clone())
+                .map_err(|e| format!("extraction facts array invalid: {}", e))?,
+            None => Vec::new(),
+        };
+        Ok((parsed, tin, tout))
+    }
+
+    pub async fn extract_facts(&self, text: &str, date_iso: &str) -> (Vec<ExtractedFact>, u32, u32) {
+        self.try_extract_facts(text, date_iso)
+            .await
+            .unwrap_or_default()
     }
 }

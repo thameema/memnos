@@ -500,6 +500,27 @@ enum Commands {
         #[arg(short, long)]
         yes: bool,
     },
+    /// inspect or backfill unprocessed raw turns into the durable extraction queue (dry-run by default)
+    BackfillExtraction {
+        /// filter to a single namespace (default: all namespaces)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// only consider turns observed on/after this ISO-8601 timestamp or YYYY-MM-DD date
+        #[arg(long)]
+        since: Option<String>,
+        /// maximum number of turns to enqueue/process when --execute is set
+        #[arg(long, default_value_t = 500)]
+        limit: i64,
+        /// actually enqueue and process unprocessed turns (omit for read-only dry-run count)
+        #[arg(long)]
+        execute: bool,
+        /// with --execute, only enqueue into extraction_queue for the background server worker
+        #[arg(long)]
+        enqueue_only: bool,
+        /// emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// inspect or download local neural models (status | pull)
     Models {
         #[arg(default_value = "status")]
@@ -5613,6 +5634,168 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                 target_model,
                 t0.elapsed().as_secs_f64()
             );
+            Ok(())
+        }
+        Commands::BackfillExtraction {
+            namespace,
+            since,
+            limit,
+            execute,
+            enqueue_only,
+            json: as_json,
+        } => {
+            let since_dt: Option<chrono::DateTime<chrono::Utc>> = match since.as_deref() {
+                None => None,
+                Some(raw) => {
+                    let s = raw.trim();
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                        Some(dt.with_timezone(&chrono::Utc))
+                    } else if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+                        d.and_hms_opt(0, 0, 0)
+                            .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc))
+                    } else {
+                        return Err(format!(
+                            "invalid --since value {:?} (use YYYY-MM-DD or RFC3339 timestamp)",
+                            raw
+                        ));
+                    }
+                }
+            };
+            let pool = build_pool(&dsn(&cfg), 4)?;
+            let raw_oa = env::var("OPENAI_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| cfg.openai.clone());
+            let oa_key = Vault::resolve_provider_key_from_pool(&pool, raw_oa, false).await;
+            let embedder = Arc::new(Embedder::from_env(oa_key.clone(), None));
+            let extractor = Arc::new(Extractor::from_env(oa_key));
+            let store = BrainStore::new(pool.clone(), None, embedder, extractor)?;
+
+            if !execute {
+                let stats = store
+                    .extraction_backlog_stats(namespace.as_deref(), since_dt)
+                    .await?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&stats).unwrap_or_default()
+                    );
+                } else {
+                    let total = stats["unprocessed_turns"].as_i64().unwrap_or(0);
+                    let model = stats["extract_model"].as_str().unwrap_or("gpt-4o-mini");
+                    let enabled = stats["extractor_enabled"].as_bool().unwrap_or(false);
+                    println!(
+                        "[memnos] extraction backlog dry-run (schema={}, model={}, llm_enabled={})",
+                        store.schema(),
+                        model,
+                        enabled
+                    );
+                    println!("  unprocessed raw turns : {}", total);
+                    println!(
+                        "  extraction_queue      : pending={}, processing={}, done={}, failed={}",
+                        stats["queue"]["pending"].as_i64().unwrap_or(0),
+                        stats["queue"]["processing"].as_i64().unwrap_or(0),
+                        stats["queue"]["done"].as_i64().unwrap_or(0),
+                        stats["queue"]["failed"].as_i64().unwrap_or(0),
+                    );
+                    if let Some(arr) = stats["by_namespace"].as_array() {
+                        for row in arr.iter().take(25) {
+                            println!(
+                                "    - {:<28} {:>6} turns  ({} .. {})",
+                                row["namespace"].as_str().unwrap_or(""),
+                                row["unprocessed_turns"].as_i64().unwrap_or(0),
+                                row["oldest_at"].as_str().unwrap_or("-"),
+                                row["newest_at"].as_str().unwrap_or("-"),
+                            );
+                        }
+                    }
+                    if let Some(fails) = stats["recent_failures"].as_array() {
+                        if !fails.is_empty() {
+                            println!("  recent failed jobs ({}):", fails.len());
+                            for f in fails.iter().take(10) {
+                                println!(
+                                    "    ! turn={} ns={} attempts={}/{} err={}",
+                                    f["turn_id"].as_i64().unwrap_or(0),
+                                    f["namespace"].as_str().unwrap_or(""),
+                                    f["attempts"].as_i64().unwrap_or(0),
+                                    f["max_attempts"].as_i64().unwrap_or(5),
+                                    f["last_error"].as_str().unwrap_or(""),
+                                );
+                            }
+                        }
+                    }
+                    if total > 0 {
+                        println!(
+                            "\nDry-run only (no LLM calls or DB writes performed). To enqueue/process up to {} turns:\n  memnos backfill-extraction --execute --limit {}",
+                            limit, limit
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
+            Control::init(&pool).await.map_err(|e| e.to_string())?;
+            store.init_schema().await?;
+            let enq = store
+                .enqueue_extraction_backlog(namespace.as_deref(), since_dt, Some(limit))
+                .await?;
+            let enqueued = enq["enqueued"].as_u64().unwrap_or(0);
+            if enqueue_only {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&enq).unwrap_or_default());
+                } else {
+                    println!(
+                        "[memnos] enqueued {} unprocessed turn(s) into {}.extraction_queue (background server worker will drain them)",
+                        enqueued,
+                        store.schema()
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut remaining = limit.max(1) as usize;
+            let mut total_succeeded = 0usize;
+            let mut total_retried = 0usize;
+            let mut total_failed = 0usize;
+            let mut total_facts = 0usize;
+            let mut total_superseded = 0usize;
+            while remaining > 0 {
+                let batch = remaining.min(8) as i64;
+                let st = store.process_extraction_batch(batch).await?;
+                if st.claimed == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(st.claimed);
+                total_succeeded += st.succeeded;
+                total_retried += st.retried;
+                total_failed += st.failed;
+                total_facts += st.facts_written;
+                total_superseded += st.superseded;
+            }
+            let summary = json!({
+                "enqueued": enqueued,
+                "succeeded": total_succeeded,
+                "retried": total_retried,
+                "failed": total_failed,
+                "facts_written": total_facts,
+                "superseded": total_superseded,
+            });
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "[memnos] backfill complete: enqueued={}, succeeded={}, retried={}, failed={}, facts_written={}, superseded={}",
+                    enqueued,
+                    total_succeeded,
+                    total_retried,
+                    total_failed,
+                    total_facts,
+                    total_superseded
+                );
+            }
             Ok(())
         }
         Commands::DocsGen { check } => {
