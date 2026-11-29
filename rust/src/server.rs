@@ -5190,32 +5190,28 @@ pub async fn run_server_opts(
         }
     });
 
-    // Durable async extraction queue worker (survives restarts + retries transient failures)
+    // Durable async extraction queue worker (lease-safe across zero-downtime reloads & multi-server)
     {
         let ext_store = store.clone();
         let ext_ready = embed_configured.clone();
         let ext_notify = ext_store.extract_notify();
         tokio::spawn(async move {
-            let mut recovered_on_boot = false;
-            let mut last_requeue = Instant::now();
+            let lease_secs = crate::store::extraction_lease_secs();
+            let mut last_requeue = Instant::now() - Duration::from_secs(60);
             loop {
                 if !ext_ready.load(Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
-                if !recovered_on_boot {
-                    if let Ok(n) = ext_store.requeue_stale_extractions(0).await {
+                if last_requeue.elapsed() >= Duration::from_secs(30) {
+                    if let Ok(n) = ext_store.requeue_stale_extractions(lease_secs).await {
                         if n > 0 {
                             eprintln!(
-                                "[memnos] extraction worker requeued {} interrupted job(s) after restart",
+                                "[memnos] extraction worker reclaimed {} expired lease(s)",
                                 n
                             );
                         }
                     }
-                    recovered_on_boot = true;
-                    last_requeue = Instant::now();
-                } else if last_requeue.elapsed() >= Duration::from_secs(60) {
-                    let _ = ext_store.requeue_stale_extractions(300).await;
                     last_requeue = Instant::now();
                 }
 
