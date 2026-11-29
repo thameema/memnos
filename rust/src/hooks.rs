@@ -837,9 +837,21 @@ fn run_hook_statusline(raw_stdin: &str, cfg: &Config) {
         let token = session_token(cfg);
         let detected_model = extract_hook_model(&data);
 
-        // If user ran `/rename` in Claude Code (changing handle from prev_cached -> eff), sync rename to server!
+        // Only sync `/session/rename` when the transcript explicitly recorded a `/rename`
+        // (never from an `active_sessions.json` fallback mismatch across harnesses).
+        let transcript_name = data
+            .get("transcript_path")
+            .or_else(|| data.get("transcriptPath"))
+            .and_then(|v| v.as_str())
+            .map(nsresolve::transcript_session_name)
+            .unwrap_or_default();
         if let Some((ref old_h, _, _)) = prev_cached {
-            if !old_h.is_empty() && !eff.is_empty() && old_h != &eff {
+            if !old_h.is_empty()
+                && !transcript_name.is_empty()
+                && transcript_name == eff
+                && old_h != &eff
+                && !nsresolve::is_cross_harness_name(&eff, &term.harness)
+            {
                 let _ = http_post(
                     &format!("{}/session/rename", url),
                     &token,

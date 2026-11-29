@@ -6201,13 +6201,15 @@ impl Control {
             )
             .await?;
 
-        let target_exists = tx
+        let target_row = tx
             .query_opt(
-                "SELECT id FROM memnos_control.agent_sessions WHERE namespace = $1 AND name = $2",
+                "SELECT id, principal_id, status, COALESCE(harness, '') AS harness
+                 FROM memnos_control.agent_sessions
+                 WHERE namespace = $1 AND name = $2",
                 params![namespace, new_s],
             )
-            .await?
-            .is_some();
+            .await?;
+        let target_exists = target_row.is_some();
 
         let (mut out_host, mut out_cwd, mut out_tty, mut out_harness) =
             (String::new(), String::new(), String::new(), String::new());
@@ -6219,6 +6221,26 @@ impl Control {
             out_cwd = r.get("cwd");
             out_tty = r.get("tty");
             out_harness = r.get("harness");
+        }
+
+        if let Some(tr) = &target_row {
+            let t_pid: i64 = tr.get("principal_id");
+            let t_status: String = tr.get("status");
+            let t_harness: String = tr.get("harness");
+            if t_status != "offline" {
+                if t_pid != principal_id && t_pid != owner_pid {
+                    return Err(ControlError::Conflict(format!(
+                        "cannot rename '{}' onto active session '{}' held by another principal",
+                        old_s, new_s
+                    )));
+                }
+                if !t_harness.is_empty() && !out_harness.is_empty() && t_harness != out_harness {
+                    return Err(ControlError::Conflict(format!(
+                        "cannot rename {} session '{}' onto active {} session '{}'",
+                        out_harness, old_s, t_harness, new_s
+                    )));
+                }
+            }
         }
 
         if target_exists {
@@ -8601,5 +8623,79 @@ mod tests {
         Control::delete_namespace(&pool, &ns, has_tenant)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_workspace_rename_blocks_cross_principal_and_harness_hijack() {
+        let Ok(dsn) = std::env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = crate::db::build_pool(&dsn, 4).unwrap();
+        Control::init(&pool).await.unwrap();
+        let ns = format!("proj:rename-guard-{}", std::process::id());
+        let p1 = Control::create_principal(&pool, &format!("u1-{}", std::process::id()), "user")
+            .await
+            .unwrap();
+        let p2 = Control::create_principal(&pool, &format!("u2-{}", std::process::id()), "user")
+            .await
+            .unwrap();
+        Control::create_namespace(&pool, &ns, Some(p1), None).await.unwrap();
+        Control::grant(&pool, p1, &ns, true, true).await.unwrap();
+        Control::grant(&pool, p2, &ns, true, true).await.unwrap();
+
+        let agy_opts = SessionOpts {
+            harness: "antigravity".into(),
+            tty: "ttys019".into(),
+            pid: Some(1001),
+            metadata: json!({"orca_terminal_id": "term_agy_1"}),
+            ..Default::default()
+        };
+        Control::session_register(&pool, &ns, "agy-webapp", p1, &agy_opts)
+            .await
+            .unwrap();
+
+        let claude_opts = SessionOpts {
+            harness: "claude-code".into(),
+            tty: "ttys007".into(),
+            pid: Some(2002),
+            metadata: json!({"orca_terminal_id": "term_claude_2"}),
+            ..Default::default()
+        };
+        Control::session_register(&pool, &ns, "claude-webapp", p2, &claude_opts)
+            .await
+            .unwrap();
+
+        // Cross-principal rename onto active target must be rejected with Conflict
+        let err1 = Control::workspace_rename_session(&pool, p2, &ns, "claude-webapp", "agy-webapp")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err1, ControlError::Conflict(_)),
+            "expected Conflict on cross-principal rename, got {err1:?}"
+        );
+
+        // Same-principal cross-harness rename onto active target must also be rejected
+        Control::session_register(&pool, &ns, "claude-same-p1", p1, &claude_opts)
+            .await
+            .unwrap();
+        let err2 = Control::workspace_rename_session(&pool, p1, &ns, "claude-same-p1", "agy-webapp")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err2, ControlError::Conflict(_)),
+            "expected Conflict on cross-harness rename, got {err2:?}"
+        );
+
+        // Confirm agy-webapp metadata/harness was untouched
+        let list = Control::session_list(&pool, &ns, true, None, None).await.unwrap();
+        let agy = list
+            .iter()
+            .find(|s| s["name"] == "agy-webapp")
+            .unwrap();
+        assert_eq!(agy["harness"], "antigravity");
+        assert_eq!(agy["metadata"]["orca_terminal_id"], "term_agy_1");
+
+        Control::delete_namespace(&pool, &ns, false).await.unwrap();
     }
 }
