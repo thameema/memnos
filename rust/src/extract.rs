@@ -388,6 +388,46 @@ pub fn filter_assistant_facts(facts: Vec<ExtractedFact>) -> Vec<ExtractedFact> {
     filter_assistant_facts_with_cap(facts, assistant_fact_cap())
 }
 
+/// Deterministic classifier for wake-doorbell / hook-wrapper boilerplate that should not
+/// remain live in semantic memory (used by the offline/idle memory optimizer).
+pub fn is_wake_doorbell_noise(statement: &str) -> bool {
+    let lower = statement.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("poll and process via memnos mcp") {
+        return true;
+    }
+    if lower.contains("new memnos message")
+        && (lower.contains("poll") || lower.contains("memnos mcp") || lower.contains('#'))
+    {
+        return true;
+    }
+    if lower.contains("<memnos:recall")
+        || lower.contains("<memnos:inbox")
+        || lower.contains("<system_message>")
+    {
+        return true;
+    }
+    false
+}
+
+/// Deterministic classifier for low-signal assistant narration facts (inverse of
+/// `filter_assistant_facts_with_cap`'s keep gate). Returns `true` when an assistant-sourced
+/// fact uses a dropped narration predicate OR lacks both a high-value predicate and a hard
+/// identifier / concrete state-change signal.
+pub fn is_assistant_chatter_fact(subject: &str, predicate: &str, statement: &str) -> bool {
+    let pred = normalize_predicate(predicate);
+    if ASSISTANT_DROP_PREDICATES.contains(&pred.as_str()) {
+        return true;
+    }
+    let subj = subject.trim().to_lowercase();
+    let high = ASSISTANT_HIGH_VALUE_PREDICATES.contains(&pred.as_str())
+        && !SELF_SUBJECTS.contains(&subj.as_str());
+    let signal = has_hard_identifier(statement) || STATE_RE.is_match(statement);
+    !(high || signal)
+}
+
 pub struct Extractor {
     pub model: String,
     api_key: Option<String>,
@@ -674,5 +714,45 @@ mod tests {
         let kept = filter_assistant_facts_with_cap(raw_asst, 6);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].predicate, "root_cause");
+    }
+
+    #[test]
+    fn wake_doorbell_and_assistant_chatter_classifiers() {
+        assert!(is_wake_doorbell_noise(
+            "New Memnos message (#2637) for @worker in proj:acme-app — poll and process via memnos MCP."
+        ));
+        assert!(is_wake_doorbell_noise(
+            "User asked to poll and process via memnos MCP."
+        ));
+        assert!(is_wake_doorbell_noise(
+            "Context included <memnos:recall namespace=\"proj:acme-app\">."
+        ));
+        assert!(!is_wake_doorbell_noise(
+            "AcmeApp deployed v0.2.6 to staging after PR #42 merged."
+        ));
+
+        // Assistant dropped predicate is chatter even with an identifier
+        assert!(is_assistant_chatter_fact(
+            "agent",
+            "did_activity",
+            "The agent opened PR #146."
+        ));
+        // Assistant narration without high-value predicate or signal is chatter
+        assert!(is_assistant_chatter_fact(
+            "assistant",
+            "plans_to",
+            "The assistant plans to look at the dossier page."
+        ));
+        // High-signal assistant facts must NOT be classified as chatter
+        assert!(!is_assistant_chatter_fact(
+            "AcmeApp",
+            "deployed_version",
+            "AcmeApp deployed v0.2.6 to host3."
+        ));
+        assert!(!is_assistant_chatter_fact(
+            "payments-sync",
+            "status",
+            "PR #42 merged as a1b2c3d."
+        ));
     }
 }
