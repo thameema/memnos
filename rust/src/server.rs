@@ -1137,10 +1137,15 @@ async fn admin_api_handler(
                 .unwrap_or(24)
                 .clamp(1, 720);
             match Control::stats(&st.pool, hours).await {
-                Ok(ops) => json_resp(
-                    StatusCode::OK,
-                    json!({ "ops": ops, "window_hours": hours }),
-                ),
+                Ok(ops) => {
+                    let wakes = Control::wake_stats(&st.pool, hours)
+                        .await
+                        .unwrap_or_else(|_| json!({}));
+                    json_resp(
+                        StatusCode::OK,
+                        json!({ "ops": ops, "wakes": wakes, "window_hours": hours }),
+                    )
+                }
                 Err(e) => ctrl_err_resp(e),
             }
         }
@@ -4474,13 +4479,21 @@ async fn api_post_handler(
                 .get("remember")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let mut pub_meta = req.get("metadata").cloned().unwrap_or_else(|| json!({}));
+            if req.get("no_wake").and_then(|v| v.as_bool()) == Some(true)
+                || req.get("no_reply_needed").and_then(|v| v.as_bool()) == Some(true)
+            {
+                if let Some(m) = pub_meta.as_object_mut() {
+                    m.insert("no_wake".to_string(), json!(true));
+                }
+            }
             let opts = PublishOpts {
                 intent: req
                     .get("intent")
                     .and_then(|v| v.as_str())
                     .unwrap_or("message")
                     .to_string(),
-                metadata: req.get("metadata").cloned().unwrap_or_else(|| json!({})),
+                metadata: pub_meta,
                 description: req
                     .get("description")
                     .and_then(|v| v.as_str())
@@ -4796,6 +4809,14 @@ async fn api_post_handler(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let content = req.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let mut send_meta = req.get("metadata").cloned().unwrap_or_else(|| json!({}));
+            if req.get("no_wake").and_then(|v| v.as_bool()) == Some(true)
+                || req.get("no_reply_needed").and_then(|v| v.as_bool()) == Some(true)
+            {
+                if let Some(m) = send_meta.as_object_mut() {
+                    m.insert("no_wake".to_string(), json!(true));
+                }
+            }
             let opts = SendOpts {
                 subject: req
                     .get("subject")
@@ -4829,12 +4850,83 @@ async fn api_post_handler(
                     .get("in_reply_to")
                     .and_then(|v| v.as_i64())
                     .filter(|&x| x > 0),
-                metadata: req.get("metadata").cloned().unwrap_or_else(|| json!({})),
+                metadata: send_meta,
             };
             Control::inbox_send(&st.pool, &ns, to_s, from_s, pid, content, &opts)
                 .await
                 .map(|v| (StatusCode::OK, v))
                 .map_err(ctrl_err_resp)
+        }
+        "/wake/check" => {
+            let target = req
+                .get("session_name")
+                .or_else(|| req.get("target_session"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "session_name required" }));
+            }
+            let sender = req.get("sender_session").and_then(|v| v.as_str()).unwrap_or("");
+            let channel = req.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+            let explicit_tk = req.get("thread_key").and_then(|v| v.as_str()).unwrap_or("");
+            let source = req.get("source").and_then(|v| v.as_str()).unwrap_or("stop_hook");
+            let msg_ids: Vec<i64> = req
+                .get("message_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            let tk = crate::control::wake_thread_key(channel, sender, target, explicit_tk);
+            let policy = crate::control::WakePolicy::from_env();
+            match Control::check_wake_budget(&st.pool, &ns, target, &tk, &policy).await {
+                Ok(crate::control::WakeDecision::Fire) => {
+                    let _ = Control::record_wake_event(
+                        &st.pool, &ns, target, sender, &tk, channel, &msg_ids, source, "fired", "",
+                    )
+                    .await;
+                    Ok((StatusCode::OK, json!({ "allow": true, "thread_key": tk })))
+                }
+                Ok(crate::control::WakeDecision::Suppress { outcome, reason }) => {
+                    let _ = Control::record_wake_event(
+                        &st.pool, &ns, target, sender, &tk, channel, &msg_ids, source, &outcome, &reason,
+                    )
+                    .await;
+                    Ok((StatusCode::OK, json!({ "allow": false, "outcome": outcome, "reason": reason })))
+                }
+                Ok(crate::control::WakeDecision::PauseThread { thread_key, hops, should_notify_owner }) => {
+                    let reason = format!(
+                        "thread {} reached {} agent-to-agent wake hops in {}m; paused for owner review",
+                        thread_key, hops, policy.thread_window_mins
+                    );
+                    let _ = Control::record_wake_event(
+                        &st.pool, &ns, target, sender, &thread_key, channel, &msg_ids, source,
+                        "suppressed_hop_limit", &reason,
+                    )
+                    .await;
+                    if should_notify_owner && !channel.is_empty() {
+                        let notice = PublishOpts {
+                            intent: "status".to_string(),
+                            metadata: json!({ "no_wake": true, "wake_pause": true, "thread_key": thread_key }),
+                            ..Default::default()
+                        };
+                        let _ = Control::channel_publish(
+                            &st.pool,
+                            &ns,
+                            channel,
+                            target,
+                            pid,
+                            &format!(
+                                "[memnos] Paused automatic agent-to-agent wakes on this thread after {} hops in {}m (no reply needed — owner input requested before continuing).",
+                                hops, policy.thread_window_mins
+                            ),
+                            &notice,
+                        )
+                        .await;
+                    }
+                    Ok((StatusCode::OK, json!({ "allow": false, "outcome": "suppressed_hop_limit", "reason": reason, "paused": true })))
+                }
+                Err(e) => Err(ctrl_err_resp(e)),
+            }
         }
         "/inbox/recall" | "/inbox/retract" => {
             let mid = req

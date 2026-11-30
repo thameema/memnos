@@ -488,6 +488,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "remember": {"type": "boolean"},
                 "reply_to": {"type": "integer"},
                 "claimable": {"type": "boolean"},
+                "no_wake": {"type": "boolean", "description": "Suppress automatic peer terminal wake for this message (e.g. FYI / no reply needed)"},
                 "namespace": {"type": "string"}
             }),
             &["channel", "content"],
@@ -579,6 +580,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "thread_key": {"type": "string"},
                 "replaces_id": {"type": "integer"},
                 "replace_pending": {"type": "boolean"},
+                "no_wake": {"type": "boolean", "description": "Suppress automatic peer terminal wake for this inbox item"},
                 "sender_session": {"type": "string"},
                 "namespace": {"type": "string"}
             }),
@@ -875,6 +877,9 @@ pub fn dispatch_tool_call(ctx: &McpContext, name: &str, args: &Value) -> Result<
             if let Some(rt) = args.get("reply_to").and_then(|v| v.as_i64()).filter(|&x| x > 0) {
                 body["metadata"] = json!({"reply_to": rt});
             }
+            if args.get("no_wake").and_then(|v| v.as_bool()) == Some(true) {
+                body["no_wake"] = json!(true);
+            }
             ctx.post("/channel/publish", &body, 15)
                 .map(|o| serde_json::to_string(&o).unwrap_or_default())
                 .or_else(|e| Ok(format!("(memnos channel_publish: {})", e)))
@@ -1011,6 +1016,9 @@ pub fn dispatch_tool_call(ctx: &McpContext, name: &str, args: &Value) -> Result<
             });
             if let Some(rid) = args.get("replaces_id").and_then(|v| v.as_i64()).filter(|&x| x > 0) {
                 body["replaces_id"] = json!(rid);
+            }
+            if args.get("no_wake").and_then(|v| v.as_bool()) == Some(true) {
+                body["no_wake"] = json!(true);
             }
             ctx.post("/inbox/send", &body, 10)
                 .map(|o| serde_json::to_string(&o).unwrap_or_default())
