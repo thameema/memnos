@@ -3503,6 +3503,29 @@ async fn api_post_handler(
                 .get("max_chars")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(9000) as usize;
+            let pins_only = req
+                .get("pins_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let max_said_chars = req
+                .get("max_said_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(64, 8000));
+            let compact = req
+                .get("compact")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let exclude_keys: HashSet<String> = req
+                .get("exclude_keys")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .take(500)
+                        .collect()
+                })
+                .unwrap_or_default();
             let subject = req
                 .get("subject")
                 .and_then(|v| v.as_str())
@@ -3571,6 +3594,10 @@ async fn api_post_handler(
                     viewer: principal_name.clone(),
                     principal_id: Some(pid),
                     repo_root,
+                    pins_only,
+                    max_said_chars,
+                    compact,
+                    exclude_keys: exclude_keys.clone(),
                 };
                 match st.store.recall_wide(&ordered, query, &opts).await {
                     Ok(v) => Ok((StatusCode::OK, v)),
@@ -3637,6 +3664,10 @@ async fn api_post_handler(
                     viewer: principal_name.clone(),
                     principal_id: Some(pid),
                     repo_root,
+                    pins_only,
+                    max_said_chars,
+                    compact,
+                    exclude_keys,
                 };
                 let res = match path {
                     "/memory/search" => st.store.memory_search(&ns, query, &opts).await,
