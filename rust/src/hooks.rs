@@ -2098,51 +2098,118 @@ fn hook_remember(data: &Value, ns: &str, url: &str, token: &str, agy: bool) {
                     .map(|arr| {
                         arr.iter()
                             .filter(|m| {
-                                matches!(
-                                    m.get("intent").and_then(|v| v.as_str()),
-                                    Some("task" | "review_request" | "question" | "critique" | "handoff")
-                                )
+                                let intent = m.get("intent").and_then(|v| v.as_str()).unwrap_or("");
+                                let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                                let meta = m.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                                crate::control::is_actionable_wake_intent(intent)
+                                    && !crate::control::is_wake_suppressed(&meta, content)
                             })
                             .cloned()
                             .collect()
                     })
                     .unwrap_or_default();
-                let inb = pr
+                let inb: Vec<Value> = pr
                     .get("inbox_items")
                     .and_then(|v| v.as_array())
-                    .cloned()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|it| {
+                                let intent = it.get("intent").and_then(|v| v.as_str()).unwrap_or("task");
+                                let content = it.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                                let meta = it.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                                crate::control::is_actionable_wake_intent(intent)
+                                    && !crate::control::is_wake_suppressed(&meta, content)
+                            })
+                            .cloned()
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if !msgs.is_empty() || !inb.is_empty() {
-                    let hop_dir = memnos_dir().join("sessmark");
-                    let _ = fs::create_dir_all(&hop_dir);
-                    let safe_sn: String = sn
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let hop_file = hop_dir.join(format!("stophop_{}", safe_sn));
-                    let mut hops = 0usize;
-                    if let Ok(meta) = fs::metadata(&hop_file) {
-                        if let Ok(mtime) = meta.modified() {
-                            if SystemTime::now()
-                                .duration_since(mtime)
-                                .unwrap_or(Duration::from_secs(9999))
-                                < Duration::from_secs(600)
-                            {
-                                hops = fs::read_to_string(&hop_file)
-                                    .ok()
-                                    .and_then(|s| s.trim().parse::<usize>().ok())
-                                    .unwrap_or(0);
-                            }
+                    let lead_sender = inb
+                        .last()
+                        .and_then(|x| x.get("from_session").and_then(|v| v.as_str()))
+                        .or_else(|| msgs.last().and_then(|x| x.get("sender_session").and_then(|v| v.as_str())))
+                        .unwrap_or("");
+                    let lead_ch = msgs
+                        .last()
+                        .and_then(|x| x.get("channel").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    let lead_tk = inb
+                        .last()
+                        .and_then(|x| x.get("thread_key").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    let mut all_ids: Vec<i64> = Vec::new();
+                    for m in &msgs {
+                        if let Some(id) = m.get("id").and_then(|v| v.as_i64()) {
+                            all_ids.push(id);
                         }
                     }
-                    if hops < 6 {
-                        let _ = fs::write(&hop_file, (hops + 1).to_string());
+                    for it in &inb {
+                        if let Some(id) = it.get("id").and_then(|v| v.as_i64()) {
+                            all_ids.push(id);
+                        }
+                    }
+                    // Consult shared server wake policy (daily budget, cooldown, per-thread hop limit)
+                    let server_allow = http_post(
+                        &format!("{}/wake/check", url),
+                        token,
+                        &json!({
+                            "namespace": ns,
+                            "session_name": sn,
+                            "sender_session": lead_sender,
+                            "channel": lead_ch,
+                            "thread_key": lead_tk,
+                            "message_ids": all_ids,
+                            "source": "stop_hook",
+                        }),
+                        1500,
+                    )
+                    .ok()
+                    .and_then(|v| v.get("allow").and_then(|b| b.as_bool()));
+
+                    let allow = match server_allow {
+                        Some(b) => b,
+                        None => {
+                            // Offline/legacy fallback: local bounded hop counter (default 4 / 10m)
+                            let hop_dir = memnos_dir().join("sessmark");
+                            let _ = fs::create_dir_all(&hop_dir);
+                            let safe_sn: String = sn
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            let hop_file = hop_dir.join(format!("stophop_{}", safe_sn));
+                            let mut hops = 0usize;
+                            if let Ok(meta) = fs::metadata(&hop_file) {
+                                if let Ok(mtime) = meta.modified() {
+                                    if SystemTime::now()
+                                        .duration_since(mtime)
+                                        .unwrap_or(Duration::from_secs(9999))
+                                        < Duration::from_secs(600)
+                                    {
+                                        hops = fs::read_to_string(&hop_file)
+                                            .ok()
+                                            .and_then(|s| s.trim().parse::<usize>().ok())
+                                            .unwrap_or(0);
+                                    }
+                                }
+                            }
+                            let max_hops = crate::control::WakePolicy::from_env().max_thread_hops.max(1);
+                            if hops < max_hops {
+                                let _ = fs::write(&hop_file, (hops + 1).to_string());
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+
+                    if allow {
                         let mut summary = if msgs.is_empty() {
                             String::new()
                         } else {

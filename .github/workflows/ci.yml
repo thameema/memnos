@@ -289,3 +289,4 @@ jobs:
           cargo test --lib runtime_sync_and_async_concurrent_writes_no_deadlock -- --ignored --test-threads=1 --nocapture
           cargo test --lib runtime_heartbeat_audit_suppression -- --ignored --test-threads=1 --nocapture
           cargo test --lib runtime_workspace_rename_blocks -- --ignored --test-threads=1 --nocapture
+          cargo test --lib runtime_wake_budget_hop_limit_and_stats -- --ignored --test-threads=1 --nocapture
