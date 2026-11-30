@@ -14,8 +14,9 @@ use crate::code_anchors;
 use crate::control::Control;
 use crate::embed::{canonical_embed_family, vlit, Embedder};
 use crate::extract::{
-    estimate_cost_usd, extract_developer_signals, filter_assistant_facts, is_assistant_speaker,
-    normalize_predicate, ExtractProfile, ExtractedFact, Extractor,
+    estimate_cost_usd, extract_developer_signals, filter_assistant_facts,
+    is_assistant_chatter_fact, is_assistant_speaker, is_wake_doorbell_noise, normalize_predicate,
+    ExtractProfile, ExtractedFact, Extractor,
 };
 use crate::predicates::supersedable;
 use crate::redact::redact;
@@ -28,6 +29,7 @@ use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::Notify;
@@ -1031,6 +1033,31 @@ pub fn extraction_lease_secs() -> i64 {
         .and_then(|s| s.trim().parse::<i64>().ok())
         .unwrap_or(120)
         .clamp(10, 3600)
+}
+
+#[derive(Debug, Clone)]
+pub struct OptimizeOpts {
+    pub dry_run: bool,
+    pub batch_limit: usize,
+    pub cold_days: i64,
+    pub chatter_min_age_days: i64,
+    pub duplicate_cos_dist: f64,
+    pub run_graph_and_episodes: bool,
+    pub run_vacuum: bool,
+}
+
+impl Default for OptimizeOpts {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            batch_limit: 200,
+            cold_days: 90,
+            chatter_min_age_days: 7,
+            duplicate_cos_dist: 0.04,
+            run_graph_and_episodes: true,
+            run_vacuum: false,
+        }
+    }
 }
 
 pub struct BrainStore {
@@ -5084,6 +5111,553 @@ impl BrainStore {
                   "entities_removed": cleanup["removed"], "entities_embedded": cleanup["embedded"], "dossiers": dossiers}))
     }
 
+    /// Deterministic, non-destructive noise retirement & storage compaction (zero LLM calls,
+    /// zero hard deletes of semantic facts). Safe for both interactive `memnos optimize` and
+    /// idle/off-peak background compaction.
+    ///
+    /// Passes per namespace:
+    /// 1. Soft-retire (`expired_at = now()`) wake-doorbell boilerplate and old low-signal
+    ///    assistant narration (never touches constraints, decisions, fixes, incidents, preferences,
+    ///    or restated facts).
+    /// 2. Fold exact normalized-statement duplicates and tight same-subject near-duplicates
+    ///    (`dist <= duplicate_cos_dist`) into the highest-salience/restated survivor via
+    ///    `bump_restatement_g()` + soft-expiring the duplicate (`superseded_by = keep_id`).
+    /// 3. Compact cold expired embeddings (`SET embedding = NULL`) on already-expired/superseded
+    ///    non-constraint facts older than `cold_days` while preserving full text & provenance.
+    /// 4. Optional episode salience decay + invalid entity-graph cleanup (reusing existing helpers).
+    /// 5. Optional non-blocking `VACUUM (ANALYZE)` (never `VACUUM FULL`).
+    ///
+    /// If `activity_guard` is provided (`(&AtomicU64, snapshot)`), the optimizer checks between
+    /// namespaces and passes and yields early (`"yielded": true`) as soon as live traffic arrives.
+    pub async fn optimize_namespace(
+        &self,
+        namespace: Option<&str>,
+        opts: &OptimizeOpts,
+        activity_guard: Option<(&AtomicU64, u64)>,
+    ) -> Result<Value, String> {
+        let t0 = Instant::now();
+        let s = &self.schema;
+        let batch_limit = opts.batch_limit.clamp(1, 50_000);
+        let cold_days = opts.cold_days.clamp(0, 36_500) as i32;
+        let chatter_days = opts.chatter_min_age_days.clamp(0, 36_500) as i32;
+        let cos_dist = opts.duplicate_cos_dist.clamp(0.001, 0.15);
+
+        let is_interrupted = || -> bool {
+            if let Some((counter, snap)) = activity_guard {
+                counter.load(Ordering::Relaxed) != snap
+            } else {
+                false
+            }
+        };
+
+        let target_namespaces: Vec<String> = if let Some(ns) = namespace.map(str::trim).filter(|x| !x.is_empty()) {
+            vec![ns.to_string()]
+        } else {
+            let rows = self
+                .q(
+                    &format!(
+                        "SELECT namespace FROM (
+                            SELECT DISTINCT namespace FROM {s}.semantic
+                            UNION
+                            SELECT DISTINCT namespace FROM {s}.episodic
+                            UNION
+                            SELECT DISTINCT namespace FROM {s}.entities
+                         ) u ORDER BY 1"
+                    ),
+                    &[],
+                )
+                .await?;
+            rows.iter()
+                .map(|r| s_of(r, "namespace").to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        };
+
+        let elem_bytes: f64 = if self.vt() == "halfvec" { 2.0 } else { 4.0 };
+        // Vector column + HNSW graph index overhead (~2.2x raw vector bytes)
+        let bytes_per_embedding = (self.col_dim() as f64) * elem_bytes * 2.2;
+
+        let mut per_ns: Vec<Value> = Vec::with_capacity(target_namespaces.len());
+        let mut tot_live: u64 = 0;
+        let mut tot_wake_noise: u64 = 0;
+        let mut tot_assistant_chatter: u64 = 0;
+        let mut tot_exact_dups: u64 = 0;
+        let mut tot_near_dups: u64 = 0;
+        let mut tot_cold_emb: u64 = 0;
+        let mut tot_invalid_ents: u64 = 0;
+        let mut tot_episodes_decayed: u64 = 0;
+        let mut yielded = false;
+        let mut any_batch_capped = false;
+
+        for ns in &target_namespaces {
+            if is_interrupted() {
+                yielded = true;
+                break;
+            }
+
+            let c = self.conn().await?;
+            let live_facts: u64 = c
+                .query_one(
+                    &format!(
+                        "SELECT count(*)::bigint AS n FROM {s}.semantic
+                         WHERE namespace = $1 AND expired_at IS NULL AND valid_to IS NULL"
+                    ),
+                    &[ns],
+                )
+                .await
+                .map(|r| r.get::<_, i64>("n").max(0) as u64)
+                .unwrap_or(0);
+            tot_live += live_facts;
+
+            // --- Pass 1: Deterministic noise soft-retirement (never hard-delete) ---
+            let scan_limit: i64 = if opts.dry_run { 100_000 } else { (batch_limit as i64 * 10).clamp(1_000, 100_000) };
+            let cand_rows = c
+                .query(
+                    &format!(
+                        "SELECT id, statement, COALESCE(subject_entity, '') AS subj,
+                                COALESCE(predicate, '') AS pred, source_speaker,
+                                (observed_at <= now() - make_interval(days => $2)) AS chatter_old
+                         FROM {s}.semantic
+                         WHERE namespace = $1
+                           AND kind = 'fact'
+                           AND expired_at IS NULL
+                           AND valid_to IS NULL
+                           AND constraint_retired_at IS NULL
+                           AND COALESCE(memory_type, '') NOT IN ('constraint', 'decision', 'fix', 'incident', 'preference')
+                           AND COALESCE(restatements, 0) = 0
+                         ORDER BY id ASC
+                         LIMIT $3"
+                    ),
+                    &[ns, &chatter_days, &scan_limit],
+                )
+                .await
+                .map_err(de)?;
+
+            let mut wake_ids: Vec<i64> = Vec::new();
+            let mut chatter_ids: Vec<i64> = Vec::new();
+            for r in &cand_rows {
+                let id: i64 = r.get("id");
+                let stmt: String = r.get("statement");
+                let subj: String = r.get("subj");
+                let pred: String = r.get("pred");
+                let spk: Option<String> = r.get("source_speaker");
+                let chatter_old: bool = r.get("chatter_old");
+                if is_wake_doorbell_noise(&stmt) {
+                    wake_ids.push(id);
+                } else if chatter_old
+                    && is_assistant_speaker(spk.as_deref())
+                    && is_assistant_chatter_fact(&subj, &pred, &stmt)
+                {
+                    chatter_ids.push(id);
+                }
+            }
+
+            let mut retired_ids: HashSet<i64> = HashSet::new();
+            let (wake_count, chatter_count) = if opts.dry_run {
+                for id in &wake_ids {
+                    retired_ids.insert(*id);
+                }
+                for id in &chatter_ids {
+                    retired_ids.insert(*id);
+                }
+                (wake_ids.len() as u64, chatter_ids.len() as u64)
+            } else {
+                let mut to_retire: Vec<i64> = Vec::new();
+                let mut w_applied: u64 = 0;
+                let mut ch_applied: u64 = 0;
+                for id in &wake_ids {
+                    if to_retire.len() >= batch_limit {
+                        any_batch_capped = true;
+                        break;
+                    }
+                    to_retire.push(*id);
+                    retired_ids.insert(*id);
+                    w_applied += 1;
+                }
+                for id in &chatter_ids {
+                    if to_retire.len() >= batch_limit {
+                        any_batch_capped = true;
+                        break;
+                    }
+                    to_retire.push(*id);
+                    retired_ids.insert(*id);
+                    ch_applied += 1;
+                }
+                if !to_retire.is_empty() {
+                    c.execute(
+                        format!(
+                            "UPDATE {s}.semantic
+                             SET expired_at = now(), valid_to = COALESCE(valid_to, now())
+                             WHERE id = ANY($1) AND expired_at IS NULL"
+                        )
+                        .as_str(),
+                        &[&to_retire],
+                    )
+                    .await
+                    .map_err(de)?;
+                }
+                (w_applied, ch_applied)
+            };
+
+            if is_interrupted() {
+                yielded = true;
+                drop(c);
+                tot_wake_noise += wake_count;
+                tot_assistant_chatter += chatter_count;
+                per_ns.push(json!({
+                    "namespace": ns,
+                    "live_facts": live_facts,
+                    "wake_noise": wake_count,
+                    "assistant_chatter": chatter_count,
+                    "yielded": true,
+                }));
+                break;
+            }
+
+            // --- Pass 2a: Exact normalized-statement duplicate folding ---
+            let exact_rows = c
+                .query(
+                    &format!(
+                        "WITH ranked AS (
+                            SELECT id,
+                                   first_value(id) OVER (
+                                       PARTITION BY lower(regexp_replace(btrim(statement), '\\s+', ' ', 'g'))
+                                       ORDER BY COALESCE(restatements, 0) DESC, salience DESC, id DESC
+                                   ) AS keep_id,
+                                   row_number() OVER (
+                                       PARTITION BY lower(regexp_replace(btrim(statement), '\\s+', ' ', 'g'))
+                                       ORDER BY COALESCE(restatements, 0) DESC, salience DESC, id DESC
+                                   ) AS rn,
+                                   source_turn_ids
+                            FROM {s}.semantic
+                            WHERE namespace = $1
+                              AND kind = 'fact'
+                              AND expired_at IS NULL
+                              AND valid_to IS NULL
+                              AND constraint_retired_at IS NULL
+                              AND COALESCE(memory_type, '') <> 'constraint'
+                         )
+                         SELECT keep_id, id AS dup_id, source_turn_ids
+                         FROM ranked
+                         WHERE rn > 1
+                         ORDER BY dup_id ASC"
+                    ),
+                    &[ns],
+                )
+                .await
+                .map_err(de)?;
+
+            let mut folded_ids: HashSet<i64> = HashSet::new();
+            let mut exact_dups: u64 = 0;
+            for r in &exact_rows {
+                let keep_id: i64 = r.get("keep_id");
+                let dup_id: i64 = r.get("dup_id");
+                if retired_ids.contains(&keep_id)
+                    || retired_ids.contains(&dup_id)
+                    || folded_ids.contains(&keep_id)
+                    || !folded_ids.insert(dup_id)
+                {
+                    continue;
+                }
+                if opts.dry_run {
+                    exact_dups += 1;
+                } else {
+                    if (exact_dups as usize) >= batch_limit {
+                        any_batch_capped = true;
+                        break;
+                    }
+                    let turns: Vec<i64> = r
+                        .get::<_, Option<Vec<i64>>>("source_turn_ids")
+                        .unwrap_or_default();
+                    let client: &Client = &c;
+                    self.bump_restatement_g(client, keep_id, &turns).await?;
+                    c.execute(
+                        format!(
+                            "UPDATE {s}.semantic
+                             SET expired_at = now(), valid_to = COALESCE(valid_to, now()), superseded_by = $1
+                             WHERE id = $2 AND expired_at IS NULL"
+                        )
+                        .as_str(),
+                        &[&keep_id, &dup_id],
+                    )
+                    .await
+                    .map_err(de)?;
+                    exact_dups += 1;
+                }
+            }
+
+            // --- Pass 2b: Same-subject near-duplicate cosine folding ---
+            let near_rows = c
+                .query(
+                    &format!(
+                        "WITH recent AS (
+                            SELECT id,
+                                   lower(coalesce(subject_entity, '')) AS subj,
+                                   lower(coalesce(predicate, '')) AS pred,
+                                   lower(coalesce(object, '')) AS obj,
+                                   COALESCE(restatements, 0) AS restatements,
+                                   COALESCE(salience, 0.0)::float8 AS salience,
+                                   source_turn_ids,
+                                   embedding
+                            FROM {s}.semantic
+                            WHERE namespace = $1
+                              AND kind = 'fact'
+                              AND COALESCE(memory_type, '') <> 'constraint'
+                              AND constraint_retired_at IS NULL
+                              AND valid_to IS NULL
+                              AND expired_at IS NULL
+                              AND embedding IS NOT NULL
+                            ORDER BY id DESC
+                            LIMIT 1000
+                         )
+                         SELECT a.id AS id_a, a.restatements AS r_a, a.salience AS s_a, a.source_turn_ids AS turns_a,
+                                b.id AS id_b, b.restatements AS r_b, b.salience AS s_b, b.source_turn_ids AS turns_b
+                         FROM recent a
+                         JOIN recent b ON a.id < b.id
+                           AND a.subj = b.subj
+                           AND a.subj <> ''
+                           AND (a.embedding <=> b.embedding) <= $2::float8
+                           AND (a.pred = b.pred OR a.obj = b.obj OR (a.embedding <=> b.embedding) <= 0.025)
+                         ORDER BY (a.embedding <=> b.embedding) ASC, b.id ASC"
+                    ),
+                    &[ns, &cos_dist],
+                )
+                .await
+                .map_err(de)?;
+
+            let mut near_dups: u64 = 0;
+            for r in &near_rows {
+                let id_a: i64 = r.get("id_a");
+                let id_b: i64 = r.get("id_b");
+                if retired_ids.contains(&id_a)
+                    || retired_ids.contains(&id_b)
+                    || folded_ids.contains(&id_a)
+                    || folded_ids.contains(&id_b)
+                {
+                    continue;
+                }
+                let r_a: i32 = r.get("r_a");
+                let r_b: i32 = r.get("r_b");
+                let s_a: f64 = r.get("s_a");
+                let s_b: f64 = r.get("s_b");
+                // Keep the row with higher restatements, then salience, then newer id
+                let a_wins = (r_a, s_a.to_bits(), id_a) > (r_b, s_b.to_bits(), id_b);
+                let (keep_id, dup_id, dup_turns) = if a_wins {
+                    (
+                        id_a,
+                        id_b,
+                        r.get::<_, Option<Vec<i64>>>("turns_b").unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        id_b,
+                        id_a,
+                        r.get::<_, Option<Vec<i64>>>("turns_a").unwrap_or_default(),
+                    )
+                };
+                if !folded_ids.insert(dup_id) {
+                    continue;
+                }
+                if opts.dry_run {
+                    near_dups += 1;
+                } else {
+                    if (near_dups as usize) >= batch_limit {
+                        any_batch_capped = true;
+                        break;
+                    }
+                    let client: &Client = &c;
+                    self.bump_restatement_g(client, keep_id, &dup_turns).await?;
+                    c.execute(
+                        format!(
+                            "UPDATE {s}.semantic
+                             SET expired_at = now(), valid_to = COALESCE(valid_to, now()), superseded_by = $1
+                             WHERE id = $2 AND expired_at IS NULL"
+                        )
+                        .as_str(),
+                        &[&keep_id, &dup_id],
+                    )
+                    .await
+                    .map_err(de)?;
+                    near_dups += 1;
+                }
+            }
+
+            if is_interrupted() {
+                yielded = true;
+                drop(c);
+                tot_wake_noise += wake_count;
+                tot_assistant_chatter += chatter_count;
+                tot_exact_dups += exact_dups;
+                tot_near_dups += near_dups;
+                per_ns.push(json!({
+                    "namespace": ns,
+                    "live_facts": live_facts,
+                    "wake_noise": wake_count,
+                    "assistant_chatter": chatter_count,
+                    "exact_duplicates": exact_dups,
+                    "near_duplicates": near_dups,
+                    "yielded": true,
+                }));
+                break;
+            }
+
+            // --- Pass 3: Cold expired-embedding compaction (preserves text & provenance) ---
+            let cold_embeddings: u64 = if opts.dry_run {
+                let r = c
+                    .query_one(
+                        &format!(
+                            "SELECT count(*)::bigint AS n FROM {s}.semantic
+                             WHERE namespace = $1
+                               AND embedding IS NOT NULL
+                               AND (expired_at IS NOT NULL OR valid_to IS NOT NULL)
+                               AND COALESCE(expired_at, valid_to, observed_at) <= now() - make_interval(days => $2)
+                               AND kind <> 'constraint'
+                               AND COALESCE(memory_type, '') <> 'constraint'"
+                        ),
+                        &[ns, &cold_days],
+                    )
+                    .await
+                    .map_err(de)?;
+                r.get::<_, i64>("n").max(0) as u64
+            } else {
+                let lim = batch_limit as i64;
+                let n = c
+                    .execute(
+                        format!(
+                            "WITH target AS (
+                                SELECT id FROM {s}.semantic
+                                WHERE namespace = $1
+                                  AND embedding IS NOT NULL
+                                  AND (expired_at IS NOT NULL OR valid_to IS NOT NULL)
+                                  AND COALESCE(expired_at, valid_to, observed_at) <= now() - make_interval(days => $2)
+                                  AND kind <> 'constraint'
+                                  AND COALESCE(memory_type, '') <> 'constraint'
+                                ORDER BY id ASC
+                                LIMIT $3
+                             )
+                             UPDATE {s}.semantic tgt
+                             SET embedding = NULL
+                             FROM target
+                             WHERE tgt.id = target.id"
+                        )
+                        .as_str(),
+                        &[ns, &cold_days, &lim],
+                    )
+                    .await
+                    .map_err(de)?;
+                if (n as usize) >= batch_limit {
+                    any_batch_capped = true;
+                }
+                n
+            };
+            drop(c);
+
+            // --- Pass 4: Episode decay + entity-graph hygiene ---
+            let mut invalid_entities: u64 = 0;
+            let mut episodes_decayed: u64 = 0;
+            if opts.run_graph_and_episodes && !is_interrupted() {
+                if let Ok(cl) = self.cleanup_entity_graph(ns, opts.dry_run).await {
+                    invalid_entities = if opts.dry_run {
+                        cl["invalid_entities"].as_u64().unwrap_or(0)
+                    } else {
+                        cl["removed"].as_u64().unwrap_or(0)
+                    };
+                }
+                if !opts.dry_run && !is_interrupted() {
+                    if let Ok(dec) = self.decay_episodes(ns, 30.0).await {
+                        episodes_decayed = dec["updated"].as_u64().unwrap_or(0);
+                    }
+                }
+            }
+
+            let ns_reclaim_mb = ((cold_embeddings as f64) * bytes_per_embedding) / (1024.0 * 1024.0);
+            tot_wake_noise += wake_count;
+            tot_assistant_chatter += chatter_count;
+            tot_exact_dups += exact_dups;
+            tot_near_dups += near_dups;
+            tot_cold_emb += cold_embeddings;
+            tot_invalid_ents += invalid_entities;
+            tot_episodes_decayed += episodes_decayed;
+
+            per_ns.push(json!({
+                "namespace": ns,
+                "live_facts": live_facts,
+                "wake_noise": wake_count,
+                "assistant_chatter": chatter_count,
+                "exact_duplicates": exact_dups,
+                "near_duplicates": near_dups,
+                "cold_embeddings": cold_embeddings,
+                "invalid_entities": invalid_entities,
+                "episodes_decayed": episodes_decayed,
+                "estimated_reclaim_mb": (ns_reclaim_mb * 100.0).round() / 100.0,
+            }));
+        }
+
+        // --- Pass 5: Non-blocking VACUUM (ANALYZE) on modified/bloated tables (never VACUUM FULL) ---
+        let mut tables_vacuumed: u64 = 0;
+        let mut tables_analyzed: u64 = 0;
+        let total_mutated =
+            tot_wake_noise + tot_assistant_chatter + tot_exact_dups + tot_near_dups + tot_cold_emb + tot_invalid_ents;
+        if !opts.dry_run && opts.run_vacuum && !yielded && !is_interrupted() {
+            if let Ok(c) = self.conn().await {
+                let dead_rows = c
+                    .query(
+                        "SELECT relname, n_dead_tup::bigint AS dead
+                         FROM pg_stat_user_tables
+                         WHERE schemaname = $1",
+                        &[s],
+                    )
+                    .await
+                    .unwrap_or_default();
+                let mut dead_map: HashMap<String, i64> = HashMap::new();
+                for dr in dead_rows {
+                    dead_map.insert(dr.get::<_, String>("relname"), dr.get::<_, i64>("dead"));
+                }
+                for tbl in ["semantic", "entities", "mentions", "edges", "episodic"] {
+                    if is_interrupted() {
+                        yielded = true;
+                        break;
+                    }
+                    let fq = format!("{s}.{tbl}");
+                    let dead = dead_map.get(tbl).copied().unwrap_or(0);
+                    let sql = if dead >= 100 || (tbl == "semantic" && total_mutated > 0) {
+                        tables_vacuumed += 1;
+                        format!("VACUUM (ANALYZE) {fq};")
+                    } else {
+                        tables_analyzed += 1;
+                        format!("ANALYZE {fq};")
+                    };
+                    let _ = c.batch_execute(&sql).await;
+                }
+            }
+        }
+
+        let total_reclaim_mb = ((tot_cold_emb as f64) * bytes_per_embedding) / (1024.0 * 1024.0);
+        Ok(json!({
+            "ok": true,
+            "dry_run": opts.dry_run,
+            "schema": s,
+            "namespaces_scanned": per_ns.len(),
+            "yielded": yielded,
+            "batch_capped": any_batch_capped,
+            "elapsed_ms": t0.elapsed().as_millis() as u64,
+            "totals": {
+                "live_facts": tot_live,
+                "wake_noise": tot_wake_noise,
+                "assistant_chatter": tot_assistant_chatter,
+                "exact_duplicates": tot_exact_dups,
+                "near_duplicates": tot_near_dups,
+                "cold_embeddings": tot_cold_emb,
+                "invalid_entities": tot_invalid_ents,
+                "episodes_decayed": tot_episodes_decayed,
+                "estimated_reclaim_mb": (total_reclaim_mb * 100.0).round() / 100.0,
+                "tables_vacuumed": tables_vacuumed,
+                "tables_analyzed": tables_analyzed,
+            },
+            "by_namespace": per_ns,
+        }))
+    }
+
     /// Copy memories from `src_ns` into `dst_ns` (same tenant schema): raw turns and live facts
     /// (embeddings carried over, so nothing is re-embedded), restricted to `memory_types` when
     /// non-empty. Rows already present in the destination (same text and timestamp) are skipped,
@@ -7059,5 +7633,192 @@ mod tests {
         let (ctx_s, keys_s) = render_context_with_opts_and_keys(&filtered, 3000, None, None, None);
         assert!(ctx_s.contains("CONSTRAINT:"));
         assert!(keys_s.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_optimize_dry_run_and_execute_compacts_noise_safely() {
+        let dsn = std::env::var("MEMNOS_TEST_DSN").expect("MEMNOS_TEST_DSN required");
+        let pool = crate::db::build_pool(&dsn, 8).expect("pool");
+        let schema = format!("t_opt_{}", std::process::id());
+        let ns = "proj:acme-app";
+
+        let emb = Arc::new(Embedder::synthetic_for_test(384, "test-opt"));
+        let ext = Arc::new(Extractor::with_endpoint("gpt-4o-mini", "http://127.0.0.1:1", ""));
+        let st = BrainStore::new(pool.clone(), Some(&schema), emb.clone(), ext).unwrap();
+        st.init_schema().await.unwrap();
+
+        // Build deterministic 384-d unit vectors for exact/near duplicate testing
+        let make_vec = |axis: usize, eps: f32| -> String {
+            let mut v = vec![0.0f32; 384];
+            v[axis] = 1.0;
+            if eps != 0.0 {
+                v[(axis + 1) % 384] = eps;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            vlit(&v)
+        };
+        let v_pin = make_vec(0, 0.0);
+        let v_dec = make_vec(1, 0.0);
+        let v_sig = make_vec(2, 0.0);
+        let v_wake1 = make_vec(3, 0.0);
+        let v_wake2 = make_vec(4, 0.0);
+        let v_chat1 = make_vec(5, 0.0);
+        let v_chat2 = make_vec(6, 0.0);
+        let v_dup_exact = make_vec(7, 0.0);
+        let v_near_a = make_vec(8, 0.0);
+        let v_near_b = make_vec(8, 0.05); // cosine dist ~0.0012 (<= 0.04)
+        let v_cold = make_vec(9, 0.0);
+        let v_warm_exp = make_vec(10, 0.0);
+
+        let vt = st.vt();
+        let c = st.conn().await.unwrap();
+        let ins = format!(
+            "INSERT INTO {s}.semantic(namespace, kind, statement, subject_entity, predicate, object, memory_type, source_speaker, observed_at, expired_at, valid_to, salience, restatements, embedding)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() - make_interval(days => $9), $10, $11, $12, $13, $14::text::{vt})
+             RETURNING id",
+            s = schema
+        );
+
+        let no_ts: Option<DateTime<Utc>> = None;
+        let cold_ts = Some(Utc::now() - chrono::Duration::days(120));
+        let warm_ts = Some(Utc::now() - chrono::Duration::days(10));
+
+        // 1. Pinned constraint (MUST survive untouched)
+        let id_pin: i64 = c.query_one(&ins, &[&ns, &"constraint", &"Always take a verified backup before migrations.", &"AcmeApp", &"rule", &"backup", &Some("constraint"), &Some("user"), &30i32, &no_ts, &no_ts, &1.0f32, &0i32, &v_pin]).await.unwrap().get(0);
+        // 2. Decision from assistant (MUST survive untouched)
+        let id_dec: i64 = c.query_one(&ins, &[&ns, &"fact", &"We chose PostgreSQL for transactional durability.", &"AcmeApp", &"decided", &"PostgreSQL", &Some("decision"), &Some("assistant"), &30i32, &no_ts, &no_ts, &0.9f32, &0i32, &v_dec]).await.unwrap().get(0);
+        // 3. High-signal assistant fact with PR + SHA (MUST survive untouched)
+        let id_sig: i64 = c.query_one(&ins, &[&ns, &"fact", &"PR #42 merged as a1b2c3d and deployed v0.2.6.", &"AcmeApp", &"merged_as", &"a1b2c3d", &Option::<&str>::None, &Some("assistant"), &30i32, &no_ts, &no_ts, &0.8f32, &0i32, &v_sig]).await.unwrap().get(0);
+        // 4-5. Wake doorbell boilerplate (MUST be soft-retired)
+        let id_wake1: i64 = c.query_one(&ins, &[&ns, &"fact", &"New Memnos message (#1001) for @worker in proj:acme-app — poll and process via memnos MCP.", &"worker", &"", &"", &Option::<&str>::None, &Some("user"), &1i32, &no_ts, &no_ts, &0.5f32, &0i32, &v_wake1]).await.unwrap().get(0);
+        let id_wake2: i64 = c.query_one(&ins, &[&ns, &"fact", &"The user asked to poll and process via memnos MCP.", &"user", &"", &"", &Option::<&str>::None, &Some("assistant"), &1i32, &no_ts, &no_ts, &0.5f32, &0i32, &v_wake2]).await.unwrap().get(0);
+        // 6-7. Old assistant chatter (MUST be soft-retired)
+        let id_chat1: i64 = c.query_one(&ins, &[&ns, &"fact", &"The assistant looked at the readme file.", &"assistant", &"did_activity", &"readme", &Option::<&str>::None, &Some("assistant"), &20i32, &no_ts, &no_ts, &0.3f32, &0i32, &v_chat1]).await.unwrap().get(0);
+        let id_chat2: i64 = c.query_one(&ins, &[&ns, &"fact", &"The agent plans to inspect the docs next.", &"agent", &"plans_to", &"inspect docs", &Option::<&str>::None, &Some("assistant"), &20i32, &no_ts, &no_ts, &0.3f32, &0i32, &v_chat2]).await.unwrap().get(0);
+        // 8-9. Exact normalized duplicates (1 must fold into survivor)
+        let id_ex1: i64 = c.query_one(&ins, &[&ns, &"fact", &"AcmeApp listens on port 8080.", &"AcmeApp", &"runs_on", &"8080", &Option::<&str>::None, &Some("user"), &10i32, &no_ts, &no_ts, &0.6f32, &0i32, &v_dup_exact]).await.unwrap().get(0);
+        let id_ex2: i64 = c.query_one(&ins, &[&ns, &"fact", &"  acmeapp   listens on port 8080. ", &"AcmeApp", &"runs_on", &"8080", &Option::<&str>::None, &Some("user"), &5i32, &no_ts, &no_ts, &0.8f32, &0i32, &v_dup_exact]).await.unwrap().get(0);
+        // 10-11. Near-duplicates (same subject + predicate + cosine dist <= 0.04; 1 must fold)
+        let id_near1: i64 = c.query_one(&ins, &[&ns, &"fact", &"payments-sync uses Redis for rate limiting.", &"payments-sync", &"uses", &"Redis", &Option::<&str>::None, &Some("user"), &10i32, &no_ts, &no_ts, &0.6f32, &0i32, &v_near_a]).await.unwrap().get(0);
+        let id_near2: i64 = c.query_one(&ins, &[&ns, &"fact", &"payments-sync uses Redis for API rate limiting.", &"payments-sync", &"uses", &"Redis", &Option::<&str>::None, &Some("user"), &4i32, &no_ts, &no_ts, &0.9f32, &0i32, &v_near_b]).await.unwrap().get(0);
+        // 12. Cold expired fact (> 90d old, with embedding — embedding MUST be nulled, row kept)
+        let id_cold: i64 = c.query_one(&ins, &[&ns, &"fact", &"Old staging host was staging-01.", &"AcmeApp", &"runs_on", &"staging-01", &Option::<&str>::None, &Some("user"), &150i32, &cold_ts, &cold_ts, &0.2f32, &0i32, &v_cold]).await.unwrap().get(0);
+        // 13. Recent expired fact (10d old — embedding MUST stay intact)
+        let id_warm_exp: i64 = c.query_one(&ins, &[&ns, &"fact", &"Previous canary port was 8081.", &"AcmeApp", &"runs_on", &"8081", &Option::<&str>::None, &Some("user"), &20i32, &warm_ts, &warm_ts, &0.2f32, &0i32, &v_warm_exp]).await.unwrap().get(0);
+        drop(c);
+
+        // A. Dry-run must report accurate counts and mutate 0 rows
+        let dry_opts = OptimizeOpts {
+            dry_run: true,
+            batch_limit: 200,
+            cold_days: 90,
+            chatter_min_age_days: 7,
+            duplicate_cos_dist: 0.04,
+            run_graph_and_episodes: true,
+            run_vacuum: false,
+        };
+        let dry = st.optimize_namespace(Some(ns), &dry_opts, None).await.unwrap();
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["totals"]["wake_noise"], 2, "dry: {dry}");
+        assert_eq!(dry["totals"]["assistant_chatter"], 2, "dry: {dry}");
+        assert_eq!(dry["totals"]["exact_duplicates"], 1, "dry: {dry}");
+        assert_eq!(dry["totals"]["near_duplicates"], 1, "dry: {dry}");
+        assert_eq!(dry["totals"]["cold_embeddings"], 1, "dry: {dry}");
+
+        let live_after_dry: i64 = st
+            .q(&format!("SELECT count(*)::bigint AS n FROM {schema}.semantic WHERE namespace=$1 AND expired_at IS NULL"), &[&ns])
+            .await
+            .unwrap()[0]["n"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(live_after_dry, 11, "dry-run must not mutate any rows");
+
+        // B. Cooperative yield when activity counter advances before/during cycle
+        let activity = AtomicU64::new(100);
+        let exec_opts = OptimizeOpts {
+            dry_run: false,
+            run_vacuum: true,
+            ..dry_opts.clone()
+        };
+        let yielded_res = st
+            .optimize_namespace(Some(ns), &exec_opts, Some((&activity, 99)))
+            .await
+            .unwrap();
+        assert_eq!(yielded_res["yielded"], true, "must yield when activity counter advanced");
+        assert_eq!(yielded_res["totals"]["wake_noise"], 0);
+
+        // C. Execute optimization & verify non-destructive guarantees
+        let exec = st
+            .optimize_namespace(Some(ns), &exec_opts, Some((&activity, 100)))
+            .await
+            .unwrap();
+        assert_eq!(exec["dry_run"], false);
+        assert_eq!(exec["yielded"], false);
+        assert_eq!(exec["totals"]["wake_noise"], 2, "exec: {exec}");
+        assert_eq!(exec["totals"]["assistant_chatter"], 2, "exec: {exec}");
+        assert_eq!(exec["totals"]["exact_duplicates"], 1, "exec: {exec}");
+        assert_eq!(exec["totals"]["near_duplicates"], 1, "exec: {exec}");
+        assert_eq!(exec["totals"]["cold_embeddings"], 1, "exec: {exec}");
+
+        // Total row count in semantic MUST remain 13 (zero hard deletes)
+        let total_rows: i64 = st
+            .q(&format!("SELECT count(*)::bigint AS n FROM {schema}.semantic WHERE namespace=$1"), &[&ns])
+            .await
+            .unwrap()[0]["n"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(total_rows, 13, "optimizer must never hard-delete semantic rows");
+
+        // Inspect individual rows
+        let rows = st
+            .q(
+                &format!(
+                    "SELECT id, statement, expired_at IS NOT NULL AS is_exp, superseded_by, restatements, embedding IS NOT NULL AS has_emb
+                     FROM {schema}.semantic WHERE namespace=$1"
+                ),
+                &[&ns],
+            )
+            .await
+            .unwrap();
+        let by_id: HashMap<i64, Value> = rows.into_iter().map(|r| (i_of(&r, "id"), r)).collect();
+
+        // Protected rows untouched
+        for pid in [id_pin, id_dec, id_sig] {
+            assert_eq!(by_id[&pid]["is_exp"], false, "protected row {pid} must stay live");
+            assert_eq!(by_id[&pid]["has_emb"], true, "protected row {pid} must keep embedding");
+        }
+        // Noise rows soft-retired
+        for nid in [id_wake1, id_wake2, id_chat1, id_chat2] {
+            assert_eq!(by_id[&nid]["is_exp"], true, "noise row {nid} must be soft-retired");
+        }
+        // Exact duplicate folded into higher-salience id_ex2
+        assert_eq!(by_id[&id_ex2]["is_exp"], false);
+        assert!(by_id[&id_ex2]["restatements"].as_i64().unwrap_or(0) >= 1);
+        assert_eq!(by_id[&id_ex1]["is_exp"], true);
+        assert_eq!(by_id[&id_ex1]["superseded_by"].as_i64(), Some(id_ex2));
+        // Near duplicate folded into higher-salience id_near2
+        assert_eq!(by_id[&id_near2]["is_exp"], false);
+        assert!(by_id[&id_near2]["restatements"].as_i64().unwrap_or(0) >= 1);
+        assert_eq!(by_id[&id_near1]["is_exp"], true);
+        assert_eq!(by_id[&id_near1]["superseded_by"].as_i64(), Some(id_near2));
+        // Cold expired embedding nulled while text preserved; recent expired embedding kept
+        assert_eq!(by_id[&id_cold]["has_emb"], false, "cold expired embedding must be nulled");
+        assert_eq!(by_id[&id_cold]["statement"], "Old staging host was staging-01.");
+        assert_eq!(by_id[&id_warm_exp]["has_emb"], true, "recent expired embedding must remain");
+
+        // D. Idempotent re-check via dry-run -> all zeros
+        let dry2 = st.optimize_namespace(Some(ns), &dry_opts, None).await.unwrap();
+        assert_eq!(dry2["totals"]["wake_noise"], 0);
+        assert_eq!(dry2["totals"]["assistant_chatter"], 0);
+        assert_eq!(dry2["totals"]["exact_duplicates"], 0);
+        assert_eq!(dry2["totals"]["near_duplicates"], 0);
+        assert_eq!(dry2["totals"]["cold_embeddings"], 0);
+
+        let conn = st.conn().await.unwrap();
+        conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
     }
 }

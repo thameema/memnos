@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::env;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
@@ -75,6 +75,56 @@ pub struct AppState {
     pub spawner: Arc<crate::spawner::HeadlessSpawner>,
     pub copilot: Arc<crate::copilot::CopilotEngine>,
     pub started_at: Instant,
+    pub last_activity_epoch_secs: Arc<AtomicU64>,
+}
+
+fn unix_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl AppState {
+    pub fn touch_activity(&self) {
+        self.last_activity_epoch_secs
+            .store(unix_epoch_secs(), Ordering::Relaxed);
+    }
+}
+
+/// Check whether local wall-clock `(hour, minute)` falls inside an optional `"HH:MM-HH:MM"`
+/// off-peak window (supports midnight wrap-around such as `"23:00-04:00"`). Empty/`None` means
+/// any time is allowed; malformed values conservatively return `false`.
+pub fn is_within_optimize_window(window: Option<&str>, hour: u32, minute: u32) -> bool {
+    let Some(raw) = window.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some((start_s, end_s)) = raw.split_once('-') else {
+        return false;
+    };
+    let parse_hm = |part: &str| -> Option<u32> {
+        let (h_s, m_s) = part.trim().split_once(':')?;
+        let h: u32 = h_s.trim().parse().ok()?;
+        let m: u32 = m_s.trim().parse().ok()?;
+        if h < 24 && m < 60 {
+            Some(h * 60 + m)
+        } else {
+            None
+        }
+    };
+    let (Some(start), Some(end)) = (parse_hm(start_s), parse_hm(end_s)) else {
+        return false;
+    };
+    let now_min = hour.min(23) * 60 + minute.min(59);
+    if start == end {
+        return true;
+    }
+    if start < end {
+        now_min >= start && now_min < end
+    } else {
+        // Wrap across midnight (e.g., 23:00-04:00)
+        now_min >= start || now_min < end
+    }
 }
 
 fn current_process_memory_mb() -> (Option<f64>, Option<f64>) {
@@ -450,6 +500,7 @@ async fn mcp_http_handler(
             json!({ "error": "method not allowed" }),
         );
     }
+    st.touch_activity();
 
     // Origin guard against browser DNS-rebinding / cross-origin requests on loopback
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
@@ -3923,6 +3974,7 @@ async fn api_post_handler(
 
     let result: Result<(StatusCode, Value), Response> = match path {
         "/remember" | "/memory/write" => {
+            st.touch_activity();
             let text = req
                 .get("text")
                 .or_else(|| req.get("content"))
@@ -3991,6 +4043,7 @@ async fn api_post_handler(
             }
         }
         "/recall" | "/recall/wide" | "/recall_v2" | "/memory/search" | "/memory/context" => {
+            st.touch_activity();
             let query = req
                 .get("query")
                 .and_then(|v| v.as_str())
@@ -5848,6 +5901,129 @@ pub async fn run_server_opts(
 
     let (wake_tx, _) = tokio::sync::broadcast::channel::<crate::control::WakeStreamEvent>(2048);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let last_activity_epoch_secs = Arc::new(AtomicU64::new(unix_epoch_secs()));
+
+    // Opt-in idle / off-peak background memory optimizer & compactor (`MEMNOS_AUTO_OPTIMIZE`).
+    // Default is OFF ("0") so live databases are never mutated unexpectedly; set
+    // `MEMNOS_AUTO_OPTIMIZE=dry_run` to log periodic reports or `MEMNOS_AUTO_OPTIMIZE=1` to
+    // apply bounded, non-destructive soft-retirements and cold-embedding compaction when idle.
+    {
+        let mode = env::var("MEMNOS_AUTO_OPTIMIZE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let enabled = matches!(mode.as_str(), "1" | "true" | "yes" | "on" | "execute" | "dry_run" | "dry-run");
+        if enabled {
+            let dry_run = matches!(mode.as_str(), "dry_run" | "dry-run");
+            let idle_secs: u64 = env::var("MEMNOS_OPTIMIZE_IDLE_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(300)
+                .clamp(30, 86_400);
+            let interval_secs: u64 = env::var("MEMNOS_OPTIMIZE_INTERVAL_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(3600)
+                .clamp(60, 86_400);
+            let batch_limit: usize = env::var("MEMNOS_OPTIMIZE_BATCH")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(200)
+                .clamp(10, 5_000);
+            let cold_days: i64 = env::var("MEMNOS_OPTIMIZE_COLD_DAYS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(90)
+                .clamp(7, 3650);
+            let window = env::var("MEMNOS_OPTIMIZE_WINDOW")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let opt_store = store.clone();
+            let opt_pool = pool.clone();
+            let opt_ready = embed_configured.clone();
+            let opt_activity = last_activity_epoch_secs.clone();
+
+            tokio::spawn(async move {
+                use chrono::Timelike;
+                const OPTIMIZER_ADVISORY_LOCK_ID: i64 = 763_666_704;
+                let mut last_run = Instant::now() - Duration::from_secs(interval_secs);
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    if !opt_ready.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if last_run.elapsed() < Duration::from_secs(interval_secs) {
+                        continue;
+                    }
+                    let now_local = chrono::Local::now();
+                    if !is_within_optimize_window(window.as_deref(), now_local.hour(), now_local.minute()) {
+                        continue;
+                    }
+                    let now_ep = unix_epoch_secs();
+                    let last_ep = opt_activity.load(Ordering::Relaxed);
+                    if now_ep.saturating_sub(last_ep) < idle_secs {
+                        continue;
+                    }
+                    let Ok(lock_conn) = opt_pool.get().await else {
+                        continue;
+                    };
+                    let locked: bool = lock_conn
+                        .query_one("SELECT pg_try_advisory_lock($1)", &[&OPTIMIZER_ADVISORY_LOCK_ID])
+                        .await
+                        .map(|r| r.get(0))
+                        .unwrap_or(false);
+                    if !locked {
+                        continue;
+                    }
+                    let opts = crate::store::OptimizeOpts {
+                        dry_run,
+                        batch_limit,
+                        cold_days,
+                        chatter_min_age_days: 7,
+                        duplicate_cos_dist: 0.04,
+                        run_graph_and_episodes: true,
+                        run_vacuum: !dry_run,
+                    };
+                    let res = opt_store
+                        .optimize_namespace(None, &opts, Some((opt_activity.as_ref(), last_ep)))
+                        .await;
+                    let _ = lock_conn
+                        .execute("SELECT pg_advisory_unlock($1)", &[&OPTIMIZER_ADVISORY_LOCK_ID])
+                        .await;
+                    drop(lock_conn);
+                    last_run = Instant::now();
+                    match res {
+                        Ok(report) => {
+                            let t = &report["totals"];
+                            let touched = t["wake_noise"].as_u64().unwrap_or(0)
+                                + t["assistant_chatter"].as_u64().unwrap_or(0)
+                                + t["exact_duplicates"].as_u64().unwrap_or(0)
+                                + t["near_duplicates"].as_u64().unwrap_or(0)
+                                + t["cold_embeddings"].as_u64().unwrap_or(0);
+                            if touched > 0 || report["yielded"].as_bool().unwrap_or(false) {
+                                eprintln!(
+                                    "[memnos] idle optimizer (dry_run={}, yielded={}): wake={}, chatter={}, exact_dups={}, near_dups={}, cold_emb={}, est_mb={:.2} ({}ms)",
+                                    dry_run,
+                                    report["yielded"].as_bool().unwrap_or(false),
+                                    t["wake_noise"].as_u64().unwrap_or(0),
+                                    t["assistant_chatter"].as_u64().unwrap_or(0),
+                                    t["exact_duplicates"].as_u64().unwrap_or(0),
+                                    t["near_duplicates"].as_u64().unwrap_or(0),
+                                    t["cold_embeddings"].as_u64().unwrap_or(0),
+                                    t["estimated_reclaim_mb"].as_f64().unwrap_or(0.0),
+                                    report["elapsed_ms"].as_u64().unwrap_or(0),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[memnos] idle optimizer error: {}", e);
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     let state = AppState {
         port,
@@ -5870,6 +6046,7 @@ pub async fn run_server_opts(
         spawner: crate::spawner::HeadlessSpawner::new(),
         copilot: crate::copilot::CopilotEngine::new(),
         started_at: Instant::now(),
+        last_activity_epoch_secs,
     };
 
     // Enforce single-backup retention on startup so accumulated multi-GB dumps never fill disk
@@ -6017,6 +6194,7 @@ mod tests {
             spawner: crate::spawner::HeadlessSpawner::new(),
             copilot: crate::copilot::CopilotEngine::new(),
             started_at: Instant::now(),
+            last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
         };
         let app = Router::new()
             .fallback(any(api_post_handler))
@@ -7279,5 +7457,25 @@ mod tests {
         c.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn optimize_window_matching_and_midnight_wrap() {
+        assert!(is_within_optimize_window(None, 14, 30));
+        assert!(is_within_optimize_window(Some(""), 14, 30));
+        // Standard off-peak window 02:00-05:00
+        assert!(is_within_optimize_window(Some("02:00-05:00"), 2, 0));
+        assert!(is_within_optimize_window(Some("02:00-05:00"), 4, 59));
+        assert!(!is_within_optimize_window(Some("02:00-05:00"), 5, 0));
+        assert!(!is_within_optimize_window(Some("02:00-05:00"), 1, 59));
+        // Midnight-wrapping window 23:00-04:00
+        assert!(is_within_optimize_window(Some("23:00-04:00"), 23, 30));
+        assert!(is_within_optimize_window(Some("23:00-04:00"), 0, 15));
+        assert!(is_within_optimize_window(Some("23:00-04:00"), 3, 59));
+        assert!(!is_within_optimize_window(Some("23:00-04:00"), 4, 0));
+        assert!(!is_within_optimize_window(Some("23:00-04:00"), 12, 0));
+        // Malformed windows fail closed (never accidentally run outside window)
+        assert!(!is_within_optimize_window(Some("bad-window"), 3, 0));
+        assert!(!is_within_optimize_window(Some("25:00-05:00"), 3, 0));
     }
 }

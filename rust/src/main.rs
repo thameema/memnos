@@ -533,6 +533,33 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// inspect or compact noisy facts, duplicates, and cold expired embeddings (dry-run by default)
+    Optimize {
+        /// filter to a single namespace (default: all namespaces)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// actually apply soft-retirements and cold-embedding compaction (omit for read-only dry-run)
+        #[arg(long)]
+        execute: bool,
+        /// skip the pre-execution verified database backup (only with --execute)
+        #[arg(long)]
+        no_backup: bool,
+        /// maximum rows mutated per pass per namespace when --execute is set
+        #[arg(long, default_value_t = 200)]
+        batch: usize,
+        /// compact embeddings on expired/superseded facts older than this many days
+        #[arg(long, default_value_t = 90)]
+        cold_days: i64,
+        /// minimum age in days before retiring low-signal assistant chatter
+        #[arg(long, default_value_t = 7)]
+        chatter_min_age_days: i64,
+        /// run non-blocking VACUUM (ANALYZE) after --execute
+        #[arg(long)]
+        vacuum: bool,
+        /// emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// inspect or download local neural models (status | pull)
     Models {
         #[arg(default_value = "status")]
@@ -5907,6 +5934,151 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                     total_facts,
                     total_superseded
                 );
+            }
+            Ok(())
+        }
+        Commands::Optimize {
+            namespace,
+            execute,
+            no_backup,
+            batch,
+            cold_days,
+            chatter_min_age_days,
+            vacuum,
+            json: as_json,
+        } => {
+            let pg_dsn = dsn(&cfg);
+            let pool = build_pool(&pg_dsn, 4)?;
+            let raw_oa = env::var("OPENAI_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| cfg.openai.clone());
+            let oa_key = Vault::resolve_provider_key_from_pool(&pool, raw_oa, false).await;
+            let embedder = Arc::new(Embedder::from_env(oa_key.clone(), None));
+            let extractor = Arc::new(Extractor::from_env(oa_key));
+            let store = BrainStore::new(pool.clone(), None, embedder, extractor)?;
+
+            let mut pre_backup_path: Option<String> = None;
+            if execute && !no_backup {
+                if !as_json {
+                    println!("[memnos] taking verified PostgreSQL backup before optimize (keep=1)...");
+                }
+                let bpath = memnos_core::backup::take_verified_db_backup_dsn(
+                    &pg_dsn,
+                    "pre-optimize",
+                    None,
+                    1,
+                )
+                .await?;
+                pre_backup_path = Some(bpath.to_string_lossy().to_string());
+                if !as_json {
+                    println!("[memnos] ✓ backup verified: {}", bpath.display());
+                }
+            }
+
+            let opts = memnos_core::store::OptimizeOpts {
+                dry_run: !execute,
+                batch_limit: batch,
+                cold_days,
+                chatter_min_age_days,
+                duplicate_cos_dist: 0.04,
+                run_graph_and_episodes: true,
+                run_vacuum: execute && vacuum,
+            };
+            let mut report = store
+                .optimize_namespace(namespace.as_deref(), &opts, None)
+                .await?;
+            if let Some(bp) = pre_backup_path {
+                if let Some(obj) = report.as_object_mut() {
+                    obj.insert("pre_backup".into(), json!(bp));
+                }
+            }
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                let t = &report["totals"];
+                let mode_lbl = if execute { "executed" } else { "dry-run" };
+                println!(
+                    "[memnos] optimize {} (schema={}, namespaces={}, {}ms)",
+                    mode_lbl,
+                    report["schema"].as_str().unwrap_or("tenant_memnos"),
+                    report["namespaces_scanned"].as_u64().unwrap_or(0),
+                    report["elapsed_ms"].as_u64().unwrap_or(0),
+                );
+                println!("  live facts scanned     : {}", t["live_facts"].as_u64().unwrap_or(0));
+                println!("  wake-doorbell noise    : {}", t["wake_noise"].as_u64().unwrap_or(0));
+                println!("  assistant chatter      : {}", t["assistant_chatter"].as_u64().unwrap_or(0));
+                println!("  exact duplicates       : {}", t["exact_duplicates"].as_u64().unwrap_or(0));
+                println!("  near duplicates        : {}", t["near_duplicates"].as_u64().unwrap_or(0));
+                println!(
+                    "  cold expired vectors   : {} (~{:.2} MB est.)",
+                    t["cold_embeddings"].as_u64().unwrap_or(0),
+                    t["estimated_reclaim_mb"].as_f64().unwrap_or(0.0),
+                );
+                println!("  invalid entities       : {}", t["invalid_entities"].as_u64().unwrap_or(0));
+                if execute {
+                    println!(
+                        "  episodes decayed       : {}",
+                        t["episodes_decayed"].as_u64().unwrap_or(0)
+                    );
+                    if vacuum {
+                        println!(
+                            "  vacuum / analyze       : {} vacuumed, {} analyzed",
+                            t["tables_vacuumed"].as_u64().unwrap_or(0),
+                            t["tables_analyzed"].as_u64().unwrap_or(0),
+                        );
+                    }
+                    if report["batch_capped"].as_bool().unwrap_or(false) {
+                        println!("  note: batch limit ({}) reached; re-run to compact remaining rows.", batch);
+                    }
+                }
+                if let Some(arr) = report["by_namespace"].as_array() {
+                    let interesting: Vec<&Value> = arr
+                        .iter()
+                        .filter(|r| {
+                            r["wake_noise"].as_u64().unwrap_or(0) > 0
+                                || r["assistant_chatter"].as_u64().unwrap_or(0) > 0
+                                || r["exact_duplicates"].as_u64().unwrap_or(0) > 0
+                                || r["near_duplicates"].as_u64().unwrap_or(0) > 0
+                                || r["cold_embeddings"].as_u64().unwrap_or(0) > 0
+                                || r["invalid_entities"].as_u64().unwrap_or(0) > 0
+                        })
+                        .collect();
+                    if !interesting.is_empty() {
+                        println!("\n  per-namespace breakdown:");
+                        println!(
+                            "    {:<26} {:>7} {:>6} {:>8} {:>6} {:>6} {:>6} {:>7}",
+                            "namespace", "live", "wake", "chatter", "exact", "near", "cold", "est_mb"
+                        );
+                        for r in interesting.iter().take(25) {
+                            println!(
+                                "    {:<26} {:>7} {:>6} {:>8} {:>6} {:>6} {:>6} {:>7.2}",
+                                r["namespace"].as_str().unwrap_or(""),
+                                r["live_facts"].as_u64().unwrap_or(0),
+                                r["wake_noise"].as_u64().unwrap_or(0),
+                                r["assistant_chatter"].as_u64().unwrap_or(0),
+                                r["exact_duplicates"].as_u64().unwrap_or(0),
+                                r["near_duplicates"].as_u64().unwrap_or(0),
+                                r["cold_embeddings"].as_u64().unwrap_or(0),
+                                r["estimated_reclaim_mb"].as_f64().unwrap_or(0.0),
+                            );
+                        }
+                    }
+                }
+                if !execute {
+                    let ns_flag = namespace
+                        .as_deref()
+                        .map(|n| format!(" --namespace {}", n))
+                        .unwrap_or_default();
+                    println!(
+                        "\nDry-run only (no DB writes performed). To apply non-destructive compaction (takes verified backup first):\n  memnos optimize --execute{} --batch {} --cold-days {}",
+                        ns_flag, batch, cold_days
+                    );
+                }
             }
             Ok(())
         }
