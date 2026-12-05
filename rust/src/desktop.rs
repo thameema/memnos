@@ -327,8 +327,10 @@ pub fn find_desktop_binary() -> Result<PathBuf, String> {
 }
 
 /// Render the macOS `MEMNOS.app/Contents/Info.plist` XML, including App Transport Security
-/// (`NSAllowsArbitraryLoads` + `NSAllowsLocalNetworking`) and `NSLocalNetworkUsageDescription`
-/// so users can connect `MEMNOS.app` to both localhost and LAN/Tailscale/VPN `http://` servers.
+/// (`NSAllowsArbitraryLoads` ONLY — never paired with `NSAllowsLocalNetworking`, because
+/// macOS 10.12+ ignores `NSAllowsArbitraryLoads` whenever `NSAllowsLocalNetworking` is set,
+/// which blocks Tailscale/CGNAT `100.64.0.0/10` and non-LAN `http://` servers) plus
+/// `NSLocalNetworkUsageDescription` for macOS 15+ Local Network Privacy.
 pub fn render_macos_info_plist(bundle_build_ver: &str, short_ver: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -360,8 +362,6 @@ pub fn render_macos_info_plist(bundle_build_ver: &str, short_ver: &str) -> Strin
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>
-        <true/>
-        <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
@@ -539,7 +539,9 @@ mod tests {
         let xml = render_macos_info_plist("0.2.6.9766a99", "0.2.6");
         assert!(xml.contains("<key>NSAppTransportSecurity</key>"));
         assert!(xml.contains("<key>NSAllowsArbitraryLoads</key>"));
-        assert!(xml.contains("<key>NSAllowsLocalNetworking</key>"));
+        // Apple ATS spec: NSAllowsLocalNetworking cancels NSAllowsArbitraryLoads on macOS 10.12+,
+        // which breaks Tailscale/CGNAT (100.64.x.x) and remote http:// servers.
+        assert!(!xml.contains("NSAllowsLocalNetworking"));
         assert!(xml.contains("<key>NSLocalNetworkUsageDescription</key>"));
         assert!(xml.contains("<string>0.2.6.9766a99</string>"));
     }
