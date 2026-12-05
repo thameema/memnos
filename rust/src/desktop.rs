@@ -326,27 +326,12 @@ pub fn find_desktop_binary() -> Result<PathBuf, String> {
     ))
 }
 
-#[cfg(target_os = "macos")]
-pub fn install_macos_app_bundle() -> Result<PathBuf, String> {
-    let src_bin = find_desktop_binary()?;
-    let sys_apps = PathBuf::from("/Applications");
-    let user_apps = home_dir().join("Applications");
-
-    let write_bundle = |apps_dir: &Path| -> Result<PathBuf, String> {
-        let bundle = apps_dir.join("MEMNOS.app");
-        let contents = bundle.join("Contents");
-        let macos_dir = contents.join("MacOS");
-        let resources_dir = contents.join("Resources");
-        fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
-        build_macos_icns(&resources_dir)?;
-
-        let bundle_build_ver = if BUILD_SHA.is_empty() {
-            VERSION.to_string()
-        } else {
-            format!("{}.{}", VERSION, BUILD_SHA)
-        };
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+/// Render the macOS `MEMNOS.app/Contents/Info.plist` XML, including App Transport Security
+/// (`NSAllowsArbitraryLoads` + `NSAllowsLocalNetworking`) and `NSLocalNetworkUsageDescription`
+/// so users can connect `MEMNOS.app` to both localhost and LAN/Tailscale/VPN `http://` servers.
+pub fn render_macos_info_plist(bundle_build_ver: &str, short_ver: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -372,11 +357,42 @@ pub fn install_macos_app_bundle() -> Result<PathBuf, String> {
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>MEMNOS connects to local and LAN/Tailscale MEMNOS servers you configure.</string>
 </dict>
 </plist>
 "#,
-            bundle_build_ver, VERSION
-        );
+        bundle_build_ver, short_ver
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_macos_app_bundle() -> Result<PathBuf, String> {
+    let src_bin = find_desktop_binary()?;
+    let sys_apps = PathBuf::from("/Applications");
+    let user_apps = home_dir().join("Applications");
+
+    let write_bundle = |apps_dir: &Path| -> Result<PathBuf, String> {
+        let bundle = apps_dir.join("MEMNOS.app");
+        let contents = bundle.join("Contents");
+        let macos_dir = contents.join("MacOS");
+        let resources_dir = contents.join("Resources");
+        fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
+        build_macos_icns(&resources_dir)?;
+
+        let bundle_build_ver = if BUILD_SHA.is_empty() {
+            VERSION.to_string()
+        } else {
+            format!("{}.{}", VERSION, BUILD_SHA)
+        };
+        let plist = render_macos_info_plist(&bundle_build_ver, VERSION);
         fs::write(contents.join("Info.plist"), plist).map_err(|e| e.to_string())?;
 
         let launcher = macos_dir.join("memnos-desktop");
@@ -515,8 +531,18 @@ pub fn run_desktop_app(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback_url, resolve_app_target};
+    use super::{is_loopback_url, render_macos_info_plist, resolve_app_target};
     use crate::config::Config;
+
+    #[test]
+    fn test_macos_info_plist_enables_ats_and_local_network() {
+        let xml = render_macos_info_plist("0.2.6.9766a99", "0.2.6");
+        assert!(xml.contains("<key>NSAppTransportSecurity</key>"));
+        assert!(xml.contains("<key>NSAllowsArbitraryLoads</key>"));
+        assert!(xml.contains("<key>NSAllowsLocalNetworking</key>"));
+        assert!(xml.contains("<key>NSLocalNetworkUsageDescription</key>"));
+        assert!(xml.contains("<string>0.2.6.9766a99</string>"));
+    }
 
     #[test]
     fn test_is_loopback_url_strict_hostname() {
