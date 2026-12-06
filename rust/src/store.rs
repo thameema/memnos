@@ -1046,6 +1046,27 @@ pub struct OptimizeOpts {
     pub run_vacuum: bool,
 }
 
+static NEGATION_WORD_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?:not|never|no|none|neither|nor|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|shouldn't|mustn't|disabled|disallow|disallowed|forbid|forbidden|prohibit|prohibited|without|avoid)\b").unwrap()
+});
+static NUMBER_TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+(?:\.\d+)*").unwrap());
+
+/// Guardrail for near-duplicate cosine folding (PR #255 Finding 1):
+/// refuses to fold two statements when their extracted numeric values differ (e.g. `30s` vs `60s`,
+/// `port 8080` vs `port 9090`) OR when their negation polarity differs (e.g. `uses TLS` vs `does not use TLS`).
+pub fn near_dup_has_semantic_conflict(a: &str, b: &str) -> bool {
+    let mut nums_a: Vec<&str> = NUMBER_TOKEN_RE.find_iter(a).map(|m| m.as_str()).collect();
+    let mut nums_b: Vec<&str> = NUMBER_TOKEN_RE.find_iter(b).map(|m| m.as_str()).collect();
+    nums_a.sort_unstable();
+    nums_b.sort_unstable();
+    if nums_a != nums_b {
+        return true;
+    }
+    let neg_a = NEGATION_WORD_RE.is_match(a);
+    let neg_b = NEGATION_WORD_RE.is_match(b);
+    neg_a != neg_b
+}
+
 impl Default for OptimizeOpts {
     fn default() -> Self {
         Self {
@@ -5392,6 +5413,7 @@ impl BrainStore {
                     &format!(
                         "WITH recent AS (
                             SELECT id,
+                                   statement,
                                    lower(coalesce(subject_entity, '')) AS subj,
                                    lower(coalesce(predicate, '')) AS pred,
                                    lower(coalesce(object, '')) AS obj,
@@ -5410,8 +5432,8 @@ impl BrainStore {
                             ORDER BY id DESC
                             LIMIT 1000
                          )
-                         SELECT a.id AS id_a, a.restatements AS r_a, a.salience AS s_a, a.source_turn_ids AS turns_a,
-                                b.id AS id_b, b.restatements AS r_b, b.salience AS s_b, b.source_turn_ids AS turns_b
+                         SELECT a.id AS id_a, a.statement AS stmt_a, a.restatements AS r_a, a.salience AS s_a, a.source_turn_ids AS turns_a,
+                                b.id AS id_b, b.statement AS stmt_b, b.restatements AS r_b, b.salience AS s_b, b.source_turn_ids AS turns_b
                          FROM recent a
                          JOIN recent b ON a.id < b.id
                            AND a.subj = b.subj
@@ -5434,6 +5456,11 @@ impl BrainStore {
                     || folded_ids.contains(&id_a)
                     || folded_ids.contains(&id_b)
                 {
+                    continue;
+                }
+                let stmt_a: String = r.get("stmt_a");
+                let stmt_b: String = r.get("stmt_b");
+                if near_dup_has_semantic_conflict(&stmt_a, &stmt_b) {
                     continue;
                 }
                 let r_a: i32 = r.get("r_a");
@@ -7705,9 +7732,19 @@ mod tests {
         // 10-11. Near-duplicates (same subject + predicate + cosine dist <= 0.04; 1 must fold)
         let id_near1: i64 = c.query_one(&ins, &[&ns, &"fact", &"payments-sync uses Redis for rate limiting.", &"payments-sync", &"uses", &"Redis", &Option::<&str>::None, &Some("user"), &10i32, &no_ts, &no_ts, &0.6f32, &0i32, &v_near_a]).await.unwrap().get(0);
         let id_near2: i64 = c.query_one(&ins, &[&ns, &"fact", &"payments-sync uses Redis for API rate limiting.", &"payments-sync", &"uses", &"Redis", &Option::<&str>::None, &Some("user"), &4i32, &no_ts, &no_ts, &0.9f32, &0i32, &v_near_b]).await.unwrap().get(0);
-        // 12. Cold expired fact (> 90d old, with embedding — embedding MUST be nulled, row kept)
+        // 12-13. Negative test (PR #255 Finding 1): negation pair at cosine dist ~0.0012 MUST NOT fold
+        let v_neg_a = make_vec(11, 0.0);
+        let v_neg_b = make_vec(11, 0.05);
+        let id_neg1: i64 = c.query_one(&ins, &[&ns, &"fact", &"auth-redesign uses TLS for internal RPC.", &"auth-redesign", &"uses", &"TLS", &Option::<&str>::None, &Some("user"), &10i32, &no_ts, &no_ts, &0.7f32, &0i32, &v_neg_a]).await.unwrap().get(0);
+        let id_neg2: i64 = c.query_one(&ins, &[&ns, &"fact", &"auth-redesign does not use TLS for internal RPC.", &"auth-redesign", &"uses", &"TLS", &Option::<&str>::None, &Some("user"), &4i32, &no_ts, &no_ts, &0.9f32, &0i32, &v_neg_b]).await.unwrap().get(0);
+        // 14-15. Negative test (PR #255 Finding 1): number-mismatch pair at cosine dist ~0.0012 MUST NOT fold
+        let v_num_a = make_vec(12, 0.0);
+        let v_num_b = make_vec(12, 0.05);
+        let id_num1: i64 = c.query_one(&ins, &[&ns, &"fact", &"billing-api request timeout is 30 seconds.", &"billing-api", &"timeout", &"30s", &Option::<&str>::None, &Some("user"), &10i32, &no_ts, &no_ts, &0.7f32, &0i32, &v_num_a]).await.unwrap().get(0);
+        let id_num2: i64 = c.query_one(&ins, &[&ns, &"fact", &"billing-api request timeout is 60 seconds.", &"billing-api", &"timeout", &"60s", &Option::<&str>::None, &Some("user"), &4i32, &no_ts, &no_ts, &0.9f32, &0i32, &v_num_b]).await.unwrap().get(0);
+        // 16. Cold expired fact (> 90d old, with embedding — embedding MUST be nulled, row kept)
         let id_cold: i64 = c.query_one(&ins, &[&ns, &"fact", &"Old staging host was staging-01.", &"AcmeApp", &"runs_on", &"staging-01", &Option::<&str>::None, &Some("user"), &150i32, &cold_ts, &cold_ts, &0.2f32, &0i32, &v_cold]).await.unwrap().get(0);
-        // 13. Recent expired fact (10d old — embedding MUST stay intact)
+        // 17. Recent expired fact (10d old — embedding MUST stay intact)
         let id_warm_exp: i64 = c.query_one(&ins, &[&ns, &"fact", &"Previous canary port was 8081.", &"AcmeApp", &"runs_on", &"8081", &Option::<&str>::None, &Some("user"), &20i32, &warm_ts, &warm_ts, &0.2f32, &0i32, &v_warm_exp]).await.unwrap().get(0);
         drop(c);
 
@@ -7735,7 +7772,7 @@ mod tests {
             .unwrap()[0]["n"]
             .as_i64()
             .unwrap();
-        assert_eq!(live_after_dry, 11, "dry-run must not mutate any rows");
+        assert_eq!(live_after_dry, 15, "dry-run must not mutate any rows");
 
         // B. Cooperative yield when activity counter advances before/during cycle
         let activity = AtomicU64::new(100);
@@ -7764,14 +7801,14 @@ mod tests {
         assert_eq!(exec["totals"]["near_duplicates"], 1, "exec: {exec}");
         assert_eq!(exec["totals"]["cold_embeddings"], 1, "exec: {exec}");
 
-        // Total row count in semantic MUST remain 13 (zero hard deletes)
+        // Total row count in semantic MUST remain 17 (zero hard deletes)
         let total_rows: i64 = st
             .q(&format!("SELECT count(*)::bigint AS n FROM {schema}.semantic WHERE namespace=$1"), &[&ns])
             .await
             .unwrap()[0]["n"]
             .as_i64()
             .unwrap();
-        assert_eq!(total_rows, 13, "optimizer must never hard-delete semantic rows");
+        assert_eq!(total_rows, 17, "optimizer must never hard-delete semantic rows");
 
         // Inspect individual rows
         let rows = st
@@ -7786,10 +7823,10 @@ mod tests {
             .unwrap();
         let by_id: HashMap<i64, Value> = rows.into_iter().map(|r| (i_of(&r, "id"), r)).collect();
 
-        // Protected rows untouched
-        for pid in [id_pin, id_dec, id_sig] {
-            assert_eq!(by_id[&pid]["is_exp"], false, "protected row {pid} must stay live");
-            assert_eq!(by_id[&pid]["has_emb"], true, "protected row {pid} must keep embedding");
+        // Protected rows AND negation/number conflict pairs MUST remain live and untouched
+        for pid in [id_pin, id_dec, id_sig, id_neg1, id_neg2, id_num1, id_num2] {
+            assert_eq!(by_id[&pid]["is_exp"], false, "protected/conflicting row {pid} must stay live");
+            assert_eq!(by_id[&pid]["has_emb"], true, "protected/conflicting row {pid} must keep embedding");
         }
         // Noise rows soft-retired
         for nid in [id_wake1, id_wake2, id_chat1, id_chat2] {
@@ -7820,5 +7857,37 @@ mod tests {
 
         let conn = st.conn().await.unwrap();
         conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
+    }
+
+    #[test]
+    fn near_dup_semantic_conflict_blocks_negation_and_number_pairs() {
+        assert!(OptimizeOpts::default().dry_run, "OptimizeOpts must default to dry_run=true");
+        // True near-duplicate (same polarity, same numbers) -> allowed
+        assert!(!near_dup_has_semantic_conflict(
+            "payments-sync uses Redis for rate limiting.",
+            "payments-sync uses Redis for API rate limiting."
+        ));
+        assert!(!near_dup_has_semantic_conflict(
+            "AcmeApp runs on port 8080.",
+            "AcmeApp listens on port 8080."
+        ));
+        // Negation difference -> MUST block
+        assert!(near_dup_has_semantic_conflict(
+            "auth-redesign uses TLS.",
+            "auth-redesign does not use TLS."
+        ));
+        assert!(near_dup_has_semantic_conflict(
+            "Cache is enabled in staging.",
+            "Cache is disabled in staging."
+        ));
+        // Number difference -> MUST block
+        assert!(near_dup_has_semantic_conflict(
+            "billing-api timeout is 30 seconds.",
+            "billing-api timeout is 60 seconds."
+        ));
+        assert!(near_dup_has_semantic_conflict(
+            "Release version is 0.2.5.",
+            "Release version is 0.2.6."
+        ));
     }
 }

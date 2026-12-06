@@ -292,3 +292,4 @@ jobs:
           cargo test --lib runtime_wake_stream_acceptance_suite -- --ignored --test-threads=1 --nocapture
           cargo test --lib runtime_wake_daemon_client_sse_ack_and_poll_fallback -- --ignored --test-threads=1 --nocapture
           cargo test --lib runtime_optimize_dry_run_and_execute_compacts_noise_safely -- --ignored --test-threads=1 --nocapture
+          cargo test --lib runtime_background_optimizer_aborts_when_backup_fails -- --ignored --test-threads=1 --nocapture

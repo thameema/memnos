@@ -127,6 +127,57 @@ pub fn is_within_optimize_window(window: Option<&str>, hour: u32, minute: u32) -
     }
 }
 
+/// Run a single background optimizer cycle with mandatory verified-backup enforcement (PR #255 Finding 3):
+/// - When `opts.dry_run == true`, runs read-only dry-run analysis.
+/// - When `opts.dry_run == false`, first runs a read-only dry-run pre-check; if any candidates exist,
+///   `take_backup` MUST succeed before any destructive mutation runs (aborting with `Err` otherwise).
+pub async fn run_background_optimize_pass<F, Fut>(
+    store: &BrainStore,
+    ns_filter: Option<&str>,
+    opts: &crate::store::OptimizeOpts,
+    activity_guard: Option<(&AtomicU64, u64)>,
+    take_backup: F,
+) -> Result<Value, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<std::path::PathBuf, String>>,
+{
+    if opts.dry_run {
+        return store.optimize_namespace(ns_filter, opts, activity_guard).await;
+    }
+    let mut pre_opts = opts.clone();
+    pre_opts.dry_run = true;
+    pre_opts.run_vacuum = false;
+    pre_opts.run_graph_and_episodes = false;
+    let pre = store
+        .optimize_namespace(ns_filter, &pre_opts, activity_guard)
+        .await?;
+    let t = &pre["totals"];
+    let candidates = t["wake_noise"].as_u64().unwrap_or(0)
+        + t["assistant_chatter"].as_u64().unwrap_or(0)
+        + t["exact_duplicates"].as_u64().unwrap_or(0)
+        + t["near_duplicates"].as_u64().unwrap_or(0)
+        + t["cold_embeddings"].as_u64().unwrap_or(0);
+    if candidates == 0 || pre["yielded"].as_bool().unwrap_or(false) {
+        return Ok(pre);
+    }
+
+    let backup_path = take_backup().await.map_err(|e| {
+        format!(
+            "background optimizer aborted before destructive pass (verified backup failed): {}",
+            e
+        )
+    })?;
+    let mut report = store.optimize_namespace(ns_filter, opts, activity_guard).await?;
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert(
+            "pre_backup".into(),
+            json!(backup_path.to_string_lossy().to_string()),
+        );
+    }
+    Ok(report)
+}
+
 fn current_process_memory_mb() -> (Option<f64>, Option<f64>) {
     #[cfg(target_os = "macos")]
     {
@@ -5941,6 +5992,7 @@ pub async fn run_server_opts(
                 .filter(|s| !s.is_empty());
             let opt_store = store.clone();
             let opt_pool = pool.clone();
+            let opt_dsn = pg_dsn.clone();
             let opt_ready = embed_configured.clone();
             let opt_activity = last_activity_epoch_secs.clone();
 
@@ -5985,9 +6037,23 @@ pub async fn run_server_opts(
                         run_graph_and_episodes: true,
                         run_vacuum: !dry_run,
                     };
-                    let res = opt_store
-                        .optimize_namespace(None, &opts, Some((opt_activity.as_ref(), last_ep)))
-                        .await;
+                    let dsn_for_backup = opt_dsn.clone();
+                    let res = run_background_optimize_pass(
+                        &opt_store,
+                        None,
+                        &opts,
+                        Some((opt_activity.as_ref(), last_ep)),
+                        move || async move {
+                            crate::backup::take_verified_db_backup_dsn(
+                                &dsn_for_backup,
+                                "pre-auto-optimize",
+                                None,
+                                1,
+                            )
+                            .await
+                        },
+                    )
+                    .await;
                     let _ = lock_conn
                         .execute("SELECT pg_advisory_unlock($1)", &[&OPTIMIZER_ADVISORY_LOCK_ID])
                         .await;
@@ -7477,5 +7543,71 @@ mod tests {
         // Malformed windows fail closed (never accidentally run outside window)
         assert!(!is_within_optimize_window(Some("bad-window"), 3, 0));
         assert!(!is_within_optimize_window(Some("25:00-05:00"), 3, 0));
+    }
+
+    /// PR #255 Finding (3) negative test: background optimizer MUST abort before any destructive
+    /// mutation when the verified backup step fails, leaving all candidate rows untouched.
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_background_optimizer_aborts_when_backup_fails() {
+        let Ok(pg_dsn) = env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = crate::db::build_pool(&pg_dsn, 4).unwrap();
+        let schema = format!("tenant_bg_opt_guard_{}", std::process::id());
+        let emb = Arc::new(Embedder::synthetic_for_test(384, "test"));
+        let ext = Arc::new(Extractor::from_env(None));
+        let st = BrainStore::new(pool.clone(), Some(&schema), emb, ext).unwrap();
+        st.init_schema().await.unwrap();
+
+        let ns = "proj:bg-opt-guard";
+        let c = pool.get().await.unwrap();
+        let mut v = vec![0.0f32; 384];
+        v[0] = 1.0;
+        let v_lit = format!("[{}]", v.iter().map(|x| format!("{x:.6}")).collect::<Vec<_>>().join(","));
+        let v_lit_str = v_lit.as_str();
+        c.execute(
+            &format!(
+                "INSERT INTO {schema}.semantic(namespace, kind, statement, subject_entity, predicate, object, source_speaker, created_at, salience, restatements, embedding)
+                 VALUES($1, 'fact', 'New Memnos message (#99) for @agy-webapp — poll and process via memnos MCP.', 'agy-webapp', '', '', 'assistant', now() - interval '2 days', 0.5, 0, $2::text::vector(384))"
+            ),
+            &[&ns, &v_lit_str],
+        )
+        .await
+        .unwrap();
+        drop(c);
+
+        let opts = crate::store::OptimizeOpts {
+            dry_run: false,
+            batch_limit: 50,
+            cold_days: 90,
+            chatter_min_age_days: 7,
+            duplicate_cos_dist: 0.04,
+            run_graph_and_episodes: false,
+            run_vacuum: false,
+        };
+        let err = run_background_optimize_pass(&st, Some(ns), &opts, None, || async {
+            Err("simulated pg_dump failure".to_string())
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("verified backup failed"),
+            "expected backup-failure abort, got: {err}"
+        );
+
+        // Candidate row MUST remain live and untouched
+        let conn = pool.get().await.unwrap();
+        let live_n: i64 = conn
+            .query_one(
+                &format!("SELECT count(*)::bigint AS n FROM {schema}.semantic WHERE namespace=$1 AND expired_at IS NULL"),
+                &[&ns],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(live_n, 1, "failed background backup must leave DB completely untouched");
+
+        conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
     }
 }

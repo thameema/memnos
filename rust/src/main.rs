@@ -538,12 +538,9 @@ enum Commands {
         /// filter to a single namespace (default: all namespaces)
         #[arg(long)]
         namespace: Option<String>,
-        /// actually apply soft-retirements and cold-embedding compaction (omit for read-only dry-run)
+        /// actually apply soft-retirements and cold-embedding compaction (takes verified DB backup first; omit for read-only dry-run)
         #[arg(long)]
         execute: bool,
-        /// skip the pre-execution verified database backup (only with --execute)
-        #[arg(long)]
-        no_backup: bool,
         /// maximum rows mutated per pass per namespace when --execute is set
         #[arg(long, default_value_t = 200)]
         batch: usize,
@@ -5940,7 +5937,6 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
         Commands::Optimize {
             namespace,
             execute,
-            no_backup,
             batch,
             cold_days,
             chatter_min_age_days,
@@ -5959,7 +5955,7 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             let store = BrainStore::new(pool.clone(), None, embedder, extractor)?;
 
             let mut pre_backup_path: Option<String> = None;
-            if execute && !no_backup {
+            if execute {
                 if !as_json {
                     println!("[memnos] taking verified PostgreSQL backup before optimize (keep=1)...");
                 }

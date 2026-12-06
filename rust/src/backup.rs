@@ -223,15 +223,34 @@ pub fn take_verified_db_backup_sync(
     custom_out: Option<&str>,
     keep: usize,
 ) -> Result<PathBuf, String> {
-    let parsed_url =
-        url::Url::parse(pg_dsn).map_err(|e| format!("invalid PostgreSQL DSN for backup: {}", e))?;
     let pg_dump_bin =
         find_pg_tool_bin("pg_dump").ok_or_else(|| missing_pg_client_tools_message("pg_dump"))?;
     let pg_restore_bin = find_pg_tool_bin("pg_restore")
         .ok_or_else(|| missing_pg_client_tools_message("pg_restore"))?;
-
     let backups_dir = config_dir().join("backups");
-    fs::create_dir_all(&backups_dir)
+    take_verified_db_backup_sync_with_bins(
+        pg_dsn,
+        reason,
+        custom_out,
+        keep,
+        &backups_dir,
+        &pg_dump_bin,
+        &pg_restore_bin,
+    )
+}
+
+pub fn take_verified_db_backup_sync_with_bins(
+    pg_dsn: &str,
+    reason: &str,
+    custom_out: Option<&str>,
+    keep: usize,
+    backups_dir: &Path,
+    pg_dump_bin: &Path,
+    pg_restore_bin: &Path,
+) -> Result<PathBuf, String> {
+    let parsed_url =
+        url::Url::parse(pg_dsn).map_err(|e| format!("invalid PostgreSQL DSN for backup: {}", e))?;
+    fs::create_dir_all(backups_dir)
         .map_err(|e| format!("create backups dir failed: {}", e))?;
     let now = chrono::Utc::now();
     let base_ts = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -264,7 +283,7 @@ pub fn take_verified_db_backup_sync(
     );
 
     // Pass connection parameters & password via PG* environment variables (never in `ps` argv)
-    let mut cmd = Command::new(&pg_dump_bin);
+    let mut cmd = Command::new(pg_dump_bin);
     cmd.args([
         "-Fc",
         "--no-owner",
@@ -318,7 +337,7 @@ pub fn take_verified_db_backup_sync(
     }
 
     // Verify archive integrity and table-of-contents via `pg_restore --list`
-    let verify_out = Command::new(&pg_restore_bin)
+    let verify_out = Command::new(pg_restore_bin)
         .args(["--list", &target_path.to_string_lossy()])
         .output()
         .map_err(|e| format!("failed running pg_restore --list: {}", e))?;
@@ -343,7 +362,7 @@ pub fn take_verified_db_backup_sync(
     }
 
     if custom_out.is_none() {
-        let pruned = prune_old_backups(&backups_dir, keep.max(1), Some(&target_path));
+        let pruned = prune_old_backups(backups_dir, keep.max(1), Some(&target_path));
         if pruned > 0 {
             eprintln!(
                 "[memnos] pruned {} older database backup(s) (keeping latest {} verified dump).",
@@ -430,6 +449,67 @@ mod tests {
             !orphan_cfg.exists(),
             "orphaned memnos-*.config.json must be cleaned up"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// PR #255 Finding (2) negative test: with `keep=1`, if `pg_restore --list` fails on the new
+    /// backup, the previous verified safety backup MUST remain intact and untouched!
+    #[cfg(unix)]
+    #[test]
+    fn failed_verification_preserves_existing_verified_backup_with_keep_1() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!("memnos-backup-verify-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let backups_dir = tmp.join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+
+        let prev_dump = backups_dir.join("memnos-pre-optimize-20261201T000000Z.dump");
+        let prev_cfg = prev_dump.with_extension("config.json");
+        fs::write(&prev_dump, b"PGDMP-known-good-previous-backup").unwrap();
+        fs::write(&prev_cfg, b"{\"port\":8900}").unwrap();
+
+        let fake_dump = tmp.join("fake_pg_dump.sh");
+        let fake_restore_fail = tmp.join("fake_pg_restore_fail.sh");
+        fs::write(
+            &fake_dump,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-f\" ]; then shift; printf 'CORRUPT' > \"$1\"; exit 0; fi\n  shift\ndone\nexit 1\n",
+        )
+        .unwrap();
+        fs::write(
+            &fake_restore_fail,
+            "#!/bin/sh\necho 'pg_restore: invalid archive header' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_dump, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&fake_restore_fail, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = take_verified_db_backup_sync_with_bins(
+            "postgresql://user@127.0.0.1:5432/memnos",
+            "pre-optimize",
+            None,
+            1,
+            &backups_dir,
+            &fake_dump,
+            &fake_restore_fail,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("pg_restore --list"),
+            "expected pg_restore verification failure, got: {err}"
+        );
+
+        // Previous verified backup + config snapshot MUST still be intact; failed dump must be removed
+        assert!(prev_dump.is_file(), "previous verified dump must NOT be deleted when new backup fails");
+        assert_eq!(fs::read(&prev_dump).unwrap(), b"PGDMP-known-good-previous-backup");
+        assert!(prev_cfg.is_file(), "previous companion config.json must remain intact");
+        let dumps_left: Vec<_> = fs::read_dir(&backups_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("dump"))
+            .collect();
+        assert_eq!(dumps_left.len(), 1, "failed new dump must be cleaned up leaving only the previous verified dump");
 
         let _ = fs::remove_dir_all(&tmp);
     }
