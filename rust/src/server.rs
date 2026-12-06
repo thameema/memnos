@@ -6472,6 +6472,7 @@ mod tests {
                 spawner: crate::spawner::HeadlessSpawner::new(),
                 copilot: crate::copilot::CopilotEngine::new(),
                 started_at: Instant::now(),
+                last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
             };
             let app = Router::new()
                 .route("/wake/stream", get(wake_stream_handler))
