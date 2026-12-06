@@ -1847,8 +1847,20 @@ async fn wake_stream_handler(
         .get("session")
         .map(|s| s.trim().trim_start_matches('@').to_string())
         .filter(|s| !s.is_empty());
+    let namespace_filter = qs
+        .get("namespace")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     if let Some(ref sf) = session_filter {
-        match Control::verify_wake_stream_session(&st.pool, pid, &machine_id, sf).await {
+        match Control::verify_wake_stream_session(
+            &st.pool,
+            pid,
+            &machine_id,
+            sf,
+            namespace_filter.as_deref(),
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => {
                 return json_resp(
@@ -1909,6 +1921,7 @@ async fn wake_stream_handler(
         pid: i64,
         machine_id: String,
         session_filter: Option<String>,
+        namespace_filter: Option<String>,
         wake_rx: tokio::sync::broadcast::Receiver<crate::control::WakeStreamEvent>,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
         pending: std::collections::VecDeque<crate::control::WakeStreamEvent>,
@@ -1928,6 +1941,7 @@ async fn wake_stream_handler(
         pid,
         machine_id,
         session_filter,
+        namespace_filter,
         wake_rx,
         shutdown_rx: st.shutdown_rx.clone(),
         pending: initial_replay.into_iter().collect(),
@@ -1968,6 +1982,7 @@ async fn wake_stream_handler(
                         state.pid,
                         &state.machine_id,
                         sf,
+                        state.namespace_filter.as_deref(),
                     )
                     .await
                     .unwrap_or(false)
@@ -2019,9 +2034,15 @@ async fn wake_stream_handler(
                         return None;
                     }
                     if let Some(ref sf) = state.session_filter {
-                        if !Control::verify_wake_stream_session(&state.pool, state.pid, &state.machine_id, sf)
-                            .await
-                            .unwrap_or(false)
+                        if !Control::verify_wake_stream_session(
+                            &state.pool,
+                            state.pid,
+                            &state.machine_id,
+                            sf,
+                            state.namespace_filter.as_deref(),
+                        )
+                        .await
+                        .unwrap_or(false)
                         {
                             return None;
                         }
@@ -2112,8 +2133,20 @@ async fn wake_poll_handler(
         .get("session")
         .map(|s| s.trim().trim_start_matches('@').to_string())
         .filter(|s| !s.is_empty());
+    let namespace_filter = qs
+        .get("namespace")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     if let Some(ref sf) = session_filter {
-        match Control::verify_wake_stream_session(&st.pool, pid, &machine_id, sf).await {
+        match Control::verify_wake_stream_session(
+            &st.pool,
+            pid,
+            &machine_id,
+            sf,
+            namespace_filter.as_deref(),
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => {
                 return json_resp(
@@ -6401,22 +6434,30 @@ mod tests {
             .unwrap();
         assert_eq!(ok_ack.status(), StatusCode::OK);
 
-        // --- TEST E: spoofed cross-principal session & wrong machine_id rejected with 403; stream cap returns 429 ---
+        // --- TEST E (Finding A): uniform 404 for cross-principal spoof, wrong machine_id, and wrong namespace (no 403/404 handle oracle) ---
         let spoof = client
-            .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-m1", base))
+            .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-m1&namespace={}", base, ns1))
             .bearer_auth(&tok2)
             .send()
             .await
             .unwrap();
-        assert_eq!(spoof.status(), StatusCode::FORBIDDEN, "Test E: cross-principal session must return 403");
+        assert_eq!(spoof.status(), StatusCode::NOT_FOUND, "Test E: cross-principal session must return uniform 404");
 
         let wrong_machine = client
-            .get(format!("{}/wake/stream?machine_id=machine-m2&session=agy-m1", base))
+            .get(format!("{}/wake/stream?machine_id=machine-m2&session=agy-m1&namespace={}", base, ns1))
             .bearer_auth(&tok1)
             .send()
             .await
             .unwrap();
         assert_eq!(wrong_machine.status(), StatusCode::NOT_FOUND, "Test E: wrong machine_id for session must return 404");
+
+        let wrong_ns = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-m1&namespace={}", base, ns2))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_ns.status(), StatusCode::NOT_FOUND, "Test E: wrong namespace for session must return 404");
 
         // Verify per-principal concurrent stream cap returns 429
         env::set_var("MEMNOS_WAKE_MAX_STREAMS_PER_PRINCIPAL", "2");

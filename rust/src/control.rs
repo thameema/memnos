@@ -2336,55 +2336,37 @@ impl Control {
         Ok(r.get(0))
     }
 
-    /// Verify that `session_name` exists, is not `offline`, belongs to `principal_id`, and (when
-    /// registered with a non-empty `machine_id`) matches `machine_id`.
-    /// Returns `Ok(true)` if owned & active, `Ok(false)` if missing/offline, or `Err(Forbidden)`
-    /// if the session is actively owned by another principal.
+    /// Verify that `session_name` exists, is not `offline`, belongs to `principal_id`, matches
+    /// `machine_id` (when registered with a non-empty `machine_id`), and optionally matches
+    /// `namespace`. Returns `Ok(true)` if owned & active, or `Ok(false)` otherwise so callers
+    /// receive a uniform `404` without a cross-principal handle-existence oracle.
     pub async fn verify_wake_stream_session(
         pool: &Pool,
         principal_id: i64,
         machine_id: &str,
         session_name: &str,
+        namespace: Option<&str>,
     ) -> CResult<bool> {
         let clean = session_name.trim().trim_start_matches('@');
         if clean.is_empty() {
             return Ok(true);
         }
+        let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
         let c = conn(pool).await?;
-        let rows = c
-            .query(
-                "SELECT principal_id::bigint AS pid, COALESCE(machine_id, '') AS mid
+        let r = c
+            .query_opt(
+                "SELECT 1
                  FROM memnos_control.agent_sessions
-                 WHERE name = $1 AND status <> 'offline'",
-                params![clean],
+                 WHERE name = $1
+                   AND principal_id = $2
+                   AND status <> 'offline'
+                   AND (COALESCE(machine_id, '') = '' OR machine_id = $3)
+                   AND ($4::text IS NULL OR namespace = $4)
+                 LIMIT 1",
+                params![clean, principal_id, machine_id, ns_opt],
             )
             .await?;
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        let mut owned_match = false;
-        let mut owned_other_principal = false;
-        for r in rows {
-            let r_pid: i64 = r.get("pid");
-            let r_mid: String = r.get("mid");
-            if r_pid == principal_id {
-                if r_mid.is_empty() || r_mid == machine_id {
-                    owned_match = true;
-                }
-            } else {
-                owned_other_principal = true;
-            }
-        }
-        if owned_match {
-            Ok(true)
-        } else if owned_other_principal {
-            Err(ControlError::Forbidden(format!(
-                "session '@{}' belongs to another principal",
-                clean
-            )))
-        } else {
-            Ok(false)
-        }
+        Ok(r.is_some())
     }
 
     fn wake_lock_key(kind: &str, namespace: &str, scope: &str) -> i64 {
