@@ -104,10 +104,17 @@ pub fn hash_token(token: &str) -> String {
 
 static NAME_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").unwrap());
-static CH_SIMPLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[#@][A-Za-z0-9._-]{1,64}$").unwrap());
+static CH_SIMPLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[#@][A-Za-z0-9._-]{1,63}$").unwrap());
 static CH_STATUS_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^status:[A-Za-z0-9._-]{1,64}$").unwrap());
-static CH_PREFIX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^#[A-Za-z0-9._-]{1,63}\*$").unwrap());
+    Lazy::new(|| Regex::new(r"^status:[A-Za-z0-9._-]{1,57}$").unwrap());
+static CH_PREFIX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^#[A-Za-z0-9._-]{1,62}\*$").unwrap());
+static WAKE_CHANNEL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[#@A-Za-z0-9_:.-]{1,64}$").unwrap());
+
+/// Strict character & length check for channels emitted onto `/wake/stream` doorbells.
+pub fn is_valid_wake_channel(ch: &str) -> bool {
+    WAKE_CHANNEL_RE.is_match(ch)
+}
 static TOPIC_OK_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^#?[A-Za-z0-9._-]{1,64}$").unwrap());
 static TOPIC_BAD_RUN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^A-Za-z0-9._-]+").unwrap());
 static TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[a-z0-9]{2,}").unwrap());
@@ -130,15 +137,21 @@ pub fn slug(name: &str, what: &str) -> CResult<String> {
 /// Normalize + validate a channel: `#topic`, `@session`, `status:<session>`, and (when
 /// `allow_wild`) `*`, `status:*`, `#prefix*`. A bare word becomes `#word`.
 pub fn validate_channel_opts(ch: &str, allow_wild: bool) -> CResult<String> {
+    if ch.chars().any(|c| c.is_control()) {
+        return bad(format!(
+            "invalid channel {ch:?} (control characters and newlines are not permitted)"
+        ));
+    }
     let mut c = ch.trim().to_string();
     if let Some(f) = c.chars().next() {
         if !"#@*".contains(f) && !c.starts_with("status:") {
             c = format!("#{c}");
         }
     }
-    let ok = CH_SIMPLE_RE.is_match(&c)
-        || CH_STATUS_RE.is_match(&c)
-        || (allow_wild && (c == "*" || c == "status:*" || CH_PREFIX_RE.is_match(&c)));
+    let ok = c.len() <= 64
+        && (CH_SIMPLE_RE.is_match(&c)
+            || CH_STATUS_RE.is_match(&c)
+            || (allow_wild && (c == "*" || c == "status:*" || CH_PREFIX_RE.is_match(&c))));
     if !ok {
         return bad(format!(
             "invalid channel {ch:?} (use #topic, @session, status:<session>{})",
@@ -2311,6 +2324,18 @@ impl Control {
         Ok(r.is_some())
     }
 
+    /// Return current highest `wake_events.id` (0 if empty), used for client DB-reset detection.
+    pub async fn max_wake_event_id(pool: &Pool) -> CResult<i64> {
+        let c = conn(pool).await?;
+        let r = c
+            .query_one(
+                "SELECT COALESCE(MAX(id), 0)::bigint FROM memnos_control.wake_events",
+                &[],
+            )
+            .await?;
+        Ok(r.get(0))
+    }
+
     /// Verify that `session_name` exists, is not `offline`, belongs to `principal_id`, and (when
     /// registered with a non-empty `machine_id`) matches `machine_id`.
     /// Returns `Ok(true)` if owned & active, `Ok(false)` if missing/offline, or `Err(Forbidden)`
@@ -2482,6 +2507,9 @@ impl Control {
         intent: &str,
         policy: &WakePolicy,
     ) -> CResult<Option<WakeStreamEvent>> {
+        if !is_valid_wake_channel(channel) {
+            return bad(format!("invalid wake channel {:?}", channel));
+        }
         let mut locks = vec![Self::wake_lock_key("sess", namespace, target_session)];
         if !thread_key.trim().is_empty() {
             locks.push(Self::wake_lock_key("thread", namespace, thread_key));
@@ -2583,6 +2611,11 @@ impl Control {
         metadata: &Value,
         policy: &WakePolicy,
     ) -> CResult<Vec<WakeStreamEvent>> {
+        let channel = validate_channel_opts(channel, false)?;
+        if !is_valid_wake_channel(&channel) {
+            return bad(format!("invalid wake channel {:?}", channel));
+        }
+        let channel = channel.as_str();
         let c = conn(pool).await?;
         let is_global_topic: bool = if channel.starts_with('#') && channel != "#general" {
             c.query_opt(
@@ -9467,5 +9500,22 @@ mod tests {
         assert_eq!(wake_thread_key("#payments-sync", "claude", "agy", "thread-9"), "thread-9");
         assert_eq!(wake_thread_key("#payments-sync", "claude", "agy", ""), "ch:#payments-sync");
         assert_eq!(wake_thread_key("inbox", "claude", "agy", ""), "dm:agy:claude");
+
+        // Must-Fix #3: strict channel validation rejects newlines, spaces, instructions, and >64 chars
+        assert!(is_valid_wake_channel("#payments-sync"));
+        assert!(is_valid_wake_channel("@agy-webapp"));
+        assert!(is_valid_wake_channel("status:agy-webapp"));
+        for bad_ch in [
+            "#payments\nrun_cmd",
+            "#payments\r",
+            "#payments\n",
+            "#pay; rm -rf /",
+            "#has space",
+            "",
+            &format!("#{}", "a".repeat(64)),
+        ] {
+            assert!(!is_valid_wake_channel(bad_ch), "{bad_ch:?} must fail is_valid_wake_channel");
+            assert!(validate_channel_opts(bad_ch, false).is_err(), "{bad_ch:?} must fail validate_channel_opts");
+        }
     }
 }

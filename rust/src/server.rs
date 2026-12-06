@@ -1887,11 +1887,16 @@ async fn wake_stream_handler(
 
     // Subscribe BEFORE replaying so no event emitted between replay and live stream is lost
     let wake_rx = st.wake_tx.subscribe();
+    let max_event_id = Control::max_wake_event_id(&st.pool).await.unwrap_or(0);
+    // Should-Fix #4: if DB was restored/reset and server max_event_id < client cursor, clamp replay to 0
+    // so new events are not permanently skipped; client also resets on the initial `ready` frame.
+    let effective_after_id = if after_id > max_event_id { 0 } else { after_id };
+
     let initial_replay = Control::replay_wake_events(
         &st.pool,
         pid,
         &machine_id,
-        after_id,
+        effective_after_id,
         session_filter.as_deref(),
         100,
     )
@@ -1908,11 +1913,15 @@ async fn wake_stream_handler(
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
         pending: std::collections::VecDeque<crate::control::WakeStreamEvent>,
         last_sent_id: i64,
-        hb_secs: u64,
+        hb_interval: Duration,
+        next_check: tokio::time::Instant,
+        ready_sent: bool,
+        initial_max_id: i64,
         closing: bool,
         _guard: WakeStreamGuard,
     }
 
+    let hb_interval = Duration::from_secs(wake_heartbeat_secs());
     let init_state = WakeStreamState {
         pool: st.pool.clone(),
         raw_token: tok,
@@ -1922,8 +1931,11 @@ async fn wake_stream_handler(
         wake_rx,
         shutdown_rx: st.shutdown_rx.clone(),
         pending: initial_replay.into_iter().collect(),
-        last_sent_id: after_id,
-        hb_secs: wake_heartbeat_secs(),
+        last_sent_id: effective_after_id,
+        hb_interval,
+        next_check: tokio::time::Instant::now() + hb_interval,
+        ready_sent: false,
+        initial_max_id: max_event_id,
         closing: false,
         _guard: guard,
     };
@@ -1932,7 +1944,43 @@ async fn wake_stream_handler(
         if state.closing {
             return None;
         }
+        if !state.ready_sent {
+            state.ready_sent = true;
+            let sse_ev = Event::default()
+                .event("ready")
+                .data(json!({ "max_event_id": state.initial_max_id }).to_string());
+            return Some((Ok::<Event, Infallible>(sse_ev), state));
+        }
         loop {
+            // Must-Fix #1: never starve token-revocation / session-existence checks even under
+            // heavy broadcast traffic from other principals or replay bursts.
+            if tokio::time::Instant::now() >= state.next_check {
+                state.next_check = tokio::time::Instant::now() + state.hb_interval;
+                if !Control::is_token_active(&state.pool, &state.raw_token)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                if let Some(ref sf) = state.session_filter {
+                    if !Control::verify_wake_stream_session(
+                        &state.pool,
+                        state.pid,
+                        &state.machine_id,
+                        sf,
+                    )
+                    .await
+                    .unwrap_or(false)
+                    {
+                        return None;
+                    }
+                }
+                let sse_ev = Event::default()
+                    .event("heartbeat")
+                    .data(json!({ "ts": chrono::Utc::now().to_rfc3339() }).to_string());
+                return Some((Ok::<Event, Infallible>(sse_ev), state));
+            }
+
             if let Some(ev) = state.pending.pop_front() {
                 if ev.event_id <= state.last_sent_id {
                     continue;
@@ -1953,8 +2001,8 @@ async fn wake_stream_handler(
                 return Some((Ok::<Event, Infallible>(sse_ev), state));
             }
 
-            let hb_sleep = tokio::time::sleep(Duration::from_secs(state.hb_secs));
             tokio::select! {
+                biased;
                 _ = state.shutdown_rx.changed() => {
                     if *state.shutdown_rx.borrow() {
                         state.closing = true;
@@ -1963,6 +2011,25 @@ async fn wake_stream_handler(
                             .data(json!({ "reason": "server_reloading" }).to_string());
                         return Some((Ok::<Event, Infallible>(sse_ev), state));
                     }
+                }
+                _ = tokio::time::sleep_until(state.next_check) => {
+                    // Enforce Test D even under continuous cross-principal traffic
+                    state.next_check = tokio::time::Instant::now() + state.hb_interval;
+                    if !Control::is_token_active(&state.pool, &state.raw_token).await.unwrap_or(false) {
+                        return None;
+                    }
+                    if let Some(ref sf) = state.session_filter {
+                        if !Control::verify_wake_stream_session(&state.pool, state.pid, &state.machine_id, sf)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return None;
+                        }
+                    }
+                    let sse_ev = Event::default()
+                        .event("heartbeat")
+                        .data(json!({ "ts": chrono::Utc::now().to_rfc3339() }).to_string());
+                    return Some((Ok::<Event, Infallible>(sse_ev), state));
                 }
                 rec = state.wake_rx.recv() => {
                     match rec {
@@ -2002,24 +2069,6 @@ async fn wake_stream_handler(
                             return None;
                         }
                     }
-                }
-                _ = hb_sleep => {
-                    // Enforce Test D: close stream promptly when token is revoked or session deleted
-                    if !Control::is_token_active(&state.pool, &state.raw_token).await.unwrap_or(false) {
-                        return None;
-                    }
-                    if let Some(ref sf) = state.session_filter {
-                        if !Control::verify_wake_stream_session(&state.pool, state.pid, &state.machine_id, sf)
-                            .await
-                            .unwrap_or(false)
-                        {
-                            return None;
-                        }
-                    }
-                    let sse_ev = Event::default()
-                        .event("heartbeat")
-                        .data(json!({ "ts": chrono::Utc::now().to_rfc3339() }).to_string());
-                    return Some((Ok::<Event, Infallible>(sse_ev), state));
                 }
             }
         }
@@ -2088,11 +2137,13 @@ async fn wake_poll_handler(
 
     let mut wake_rx = st.wake_tx.subscribe();
     let mut shutdown_rx = st.shutdown_rx.clone();
+    let max_event_id = Control::max_wake_event_id(&st.pool).await.unwrap_or(0);
+    let effective_after_id = if after_id > max_event_id { 0 } else { after_id };
     let mut events = Control::replay_wake_events(
         &st.pool,
         pid,
         &machine_id,
-        after_id,
+        effective_after_id,
         session_filter.as_deref(),
         100,
     )
@@ -2113,7 +2164,7 @@ async fn wake_poll_handler(
                     match rec {
                         Ok(ev) => {
                             let sess_ok = session_filter.as_deref().map(|f| f == ev.session).unwrap_or(true);
-                            if ev.principal_id == pid && ev.machine_id == machine_id && ev.event_id > after_id && sess_ok {
+                            if ev.principal_id == pid && ev.machine_id == machine_id && ev.event_id > effective_after_id && sess_ok {
                                 events.push(ev);
                                 break;
                             }
@@ -2123,7 +2174,7 @@ async fn wake_poll_handler(
                                 &st.pool,
                                 pid,
                                 &machine_id,
-                                after_id,
+                                effective_after_id,
                                 session_filter.as_deref(),
                                 100,
                             )
@@ -2140,11 +2191,11 @@ async fn wake_poll_handler(
         }
     }
 
-    let next_cursor = events.last().map(|e| e.event_id).unwrap_or(after_id);
+    let next_cursor = events.last().map(|e| e.event_id).unwrap_or(effective_after_id);
     let wire: Vec<Value> = events.iter().map(|e| e.to_wire_json()).collect();
     json_resp(
         StatusCode::OK,
-        json!({ "events": wire, "cursor": next_cursor }),
+        json!({ "events": wire, "cursor": next_cursor, "max_event_id": max_event_id }),
     )
 }
 
@@ -6218,6 +6269,30 @@ mod tests {
             .bytes_stream();
         let mut buf_m1 = String::new();
 
+        // Should-Fix #4: first SSE frame is `event: ready` with server `max_event_id`
+        let (ready_ev, _, ready_data) = next_wake_event(&mut s_m1, &mut buf_m1, 2000)
+            .await
+            .expect("first SSE frame must be event: ready");
+        assert_eq!(ready_ev, "ready");
+        let ready_json: Value = serde_json::from_str(&ready_data).unwrap();
+        assert!(ready_json.get("max_event_id").and_then(|v| v.as_i64()).is_some());
+
+        // Must-Fix #3: publishing to a newline/instruction-injected channel is rejected with 400
+        let bad_ch_res = client
+            .post(format!("{}/channel/publish", base))
+            .bearer_auth(&tok1)
+            .json(&json!({
+                "namespace": ns1,
+                "channel": "#payments-sync\nrm -rf /",
+                "sender_session": "claude-sender",
+                "intent": "task",
+                "content": "injected channel",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ch_res.status(), StatusCode::BAD_REQUEST, "Must-Fix #3: newline-injected channel must be rejected");
+
         let mut s_p2 = client
             .get(format!("{}/wake/stream?machine_id=machine-m1", base))
             .bearer_auth(&tok2)
@@ -6419,7 +6494,9 @@ mod tests {
         let poll_j: Value = poll_empty.json().await.unwrap();
         assert_eq!(poll_j["events"].as_array().unwrap().len(), 0);
 
-        // --- TEST D: revoking token OR unregistering session closes live SSE stream within heartbeat time (1s) ---
+        // --- TEST D (Must-Fix #1): revoking token closes live SSE stream within 2x heartbeat
+        // EVEN WHILE a second principal emits broadcast events every 200ms (faster than 1s heartbeat!) ---
+        reg(&ns2, "p2-sender", "machine-m1", p2).await;
         let mut s_rev = client
             .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-m1&cursor={}", base, cursor_after_b))
             .bearer_auth(&tok1_rev)
@@ -6428,7 +6505,39 @@ mod tests {
             .unwrap()
             .bytes_stream();
         let mut buf_rev = String::new();
-        // Revoke tok1_rev in DB
+        // Start continuous cross-principal wake traffic (every 200ms) that would have starved a reset-on-loop timer
+        let (spam_stop_tx, mut spam_stop_rx) = tokio::sync::watch::channel(false);
+        let spam_client = client.clone();
+        let spam_base = base.clone();
+        let spam_tok2 = tok2.clone();
+        let spam_ns2 = ns2.clone();
+        let spam_handle = tokio::spawn(async move {
+            let mut n = 0u32;
+            loop {
+                if *spam_stop_rx.borrow() {
+                    break;
+                }
+                n += 1;
+                let _ = spam_client
+                    .post(format!("{}/channel/publish", spam_base))
+                    .bearer_auth(&spam_tok2)
+                    .json(&json!({
+                        "namespace": spam_ns2,
+                        "channel": "#payments-sync",
+                        "sender_session": "p2-sender",
+                        "intent": "task",
+                        "content": format!("Busy cross-principal wake {}", n),
+                    }))
+                    .send()
+                    .await;
+                tokio::select! {
+                    _ = spam_stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            }
+        });
+        // Let busy traffic start, then revoke tok1_rev in DB
+        tokio::time::sleep(Duration::from_millis(250)).await;
         {
             let c = pool.get().await.unwrap();
             let th = crate::control::hash_token(&tok1_rev);
@@ -6436,7 +6545,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let closed_promptly = tokio::time::timeout(Duration::from_secs(4), async {
+        let closed_promptly = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(chunk) = s_rev.next().await {
                 if chunk.is_err() {
                     break;
@@ -6446,7 +6555,12 @@ mod tests {
         })
         .await
         .is_ok();
-        assert!(closed_promptly, "Test D: revoked token must close live SSE stream within heartbeat time");
+        let _ = spam_stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), spam_handle).await;
+        assert!(
+            closed_promptly,
+            "Test D (Must-Fix #1): revoked token must close live SSE stream within 2x heartbeat even under busy cross-principal broadcast load"
+        );
 
         // Also test unregistering a session closes its scoped live SSE stream within heartbeat time
         reg(&ns1, "agy-ephemeral", "machine-m1", p1).await;
