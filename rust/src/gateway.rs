@@ -131,6 +131,13 @@ fn resolve_bind_host(raw: Option<&str>) -> String {
         .to_string()
 }
 
+fn is_loopback_bind_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
 fn spawn_backend(port: u16, id: u64) -> Result<BackendHandle, String> {
     let raw_exe = env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
     let raw_str = raw_exe.to_string_lossy();
@@ -718,6 +725,12 @@ pub async fn run_gateway(public_port: u16) -> Result<(), String> {
         "[memnos-gateway] zero-downtime front door listening on http://{}:{}",
         bind_host, public_port
     );
+    if !is_loopback_bind_host(&bind_host) {
+        eprintln!(
+            "[memnos-gateway] WARNING: bound to non-loopback {} over plain HTTP — bearer tokens cross the network unencrypted unless protected by Tailscale/WireGuard or a TLS reverse proxy.",
+            bind_host
+        );
+    }
     write_gateway_state_file(public_port, &control_token);
 
     let app = Router::new()
@@ -901,5 +914,10 @@ mod tests {
         assert_eq!(resolve_bind_host(Some("   ")), "127.0.0.1");
         assert_eq!(resolve_bind_host(Some("0.0.0.0")), "0.0.0.0");
         assert_eq!(resolve_bind_host(Some(" 100.64.0.10 ")), "100.64.0.10");
+        assert!(is_loopback_bind_host("127.0.0.1"));
+        assert!(is_loopback_bind_host("localhost"));
+        assert!(is_loopback_bind_host("::1"));
+        assert!(!is_loopback_bind_host("0.0.0.0"));
+        assert!(!is_loopback_bind_host("100.64.0.2"));
     }
 }
