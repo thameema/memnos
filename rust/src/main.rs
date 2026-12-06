@@ -219,6 +219,18 @@ enum Commands {
         backend: Option<String>,
         #[arg(long)]
         namespace: Option<String>,
+        /// optionally scope the wake stream to a single session handle
+        #[arg(long)]
+        session: Option<String>,
+        /// override MEMNOS_URL (defaults to MEMNOS_URL or local server)
+        #[arg(long)]
+        url: Option<String>,
+        /// override MEMNOS_TOKEN (defaults to MEMNOS_TOKEN / config token)
+        #[arg(long)]
+        token: Option<String>,
+        /// legacy direct Postgres LISTEN/NOTIFY mode (opt-in; default uses HTTP/SSE /wake/stream)
+        #[arg(long, default_value_t = false)]
+        direct_pg: bool,
     },
     /// run the stdio MCP adapter (Claude Code / Antigravity / Cursor / Windsurf)
     Mcp {
@@ -1715,13 +1727,21 @@ fn send_tmux_doorbell_if_idle(pane: &str, doorbell: &str) -> bool {
     if !idle {
         return false;
     }
-    Command::new("tmux")
-        .args(["send-keys", "-t", pane, doorbell, "Enter"])
+    let ok_text = Command::new("tmux")
+        .args(["send-keys", "-l", "-t", pane, "--", doorbell])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    ok_text
+        && Command::new("tmux")
+            .args(["send-keys", "-t", pane, "Enter"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
 }
 
 async fn run_wake_sweep(
@@ -3101,7 +3121,14 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::WakeDaemon { backend, namespace } => {
+        Commands::WakeDaemon {
+            backend,
+            namespace,
+            session,
+            url,
+            token,
+            direct_pg,
+        } => {
             let chosen_backend = match backend
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase())
@@ -3132,8 +3159,94 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                     ));
                 }
             };
+            let local_mid = machine_id();
+
+            if !direct_pg {
+                let target_url = url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| server_url(&cfg));
+                let auth_tok = token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| session_token(&cfg));
+                if auth_tok.is_empty() {
+                    return Err(
+                        "no authentication token found for wake-daemon (set MEMNOS_TOKEN or configure ~/.memnos/config.json)".to_string(),
+                    );
+                }
+
+                let wake_backend: Arc<dyn memnos_core::wake_client::WakeBackend> =
+                    match chosen_backend {
+                        "orca" => {
+                            let bin = find_orca_bin().ok_or_else(|| {
+                                "orca backend requested but 'orca' binary not found on PATH"
+                                    .to_string()
+                            })?;
+                            Arc::new(memnos_core::wake_client::OrcaWakeBackend::new(bin))
+                        }
+                        "tmux" => Arc::new(memnos_core::wake_client::TmuxWakeBackend),
+                        _ => {
+                            println!(
+                                "[memnos-wake] note: neither 'orca' nor 'tmux' terminal multiplexer detected; wake events will ack 'no_terminal'"
+                            );
+                            Arc::new(memnos_core::wake_client::NoopWakeBackend)
+                        }
+                    };
+
+                let safe_mid: String = local_mid
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect();
+                let cursor_path = config_dir().join(format!("wake-cursor-{}.txt", safe_mid));
+                let mut wake_cfg = memnos_core::wake_client::WakeClientConfig::new(
+                    target_url,
+                    auth_tok,
+                    local_mid,
+                );
+                wake_cfg.namespace = namespace;
+                wake_cfg.session = session;
+                wake_cfg.cursor_file = Some(cursor_path);
+
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    #[cfg(unix)]
+                    {
+                        let mut sigterm =
+                            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                                .ok();
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = async {
+                                if let Some(ref mut s) = sigterm {
+                                    s.recv().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {}
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                    let _ = shutdown_tx.send(true);
+                });
+
+                return memnos_core::wake_client::run_http_wake_daemon(
+                    wake_cfg,
+                    wake_backend,
+                    shutdown_rx,
+                )
+                .await;
+            }
+
             println!(
-                "[memnos-wake] starting Postgres LISTEN/NOTIFY wake daemon (backend={}, namespace={}) ...",
+                "[memnos-wake] starting legacy --direct-pg Postgres LISTEN/NOTIFY wake daemon (backend={}, namespace={}) ...",
                 chosen_backend,
                 namespace.as_deref().unwrap_or("*")
             );
@@ -3148,7 +3261,6 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             memnos_core::db::spawn_channel_listener(pg_dsn, notify.clone());
             let mut cooldowns: std::collections::HashMap<String, std::time::Instant> =
                 std::collections::HashMap::new();
-            let local_mid = machine_id();
 
             loop {
                 run_wake_sweep(
