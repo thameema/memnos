@@ -6823,6 +6823,7 @@ mod tests {
         for (name, mid) in [
             ("agy-m1", "laptop-cli-1"),
             ("agy-headless", "laptop-cli-1"),
+            ("agy-busy", "laptop-cli-1"),
             ("claude-peer", "laptop-cli-1"),
         ] {
             Control::session_register(
@@ -6895,7 +6896,8 @@ mod tests {
         };
 
         struct RecordingBackend {
-            calls: StdMutex<Vec<(WakeWireEvent, String)>>,
+            calls: StdMutex<Vec<(WakeWireEvent, String, &'static str)>>,
+            busy_remaining: StdMutex<u32>,
         }
         impl WakeBackend for RecordingBackend {
             fn name(&self) -> &'static str {
@@ -6908,15 +6910,24 @@ mod tests {
                 _sessions: &[Value],
                 _local_machine_id: &str,
             ) -> WakeDeliveryOutcome {
+                let out = if event.session == "agy-headless" {
+                    WakeDeliveryOutcome::NoTerminal
+                } else if event.session == "agy-busy" {
+                    let mut rem = self.busy_remaining.lock().unwrap();
+                    if *rem > 0 {
+                        *rem -= 1;
+                        WakeDeliveryOutcome::Busy
+                    } else {
+                        WakeDeliveryOutcome::Rang
+                    }
+                } else {
+                    WakeDeliveryOutcome::Rang
+                };
                 self.calls
                     .lock()
                     .unwrap()
-                    .push((event.clone(), doorbell.to_string()));
-                if event.session == "agy-headless" {
-                    WakeDeliveryOutcome::NoTerminal
-                } else {
-                    WakeDeliveryOutcome::Rang
-                }
+                    .push((event.clone(), doorbell.to_string(), out.as_str()));
+                out
             }
         }
 
@@ -6932,6 +6943,7 @@ mod tests {
 
         let backend = Arc::new(RecordingBackend {
             calls: StdMutex::new(Vec::new()),
+            busy_remaining: StdMutex::new(2),
         });
         let (cli_stop_tx, cli_stop_rx) = tokio::sync::watch::channel(false);
         let mut cli_cfg = WakeClientConfig::new(base.clone(), tok.clone(), "laptop-cli-1".into());
@@ -6939,6 +6951,9 @@ mod tests {
         cli_cfg.heartbeat_timeout = Duration::from_secs(5);
         cli_cfg.min_backoff = Duration::from_millis(50);
         cli_cfg.max_backoff = Duration::from_millis(250);
+        cli_cfg.busy_retry_interval = Duration::from_millis(80);
+        cli_cfg.busy_retry_max_interval = Duration::from_millis(150);
+        cli_cfg.busy_retry_max_age = Duration::from_secs(5);
         let backend_dyn: Arc<dyn WakeBackend> = backend.clone();
         let cli_handle = tokio::spawn(async move {
             let _ = run_http_wake_daemon(cli_cfg, backend_dyn, cli_stop_rx).await;
@@ -6964,33 +6979,56 @@ mod tests {
             .unwrap();
         assert_eq!(pub1.status(), StatusCode::OK);
 
-        // Wait until both agy-m1 (rang) and agy-headless (no_terminal) are delivered
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // Wait until agy-m1 (rang), agy-headless (no_terminal), AND agy-busy (busy x2 -> rang on retry 3!) complete
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         loop {
-            if backend.calls.lock().unwrap().len() >= 2 {
+            let calls = backend.calls.lock().unwrap();
+            let busy_rang = calls
+                .iter()
+                .any(|(e, _, out)| e.session == "agy-busy" && *out == "rang");
+            let m1_rang = calls
+                .iter()
+                .any(|(e, _, out)| e.session == "agy-m1" && *out == "rang");
+            let headless_nt = calls
+                .iter()
+                .any(|(e, _, out)| e.session == "agy-headless" && *out == "no_terminal");
+            if busy_rang && m1_rang && headless_nt {
                 break;
             }
+            drop(calls);
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for SSE wake delivery"
+                "timed out waiting for SSE wake + busy-then-idle retry delivery"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // Small settle so POST /wake/ack commits
+        // Small settle so final POST /wake/ack commits
         tokio::time::sleep(Duration::from_millis(150)).await;
 
+        let mut seen_event_ids_stage1 = HashSet::new();
         {
             let calls = backend.calls.lock().unwrap();
-            assert_eq!(calls.len(), 2);
-            for (_, doorbell) in calls.iter() {
+            let busy_calls: Vec<&str> = calls
+                .iter()
+                .filter(|(e, _, _)| e.session == "agy-busy")
+                .map(|(_, _, out)| *out)
+                .collect();
+            assert_eq!(
+                busy_calls,
+                vec!["busy", "busy", "rang"],
+                "Must-Fix #2: busy wake must be retried until terminal goes idle"
+            );
+            for (ev, doorbell, _) in calls.iter() {
+                seen_event_ids_stage1.insert(ev.event_id);
                 assert!(
                     !doorbell.contains(secret),
                     "Test I FAILED: doorbell contained secret message text: {doorbell}"
                 );
                 assert!(doorbell.contains("poll and process via memnos MCP"));
             }
+            assert_eq!(seen_event_ids_stage1.len(), 3);
             let c = pool.get().await.unwrap();
-            for (ev, _) in calls.iter() {
+            for (ev, _, _) in calls.iter() {
                 let row = c
                     .query_one(
                         "SELECT outcome FROM memnos_control.wake_events WHERE id = $1",
@@ -7041,7 +7079,14 @@ mod tests {
 
         let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if backend.calls.lock().unwrap().len() >= 3 {
+            let uniq_now: HashSet<i64> = backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(e, _, _)| e.event_id)
+                .collect();
+            if uniq_now.len() >= 4 {
                 break;
             }
             assert!(
@@ -7052,9 +7097,10 @@ mod tests {
         }
         {
             let calls = backend.calls.lock().unwrap();
-            assert_eq!(calls.len(), 3, "zero duplicate wakes across server reload");
-            let uniq_ids: HashSet<i64> = calls.iter().map(|(e, _)| e.event_id).collect();
-            assert_eq!(uniq_ids.len(), 3);
+            // 1 agy-m1 + 1 agy-headless + 3 agy-busy attempts (busy, busy, rang) + 1 post-restart agy-m1 = 6 calls, 4 unique event IDs
+            assert_eq!(calls.len(), 6, "zero duplicate wakes across server reload");
+            let uniq_ids: HashSet<i64> = calls.iter().map(|(e, _, _)| e.event_id).collect();
+            assert_eq!(uniq_ids.len(), 4);
         }
 
         let _ = cli_stop_tx.send(true);
@@ -7120,11 +7166,12 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|(e, _)| e.event_id)
+            .map(|(e, _, _)| e.event_id)
             .max()
             .unwrap_or(0);
         let fallback_backend = Arc::new(RecordingBackend {
             calls: StdMutex::new(Vec::new()),
+            busy_remaining: StdMutex::new(0),
         });
         let (fb_stop_tx, fb_stop_rx) = tokio::sync::watch::channel(false);
         let mut fb_cfg = WakeClientConfig::new(proxy_base, tok.clone(), "laptop-cli-1".into());

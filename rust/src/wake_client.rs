@@ -71,6 +71,33 @@ pub trait WakeBackend: Send + Sync {
     ) -> WakeDeliveryOutcome;
 }
 
+/// Validate wake event identifiers strictly before typing anything into a local terminal (Must-Fix #3).
+/// Rejects newlines, control characters, spaces, and shell/prompt injection payloads.
+pub fn validate_wake_event_metadata(ev: &WakeWireEvent) -> Result<(), String> {
+    if !crate::control::is_valid_wake_channel(&ev.channel) {
+        return Err(format!("invalid wake channel {:?}", ev.channel));
+    }
+    let sess = ev.session.trim().trim_start_matches('@');
+    let sess_ok = !sess.is_empty()
+        && sess.len() <= 64
+        && sess
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !sess_ok {
+        return Err(format!("invalid wake session {:?}", ev.session));
+    }
+    let ns_ok = !ev.namespace.is_empty()
+        && ev.namespace.len() <= 128
+        && ev
+            .namespace
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'));
+    if !ns_ok {
+        return Err(format!("invalid wake namespace {:?}", ev.namespace));
+    }
+    Ok(())
+}
+
 /// Format the metadata-only wake doorbell string (zero message content, Test I).
 pub fn format_wake_doorbell(ev: &WakeWireEvent) -> String {
     let target = ev.session.trim().trim_start_matches('@');
@@ -104,6 +131,12 @@ pub struct WakeClientConfig {
     pub poll_fallback_cycles: usize,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
+    /// Initial delay before retrying a wake that returned `Busy` (Must-Fix #2).
+    pub busy_retry_interval: Duration,
+    /// Upper bound on backoff between `Busy` retries.
+    pub busy_retry_max_interval: Duration,
+    /// Maximum total age to keep retrying a `Busy` wake before acking `error: busy_timeout`.
+    pub busy_retry_max_age: Duration,
 }
 
 impl fmt::Debug for WakeClientConfig {
@@ -118,6 +151,8 @@ impl fmt::Debug for WakeClientConfig {
             .field("cursor_file", &self.cursor_file)
             .field("heartbeat_timeout", &self.heartbeat_timeout)
             .field("poll_timeout_secs", &self.poll_timeout_secs)
+            .field("busy_retry_interval", &self.busy_retry_interval)
+            .field("busy_retry_max_age", &self.busy_retry_max_age)
             .finish()
     }
 }
@@ -138,6 +173,9 @@ impl WakeClientConfig {
             poll_fallback_cycles: 6,
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
+            busy_retry_interval: Duration::from_secs(5),
+            busy_retry_max_interval: Duration::from_secs(15),
+            busy_retry_max_age: Duration::from_secs(120),
         }
     }
 }
@@ -145,6 +183,7 @@ impl WakeClientConfig {
 /// Parsed SSE frame from `/wake/stream`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseFrame {
+    Ready { max_event_id: i64 },
     Wake { id: Option<i64>, event: WakeWireEvent },
     Reconnect,
     Comment,
@@ -210,6 +249,10 @@ impl SseParser {
 
         let data = data_lines.join("\n");
         match ev_name.as_str() {
+            "ready" => serde_json::from_str::<Value>(&data)
+                .ok()
+                .and_then(|v| v.get("max_event_id").and_then(|x| x.as_i64()))
+                .map(|max_event_id| SseFrame::Ready { max_event_id }),
             "wake" => serde_json::from_str::<WakeWireEvent>(&data)
                 .ok()
                 .map(|event| SseFrame::Wake { id: ev_id, event }),
@@ -343,24 +386,96 @@ async fn post_wake_ack(
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingBusyWake {
+    event: WakeWireEvent,
+    first_seen: Instant,
+    next_retry: Instant,
+    attempts: u32,
+}
+
+/// Tracks seen event IDs alongside unresolved `Busy` wakes so the persisted cursor
+/// NEVER advances past a pending busy wake (Must-Fix #2) and cleanly resets if the
+/// server DB was restored (`max_event_id < seen_cursor`, Should-Fix #4).
+#[derive(Debug)]
+struct WakeCursorState {
+    seen_cursor: i64,
+    pending_busy: HashMap<i64, PendingBusyWake>,
+}
+
+impl WakeCursorState {
+    fn new(initial_cursor: i64) -> Self {
+        Self {
+            seen_cursor: initial_cursor,
+            pending_busy: HashMap::new(),
+        }
+    }
+
+    fn safe_persisted_cursor(&self) -> i64 {
+        match self.pending_busy.keys().min().copied() {
+            Some(oldest_busy) => oldest_busy.saturating_sub(1).min(self.seen_cursor),
+            None => self.seen_cursor,
+        }
+    }
+
+    fn persist(&self, path: Option<&Path>) {
+        save_cursor(path, self.safe_persisted_cursor());
+    }
+
+    fn next_busy_retry(&self) -> Option<tokio::time::Instant> {
+        self.pending_busy
+            .values()
+            .map(|p| p.next_retry)
+            .min()
+            .map(tokio::time::Instant::from_std)
+    }
+
+    fn reconcile_server_max_id(&mut self, max_event_id: i64, cursor_file: Option<&Path>) {
+        if max_event_id < self.seen_cursor {
+            eprintln!(
+                "[memnos-wake] server max_event_id ({}) < local cursor ({}); resetting cursor after DB reset",
+                max_event_id, self.seen_cursor
+            );
+            self.seen_cursor = max_event_id;
+            self.pending_busy.retain(|&id, _| id <= max_event_id);
+            self.persist(cursor_file);
+        }
+    }
+}
+
 async fn handle_wake_event(
     api_client: &Client,
     cfg: &WakeClientConfig,
     backend: &Arc<dyn WakeBackend>,
     ev: &WakeWireEvent,
     session_cache: &mut HashMap<String, (Instant, Vec<Value>)>,
-    cursor: &mut i64,
+    cursor_state: &mut WakeCursorState,
 ) {
-    if ev.event_id <= *cursor {
+    if ev.event_id <= cursor_state.seen_cursor || cursor_state.pending_busy.contains_key(&ev.event_id)
+    {
         return;
     }
     if let Some(ref ns_filter) = cfg.namespace {
         if !ns_filter.is_empty() && ev.namespace != *ns_filter {
-            *cursor = (*cursor).max(ev.event_id);
-            save_cursor(cfg.cursor_file.as_deref(), *cursor);
+            cursor_state.seen_cursor = cursor_state.seen_cursor.max(ev.event_id);
+            cursor_state.persist(cfg.cursor_file.as_deref());
             return;
         }
     }
+    // Must-Fix #3: validate channel/session/namespace strictly before formatting/typing doorbell
+    if let Err(reason) = validate_wake_event_metadata(ev) {
+        let outcome = WakeDeliveryOutcome::Error(format!("invalid_wake_metadata: {}", reason));
+        post_wake_ack(api_client, cfg, ev.event_id, &outcome).await;
+        eprintln!(
+            "[memnos-wake] rejected unsafe wake event #{}: {}",
+            ev.event_id,
+            sanitize_wake_log(&reason, &cfg.token)
+        );
+        cursor_state.seen_cursor = cursor_state.seen_cursor.max(ev.event_id);
+        cursor_state.persist(cfg.cursor_file.as_deref());
+        return;
+    }
+
     let doorbell = format_wake_doorbell(ev);
     let sessions = fetch_namespace_sessions(api_client, cfg, &ev.namespace, session_cache).await;
     let outcome = backend.ring(ev, &doorbell, &sessions, &cfg.machine_id);
@@ -374,14 +489,96 @@ async fn handle_wake_event(
         backend.name(),
         outcome.as_str()
     );
-    *cursor = (*cursor).max(ev.event_id);
-    save_cursor(cfg.cursor_file.as_deref(), *cursor);
+
+    cursor_state.seen_cursor = cursor_state.seen_cursor.max(ev.event_id);
+    if outcome == WakeDeliveryOutcome::Busy {
+        // Must-Fix #2: keep in pending_busy so safe_persisted_cursor stays < ev.event_id and we retry until idle
+        let now = Instant::now();
+        cursor_state.pending_busy.insert(
+            ev.event_id,
+            PendingBusyWake {
+                event: ev.clone(),
+                first_seen: now,
+                next_retry: now + cfg.busy_retry_interval,
+                attempts: 1,
+            },
+        );
+    }
+    cursor_state.persist(cfg.cursor_file.as_deref());
+}
+
+async fn retry_due_busy_wakes(
+    api_client: &Client,
+    cfg: &WakeClientConfig,
+    backend: &Arc<dyn WakeBackend>,
+    session_cache: &mut HashMap<String, (Instant, Vec<Value>)>,
+    cursor_state: &mut WakeCursorState,
+) {
+    let now = Instant::now();
+    let due_ids: Vec<i64> = cursor_state
+        .pending_busy
+        .iter()
+        .filter(|(_, p)| p.next_retry <= now)
+        .map(|(&id, _)| id)
+        .collect();
+    if due_ids.is_empty() {
+        return;
+    }
+
+    for id in due_ids {
+        let Some(entry) = cursor_state.pending_busy.get(&id).cloned() else {
+            continue;
+        };
+        let doorbell = format_wake_doorbell(&entry.event);
+        let sessions =
+            fetch_namespace_sessions(api_client, cfg, &entry.event.namespace, session_cache).await;
+        let outcome = backend.ring(&entry.event, &doorbell, &sessions, &cfg.machine_id);
+        match outcome {
+            WakeDeliveryOutcome::Busy => {
+                if entry.first_seen.elapsed() >= cfg.busy_retry_max_age {
+                    let err_out = WakeDeliveryOutcome::Error("busy_timeout".to_string());
+                    post_wake_ack(api_client, cfg, id, &err_out).await;
+                    println!(
+                        "[memnos-wake] event #{} -> @{} gave up after {:?} busy (acked error: busy_timeout)",
+                        id, entry.event.session, cfg.busy_retry_max_age
+                    );
+                    cursor_state.pending_busy.remove(&id);
+                    cursor_state.persist(cfg.cursor_file.as_deref());
+                } else {
+                    let shift = entry.attempts.min(4);
+                    let delay = cfg
+                        .busy_retry_interval
+                        .saturating_mul(1u32 << shift)
+                        .min(cfg.busy_retry_max_interval);
+                    if let Some(p) = cursor_state.pending_busy.get_mut(&id) {
+                        p.attempts = p.attempts.saturating_add(1);
+                        p.next_retry = Instant::now() + delay;
+                    }
+                }
+            }
+            final_outcome => {
+                post_wake_ack(api_client, cfg, id, &final_outcome).await;
+                println!(
+                    "[memnos-wake] busy retry event #{} -> @{} ({} / {}) backend={} outcome={}",
+                    id,
+                    entry.event.session,
+                    entry.event.namespace,
+                    entry.event.channel,
+                    backend.name(),
+                    final_outcome.as_str()
+                );
+                cursor_state.pending_busy.remove(&id);
+                cursor_state.persist(cfg.cursor_file.as_deref());
+            }
+        }
+    }
 }
 
 enum SseExit {
     Shutdown,
     GracefulReconnect,
     AuthError(StatusCode),
+    RateLimited,
     IncompatibleProxy(String),
     TransportError(String),
     HeartbeatTimeout,
@@ -392,7 +589,7 @@ async fn run_sse_session(
     api_client: &Client,
     cfg: &WakeClientConfig,
     backend: &Arc<dyn WakeBackend>,
-    cursor: &mut i64,
+    cursor_state: &mut WakeCursorState,
     session_cache: &mut HashMap<String, (Instant, Vec<Value>)>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> SseExit {
@@ -414,8 +611,9 @@ async fn run_sse_session(
     if !cfg.token.is_empty() {
         req = req.bearer_auth(&cfg.token);
     }
-    if *cursor > 0 {
-        req = req.header("Last-Event-ID", cursor.to_string());
+    let resume_cursor = cursor_state.safe_persisted_cursor();
+    if resume_cursor > 0 {
+        req = req.header("Last-Event-ID", resume_cursor.to_string());
     }
 
     let resp = tokio::select! {
@@ -429,6 +627,9 @@ async fn run_sse_session(
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return SseExit::AuthError(status);
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return SseExit::RateLimited;
     }
     if !status.is_success() {
         return SseExit::IncompatibleProxy(format!("HTTP {}", status.as_u16()));
@@ -448,10 +649,15 @@ async fn run_sse_session(
 
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::new();
+    let mut watchdog_deadline = tokio::time::Instant::now() + cfg.heartbeat_timeout;
 
     loop {
-        let watchdog = tokio::time::sleep(cfg.heartbeat_timeout);
-        tokio::pin!(watchdog);
+        let busy_wait = async {
+            match cursor_state.next_busy_retry() {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -459,15 +665,25 @@ async fn run_sse_session(
                     return SseExit::Shutdown;
                 }
             }
-            _ = &mut watchdog => {
+            _ = tokio::time::sleep_until(watchdog_deadline) => {
                 return SseExit::HeartbeatTimeout;
+            }
+            _ = busy_wait => {
+                retry_due_busy_wakes(api_client, cfg, backend, session_cache, cursor_state).await;
             }
             chunk = stream.next() => {
                 match chunk {
                     Some(Ok(bytes)) => {
+                        watchdog_deadline = tokio::time::Instant::now() + cfg.heartbeat_timeout;
                         let text = String::from_utf8_lossy(&bytes);
                         for frame in parser.push_str(&text) {
                             match frame {
+                                SseFrame::Ready { max_event_id } => {
+                                    cursor_state.reconcile_server_max_id(
+                                        max_event_id,
+                                        cfg.cursor_file.as_deref(),
+                                    );
+                                }
                                 SseFrame::Wake { id, event } => {
                                     let mut ev = event;
                                     if let Some(fid) = id {
@@ -481,7 +697,7 @@ async fn run_sse_session(
                                         backend,
                                         &ev,
                                         session_cache,
-                                        cursor,
+                                        cursor_state,
                                     )
                                     .await;
                                 }
@@ -508,16 +724,17 @@ async fn run_poll_cycle(
     api_client: &Client,
     cfg: &WakeClientConfig,
     backend: &Arc<dyn WakeBackend>,
-    cursor: &mut i64,
+    cursor_state: &mut WakeCursorState,
     session_cache: &mut HashMap<String, (Instant, Vec<Value>)>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
+    retry_due_busy_wakes(api_client, cfg, backend, session_cache, cursor_state).await;
     let url = build_wake_url(
         &cfg.base_url,
         "/wake/poll",
         &cfg.machine_id,
         cfg.session.as_deref(),
-        Some(*cursor),
+        Some(cursor_state.safe_persisted_cursor()),
         Some(cfg.poll_timeout_secs),
     )?;
     let mut req = api_client.get(&url);
@@ -535,19 +752,23 @@ async fn run_poll_cycle(
         .json()
         .await
         .map_err(|e| sanitize_wake_log(&e.to_string(), &cfg.token))?;
+    if let Some(max_id) = payload.get("max_event_id").and_then(|v| v.as_i64()) {
+        cursor_state.reconcile_server_max_id(max_id, cfg.cursor_file.as_deref());
+    }
     if let Some(arr) = payload.get("events").and_then(|v| v.as_array()) {
         for raw in arr {
             if let Ok(ev) = serde_json::from_value::<WakeWireEvent>(raw.clone()) {
-                handle_wake_event(api_client, cfg, backend, &ev, session_cache, cursor).await;
+                handle_wake_event(api_client, cfg, backend, &ev, session_cache, cursor_state).await;
             }
         }
     }
     if let Some(c) = payload.get("cursor").and_then(|v| v.as_i64()) {
-        if c > *cursor {
-            *cursor = c;
-            save_cursor(cfg.cursor_file.as_deref(), *cursor);
+        if c > cursor_state.seen_cursor {
+            cursor_state.seen_cursor = c;
+            cursor_state.persist(cfg.cursor_file.as_deref());
         }
     }
+    retry_due_busy_wakes(api_client, cfg, backend, session_cache, cursor_state).await;
     Ok(())
 }
 
@@ -567,7 +788,8 @@ pub async fn run_http_wake_daemon(
         .build()
         .map_err(|e| format!("failed to build API HTTP client: {}", e))?;
 
-    let mut cursor = load_cursor(cfg.cursor_file.as_deref(), cfg.initial_cursor);
+    let initial = load_cursor(cfg.cursor_file.as_deref(), cfg.initial_cursor);
+    let mut cursor_state = WakeCursorState::new(initial);
     let mut session_cache: HashMap<String, (Instant, Vec<Value>)> = HashMap::new();
     let mut sse_failures: usize = 0;
     let mut backoff_attempt: u32 = 0;
@@ -578,7 +800,7 @@ pub async fn run_http_wake_daemon(
         cfg.machine_id,
         backend.name(),
         cfg.namespace.as_deref().unwrap_or("*"),
-        cursor
+        cursor_state.safe_persisted_cursor()
     );
 
     loop {
@@ -599,7 +821,7 @@ pub async fn run_http_wake_daemon(
                     &api_client,
                     &cfg,
                     &backend,
-                    &mut cursor,
+                    &mut cursor_state,
                     &mut session_cache,
                     &mut shutdown_rx,
                 )
@@ -626,7 +848,7 @@ pub async fn run_http_wake_daemon(
             &api_client,
             &cfg,
             &backend,
-            &mut cursor,
+            &mut cursor_state,
             &mut session_cache,
             &mut shutdown_rx,
         )
@@ -661,6 +883,19 @@ pub async fn run_http_wake_daemon(
                     _ = tokio::time::sleep(wait) => {}
                 }
             }
+            SseExit::RateLimited => {
+                // Should-Fix #7: 429 stream cap is transient backoff, never auth error or SSE proxy failure
+                let wait = compute_backoff(backoff_attempt, cfg.min_backoff, cfg.max_backoff);
+                backoff_attempt = backoff_attempt.saturating_add(1);
+                eprintln!(
+                    "[memnos-wake] stream cap reached (429) on {}; backing off {:?}",
+                    cfg.base_url, wait
+                );
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return Ok(()),
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
             SseExit::IncompatibleProxy(reason) => {
                 sse_failures += 1;
                 eprintln!(
@@ -679,7 +914,8 @@ pub async fn run_http_wake_daemon(
             SseExit::HeartbeatTimeout => {
                 eprintln!(
                     "[memnos-wake] heartbeat watchdog fired ({:?} idle); reconnecting with Last-Event-ID={}",
-                    cfg.heartbeat_timeout, cursor
+                    cfg.heartbeat_timeout,
+                    cursor_state.safe_persisted_cursor()
                 );
                 let wait = compute_backoff(backoff_attempt, cfg.min_backoff, cfg.max_backoff);
                 backoff_attempt = backoff_attempt.saturating_add(1);
@@ -1137,14 +1373,23 @@ impl WakeBackend for TmuxWakeBackend {
         if !idle {
             return WakeDeliveryOutcome::Busy;
         }
-        let ok = Command::new("tmux")
-            .args(["send-keys", "-t", pane_id, doorbell, "Enter"])
+        // Must-Fix #3: send literal text via `-l` (never interpret tmux key names) and Enter separately
+        let ok_text = Command::new("tmux")
+            .args(["send-keys", "-l", "-t", pane_id, "--", doorbell])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if ok {
+        let ok_enter = ok_text
+            && Command::new("tmux")
+                .args(["send-keys", "-t", pane_id, "Enter"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if ok_enter {
             WakeDeliveryOutcome::Rang
         } else {
             WakeDeliveryOutcome::Error("tmux send-keys failed".to_string())
@@ -1180,6 +1425,59 @@ mod tests {
 
         let rec = p.push_str("event: reconnect\ndata: {\"reason\":\"shutdown\"}\n\n");
         assert_eq!(rec, vec![SseFrame::Reconnect]);
+
+        let ready = p.push_str("event: ready\ndata: {\"max_event_id\": 99}\n\n");
+        assert_eq!(ready, vec![SseFrame::Ready { max_event_id: 99 }]);
+    }
+
+    #[test]
+    fn wake_metadata_validation_and_cursor_state_handle_injection_busy_and_db_reset() {
+        let good = WakeWireEvent {
+            event_id: 10,
+            session: "agy-webapp".into(),
+            namespace: "proj:acme".into(),
+            channel: "#payments-sync".into(),
+            ref_id: 50,
+            reason: "mention".into(),
+        };
+        assert!(validate_wake_event_metadata(&good).is_ok());
+
+        for bad_ch in ["#pay\nrm -rf /", "#pay\r", "#has space", ""] {
+            let mut ev = good.clone();
+            ev.channel = bad_ch.into();
+            assert!(
+                validate_wake_event_metadata(&ev).is_err(),
+                "channel {bad_ch:?} must be rejected"
+            );
+        }
+        let mut bad_sess = good.clone();
+        bad_sess.session = "agy\nEnter".into();
+        assert!(validate_wake_event_metadata(&bad_sess).is_err());
+
+        let mut bad_ns = good.clone();
+        bad_ns.namespace = "proj:acme; echo pwn".into();
+        assert!(validate_wake_event_metadata(&bad_ns).is_err());
+
+        // Safe cursor stays below pending busy event ID until resolved, and resets on DB restore
+        let mut st = WakeCursorState::new(5);
+        st.seen_cursor = 12;
+        st.pending_busy.insert(
+            10,
+            PendingBusyWake {
+                event: good.clone(),
+                first_seen: Instant::now(),
+                next_retry: Instant::now() + Duration::from_secs(5),
+                attempts: 1,
+            },
+        );
+        assert_eq!(st.safe_persisted_cursor(), 9);
+        st.pending_busy.remove(&10);
+        assert_eq!(st.safe_persisted_cursor(), 12);
+
+        // Server DB reset (max_event_id < seen_cursor) resets cursor cleanly
+        st.reconcile_server_max_id(2, None);
+        assert_eq!(st.seen_cursor, 2);
+        assert_eq!(st.safe_persisted_cursor(), 2);
     }
 
     #[test]

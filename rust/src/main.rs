@@ -1727,13 +1727,21 @@ fn send_tmux_doorbell_if_idle(pane: &str, doorbell: &str) -> bool {
     if !idle {
         return false;
     }
-    Command::new("tmux")
-        .args(["send-keys", "-t", pane, doorbell, "Enter"])
+    let ok_text = Command::new("tmux")
+        .args(["send-keys", "-l", "-t", pane, "--", doorbell])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    ok_text
+        && Command::new("tmux")
+            .args(["send-keys", "-t", pane, "Enter"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
 }
 
 async fn run_wake_sweep(
