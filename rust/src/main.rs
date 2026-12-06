@@ -1768,29 +1768,38 @@ fn send_tmux_doorbell_if_idle(pane: &str, doorbell: &str) -> bool {
             .unwrap_or(false)
 }
 
+struct WakeAttemptState {
+    last_sent: std::time::Instant,
+    attempts: u32,
+}
+
 async fn run_wake_sweep(
     pool: &deadpool_postgres::Pool,
     backend: &str,
     ns_filter: Option<&str>,
     local_mid: &str,
-    cooldowns: &mut std::collections::HashMap<String, std::time::Instant>,
+    attempts_map: &mut std::collections::HashMap<String, WakeAttemptState>,
 ) {
     if backend == "noop" {
         return;
     }
-    cooldowns.retain(|_, ts| ts.elapsed() < Duration::from_secs(300));
+    attempts_map.retain(|_, st| st.last_sent.elapsed() < Duration::from_secs(900));
 
     let Ok(client) = pool.get().await else {
         return;
     };
+    // Keep checking live local sessions even if their 30-min heartbeat TTL lapsed while sitting
+    // idle waiting for a peer (up to 24h), as long as their local OS PID is still alive.
     let Ok(rows) = client
         .query(
             "SELECT namespace, name, principal_id::bigint AS principal_id,
                     COALESCE(harness, '') AS harness, COALESCE(cwd, '') AS cwd,
                     COALESCE(metadata, '{}'::jsonb) AS metadata,
-                    COALESCE(machine_id, '') AS machine_id, pid::bigint AS pid
+                    COALESCE(machine_id, '') AS machine_id, pid::bigint AS pid,
+                    (expires_at <= now()) AS ttl_lapsed
              FROM memnos_control.agent_sessions
-             WHERE status = 'active' AND expires_at > now()
+             WHERE status = 'active'
+               AND (expires_at > now() OR (pid IS NOT NULL AND expires_at > now() - interval '24 hours'))
                AND ($1::text IS NULL OR namespace = $1)",
             &[&ns_filter],
         )
@@ -1807,6 +1816,12 @@ async fn run_wake_sweep(
         let mid_s: String = r.try_get("machine_id").unwrap_or_default();
         if !mid_s.is_empty() && mid_s != local_mid {
             continue;
+        }
+        let pid_r: Option<i64> = r.try_get("pid").ok().flatten();
+        if let Some(p) = pid_r {
+            if p > 1 && p <= u32::MAX as i64 && !is_local_pid_alive(p as u32) {
+                continue;
+            }
         }
         if !cwd_s.is_empty() {
             *cwd_counts.entry(cwd_s).or_insert(0) += 1;
@@ -1830,8 +1845,19 @@ async fn run_wake_sweep(
         }
     }
 
-    let mut pending_targets: Vec<(String, String, String, String, Value, Option<i64>, i64, String)> =
-        Vec::new();
+    struct PendingWakeTarget {
+        ns: String,
+        name: String,
+        harness: String,
+        cwd: String,
+        meta: Value,
+        pid: Option<i64>,
+        lead_id: i64,
+        dedupe_key: String,
+        doorbell: String,
+    }
+
+    let mut pending_targets: Vec<PendingWakeTarget> = Vec::new();
     for r in rows {
         let ns: String = r.try_get("namespace").unwrap_or_default();
         let name: String = r.try_get("name").unwrap_or_default();
@@ -1841,16 +1867,34 @@ async fn run_wake_sweep(
         let meta: Value = r.try_get("metadata").unwrap_or_else(|_| json!({}));
         let mid: String = r.try_get("machine_id").unwrap_or_default();
         let pid: Option<i64> = r.try_get("pid").ok().flatten();
+        let ttl_lapsed: bool = r.try_get("ttl_lapsed").unwrap_or(false);
 
         if !mid.is_empty() && mid != local_mid {
             continue;
         }
-        if let Some(p) = pid {
-            if p > 1 && p <= u32::MAX as i64 && !is_local_pid_alive(p as u32) {
+        let pid_alive = match pid {
+            Some(p) if p > 1 && p <= u32::MAX as i64 => is_local_pid_alive(p as u32),
+            _ => false,
+        };
+        if pid.is_some() && !pid_alive {
+            continue;
+        }
+        if ttl_lapsed {
+            if !pid_alive {
                 continue;
             }
+            // Refresh TTL so a live idle terminal waiting >30m never silently stops receiving wakes
+            let _ = client
+                .execute(
+                    "UPDATE memnos_control.agent_sessions
+                     SET expires_at = now() + interval '30 minutes', last_heartbeat_at = now()
+                     WHERE namespace = $1 AND name = $2 AND status = 'active'",
+                    &[&ns, &name],
+                )
+                .await;
         }
 
+        let mut wake_items: Vec<memnos_core::control::WakeInlineItem> = Vec::new();
         let mut max_msg_id: i64 = 0;
         if let Ok(polled) =
             Control::channel_poll(pool, &ns, &name, principal_id, None, true, 15).await
@@ -1861,12 +1905,27 @@ async fn run_wake_sweep(
                         .get("sender_session")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if sender != name {
-                        let id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                        if id > max_msg_id {
-                            max_msg_id = id;
-                        }
+                    let channel = m.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                    let intent = m.get("intent").and_then(|v| v.as_str()).unwrap_or("message");
+                    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let mmeta = m.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                    if !memnos_core::control::is_actionable_for_wake(
+                        &name, channel, sender, intent, content, &mmeta, false,
+                    ) {
+                        continue;
                     }
+                    let id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if id > max_msg_id {
+                        max_msg_id = id;
+                    }
+                    wake_items.push(memnos_core::control::WakeInlineItem {
+                        id,
+                        channel: channel.to_string(),
+                        sender: sender.to_string(),
+                        intent: intent.to_string(),
+                        content: content.to_string(),
+                        is_inbox: false,
+                    });
                 }
             }
         }
@@ -1891,25 +1950,78 @@ async fn run_wake_sweep(
                         .get("from_session")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if sender != name {
-                        let id = it.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                        if id > max_inb_id {
-                            max_inb_id = id;
-                        }
+                    let intent = it.get("intent").and_then(|v| v.as_str()).unwrap_or("message");
+                    let body_txt = it
+                        .get("body")
+                        .or_else(|| it.get("content"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let subj = it.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+                    let combined = if subj.is_empty() {
+                        body_txt.to_string()
+                    } else if body_txt.is_empty() {
+                        subj.to_string()
+                    } else {
+                        format!("{}: {}", subj, body_txt)
+                    };
+                    let imeta = it.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                    if !memnos_core::control::is_actionable_for_wake(
+                        &name,
+                        &format!("@{}", name),
+                        sender,
+                        intent,
+                        &combined,
+                        &imeta,
+                        true,
+                    ) {
+                        continue;
                     }
+                    let id = it.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if id > max_inb_id {
+                        max_inb_id = id;
+                    }
+                    wake_items.push(memnos_core::control::WakeInlineItem {
+                        id,
+                        channel: format!("@{}", name),
+                        sender: sender.to_string(),
+                        intent: intent.to_string(),
+                        content: combined,
+                        is_inbox: true,
+                    });
                 }
             }
         }
 
-        if max_msg_id == 0 && max_inb_id == 0 {
+        if wake_items.is_empty() {
             continue;
         }
+        // Prioritize inbox DMs first, then newest message IDs
+        wake_items.sort_by(|a, b| b.is_inbox.cmp(&a.is_inbox).then_with(|| b.id.cmp(&a.id)));
         let lead_id = if max_inb_id > 0 { max_inb_id } else { max_msg_id };
         let dedupe_key = format!("{}::{}::m{}:i{}", ns, name, max_msg_id, max_inb_id);
-        if cooldowns.contains_key(&dedupe_key) {
+        if let Some(prev) = attempts_map.get(&dedupe_key) {
+            let Some(backoff_secs) = memnos_core::control::next_wake_retry_backoff_secs(prev.attempts) else {
+                continue;
+            };
+            if prev.last_sent.elapsed() < Duration::from_secs(backoff_secs) {
+                continue;
+            }
+        }
+        let doorbell = memnos_core::control::format_inline_wake_doorbell(&name, &ns, &wake_items);
+        if doorbell.is_empty() {
             continue;
         }
-        pending_targets.push((ns, name, harness, cwd, meta, pid, lead_id, dedupe_key));
+        pending_targets.push(PendingWakeTarget {
+            ns,
+            name,
+            harness,
+            cwd,
+            meta,
+            pid,
+            lead_id,
+            dedupe_key,
+            doorbell,
+        });
     }
 
     if pending_targets.is_empty() {
@@ -1924,15 +2036,15 @@ async fn run_wake_sweep(
                 return fired;
             };
             let terms = fetch_orca_terminals(&orca_bin);
-            for (ns, name, harness, cwd, meta, pid, lead_id, key) in pending_targets {
-                let cwd_cnt = cwd_counts.get(&cwd).copied().unwrap_or(0);
+            for t in pending_targets {
+                let cwd_cnt = cwd_counts.get(&t.cwd).copied().unwrap_or(0);
                 if let Some(term) = match_orca_handle(
                     &terms,
-                    &name,
-                    &harness,
-                    &cwd,
-                    &meta,
-                    pid,
+                    &t.name,
+                    &t.harness,
+                    &t.cwd,
+                    &t.meta,
+                    t.pid,
                     &claimed_handles,
                     &claimed_panes,
                     cwd_cnt,
@@ -1943,34 +2055,26 @@ async fn run_wake_sweep(
                             .or_else(|| term.get("id"))
                             .and_then(|v| v.as_str())
                         {
-                            let doorbell = format!(
-                                "New Memnos message (#{}) for @{} in {} — poll and process via memnos MCP.",
-                                lead_id, name, ns
-                            );
-                            if send_orca_doorbell(&orca_bin, handle, &doorbell) {
+                            if send_orca_doorbell(&orca_bin, handle, &t.doorbell) {
                                 println!(
-                                    "[memnos-wake] rang Orca doorbell ({}) for @{} in {} (#{})",
-                                    handle, name, ns, lead_id
+                                    "[memnos-wake] delivered inline wake ({}) for @{} in {} (#{})",
+                                    handle, t.name, t.ns, t.lead_id
                                 );
-                                fired.push(key);
+                                fired.push(t.dedupe_key);
                             }
                         }
                     }
                 }
             }
         } else if backend_owned == "tmux" {
-            for (ns, name, _, _, meta, _, lead_id, key) in pending_targets {
-                if let Some(pane) = meta.get("tmux_pane").and_then(|v| v.as_str()) {
-                    let doorbell = format!(
-                        "New Memnos message (#{}) for @{} in {} — poll and process via memnos MCP.",
-                        lead_id, name, ns
-                    );
-                    if send_tmux_doorbell_if_idle(pane, &doorbell) {
+            for t in pending_targets {
+                if let Some(pane) = t.meta.get("tmux_pane").and_then(|v| v.as_str()) {
+                    if send_tmux_doorbell_if_idle(pane, &t.doorbell) {
                         println!(
-                            "[memnos-wake] rang tmux doorbell ({}) for @{} in {} (#{})",
-                            pane, name, ns, lead_id
+                            "[memnos-wake] delivered tmux inline wake ({}) for @{} in {} (#{})",
+                            pane, t.name, t.ns, t.lead_id
                         );
-                        fired.push(key);
+                        fired.push(t.dedupe_key);
                     }
                 }
             }
@@ -1982,7 +2086,12 @@ async fn run_wake_sweep(
 
     let now = std::time::Instant::now();
     for k in delivered {
-        cooldowns.insert(k, now);
+        let entry = attempts_map.entry(k).or_insert(WakeAttemptState {
+            last_sent: now,
+            attempts: 0,
+        });
+        entry.last_sent = now;
+        entry.attempts = entry.attempts.saturating_add(1);
     }
 }
 
@@ -3283,7 +3392,7 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             let pool = build_pool(&pg_dsn, 4).map_err(|e| e.to_string())?;
             let notify = Arc::new(tokio::sync::Notify::new());
             memnos_core::db::spawn_channel_listener(pg_dsn, notify.clone());
-            let mut cooldowns: std::collections::HashMap<String, std::time::Instant> =
+            let mut attempts_map: std::collections::HashMap<String, WakeAttemptState> =
                 std::collections::HashMap::new();
 
             loop {
@@ -3292,7 +3401,7 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                     chosen_backend,
                     namespace.as_deref(),
                     &local_mid,
-                    &mut cooldowns,
+                    &mut attempts_map,
                 )
                 .await;
 
@@ -3302,8 +3411,8 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break Ok(()),
                     _ = notified => {
-                        // Brief settle delay so sender finishes publishing companion inbox/channel items
-                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        // Brief settle delay (2.5s) to batch burst messages into one single wake
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
                     }
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }

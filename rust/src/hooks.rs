@@ -1160,11 +1160,10 @@ pub fn run_hook(which: &str, reset: bool, cfg: &Config) {
             let is_ghost_root_probe =
                 term.cwd == "/" && term.tty.is_empty() && existing_sn.is_empty();
             if !sn.is_empty() && !is_ghost_root_probe {
-                let init_chans: Vec<String> = if term.suggested_topic.is_empty() {
-                    vec![]
-                } else {
-                    vec![term.suggested_topic.clone()]
-                };
+                // Register the agent's @handle only (server subscribes @handle + owner's
+                // #general broadcast channel). Never auto-subscribe topic/repo channels on
+                // startup — let the owner explicitly subscribe agents to #channels.
+                let init_chans: Vec<String> = Vec::new();
                 if let Ok(reg_out) = http_post(
                     &format!("{}/session/register", url),
                     &token,
@@ -2330,6 +2329,7 @@ pub(crate) fn is_wake_prompt(text: &str) -> bool {
     low.starts_with("new memnos message (")
         || low.starts_with("new memnos messages (")
         || low.starts_with("new memnos message #")
+        || low.starts_with("[memnos wake #")
         || low.starts_with("[memnos hands-free peer wakeup")
 }
 

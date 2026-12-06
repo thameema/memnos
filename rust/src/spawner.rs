@@ -1574,7 +1574,7 @@ async fn post_worker_reply_if_needed(
         .await;
     }
 
-    if !is_dm_turn && !channel.is_empty() && !already_sent_channel {
+    if !is_dm_turn && !channel.is_empty() && channel != "#general" && !already_sent_channel {
         let pub_opts = PublishOpts {
             intent: "message".to_string(),
             metadata: json!({ "headless_auto_summary": true }),
@@ -1582,6 +1582,7 @@ async fn post_worker_reply_if_needed(
             what_you_get: String::new(),
             claimable: false,
             reply_to: None,
+            owner_directed: false,
         };
         let _ = Control::channel_publish(
             pool,

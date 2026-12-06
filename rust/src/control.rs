@@ -3587,6 +3587,9 @@ pub struct PublishOpts {
     pub what_you_get: String,
     pub claimable: bool,
     pub reply_to: Option<i64>,
+    /// True when the owner (via desktop/CLI/admin UI) publishes to `#general` or explicitly
+    /// directs an agent to post an announcement on `#general`.
+    pub owner_directed: bool,
 }
 
 impl Default for PublishOpts {
@@ -3598,7 +3601,175 @@ impl Default for PublishOpts {
             what_you_get: String::new(),
             claimable: false,
             reply_to: None,
+            owner_directed: false,
         }
+    }
+}
+
+/// `#general` is the owner's broadcast channel across all agents. Agents are subscribed to
+/// `#general` by default to receive owner broadcasts, but cannot post to `#general` unless
+/// the sender is the owner (`owner`/`admin`/`workspace`) or `owner_directed` is explicitly set.
+pub fn can_publish_to_general(sender_session: &str, owner_directed: bool, metadata: &Value) -> bool {
+    let s = sender_session.trim().trim_start_matches('@');
+    if s.eq_ignore_ascii_case("owner")
+        || s.eq_ignore_ascii_case("admin")
+        || s.eq_ignore_ascii_case("workspace")
+    {
+        return true;
+    }
+    if owner_directed {
+        return true;
+    }
+    metadata
+        .get("owner_directed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeInlineItem {
+    pub id: i64,
+    pub channel: String,
+    pub sender: String,
+    pub intent: String,
+    pub content: String,
+    pub is_inbox: bool,
+}
+
+/// Decide whether a channel/inbox message should trigger a terminal wakeup for `target_session`.
+/// Skips self-sent messages, explicit `no_wake` / `"no reply needed"` suppression, and
+/// non-actionable `status`/`ack`/`done`/`fyi` chatter unless the target `@handle` is directly
+/// mentioned or it's an owner broadcast on `#general`.
+pub fn is_actionable_for_wake(
+    target_session: &str,
+    channel: &str,
+    sender: &str,
+    intent: &str,
+    content: &str,
+    metadata: &Value,
+    is_inbox: bool,
+) -> bool {
+    let target = target_session.trim().trim_start_matches('@');
+    let snd = sender.trim().trim_start_matches('@');
+    if !target.is_empty() && snd.eq_ignore_ascii_case(target) {
+        return false;
+    }
+    if metadata
+        .get("no_wake")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let lower = content.to_ascii_lowercase();
+    if lower.contains("no reply needed")
+        || lower.contains("no response needed")
+        || lower.contains("[no-wake]")
+        || lower.contains("[nowake]")
+    {
+        return false;
+    }
+    let norm_intent = intent.trim().to_ascii_lowercase();
+    let mention_tag = format!("@{}", target.to_ascii_lowercase());
+    let explicitly_mentioned = !target.is_empty() && lower.contains(&mention_tag);
+    // Owner broadcasts on #general always wake unless marked no_wake / status
+    if channel == "#general" && can_publish_to_general(snd, false, metadata) {
+        return !matches!(norm_intent.as_str(), "status" | "ack" | "fyi");
+    }
+    if matches!(
+        norm_intent.as_str(),
+        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
+    ) {
+        return explicitly_mentioned;
+    }
+    if is_inbox || channel.starts_with('@') {
+        return true;
+    }
+    // Actionable channel intents (or explicit @mention / general message on a user-subscribed channel)
+    matches!(
+        norm_intent.as_str(),
+        "task" | "request" | "question" | "review_request" | "critique" | "handoff" | "blocker" | "message" | ""
+    ) || explicitly_mentioned
+}
+
+/// Sanitize arbitrary message content into a single safe line for terminal doorbell delivery
+/// (strips control chars / newlines so terminal `send-keys` never injects unintended Enters).
+pub fn sanitize_wake_snippet(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars + 16));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Format a compact, token-efficient inline wake doorbell containing the actual unread
+/// message(s) so the agent can act immediately on Turn 1 without burning an extra round-trip
+/// just to call `channel_poll` / `inbox_list`.
+pub fn format_inline_wake_doorbell(
+    session_name: &str,
+    namespace: &str,
+    items: &[WakeInlineItem],
+) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let lead_id = items[0].id;
+    let max_items = 3usize;
+    let per_item_cap = if items.len() == 1 { 340 } else { 150 };
+    let mut parts: Vec<String> = Vec::with_capacity(items.len().min(max_items));
+    for it in items.iter().take(max_items) {
+        let src = if it.is_inbox {
+            format!("DM @{}", it.sender.trim_start_matches('@'))
+        } else {
+            format!("{} @{}", it.channel, it.sender.trim_start_matches('@'))
+        };
+        let snippet = sanitize_wake_snippet(&it.content, per_item_cap);
+        let tag = if it.intent.is_empty() || it.intent == "message" {
+            format!("#{}", it.id)
+        } else {
+            format!("{} #{}", it.intent, it.id)
+        };
+        parts.push(format!("[{} ({})]: {}", src, tag, snippet));
+    }
+    let extra = if items.len() > max_items {
+        format!(" (+{} more — poll MCP for full list)", items.len() - max_items)
+    } else {
+        String::new()
+    };
+    format!(
+        "[MEMNOS wake #{} -> @{} | {}] {}{} — Act directly; reply only if needed.",
+        lead_id,
+        session_name.trim_start_matches('@'),
+        namespace,
+        parts.join(" | "),
+        extra
+    )
+}
+
+/// Retry backoff schedule (seconds) when a delivered wake's message is STILL unread on a later
+/// sweep (e.g., busy pane or dropped keystroke). Returns `None` once max attempts (3) is reached.
+pub fn next_wake_retry_backoff_secs(attempts_so_far: u32) -> Option<u64> {
+    match attempts_so_far {
+        0 => Some(0),
+        1 => Some(30),
+        2 => Some(90),
+        _ => None,
     }
 }
 
@@ -3640,8 +3811,8 @@ fn default_channel_ad(
     let kind = channel_kind(ch).to_string();
     let (d, w, i) = if ch == "#general" {
         (
-            "Default namespace-wide broadcast channel for all sessions.".to_string(),
-            "Broadcast announcements, shared context, questions, and cross-agent coordination updates.".to_string(),
+            "Default namespace-wide owner broadcast channel (agents receive broadcasts; owner-only posting unless owner-directed).".to_string(),
+            "Owner announcements and workspace-wide broadcasts across all agents.".to_string(),
             v(&["message", "status", "question", "answer", "handoff", "done"]),
         )
     } else if kind == "direct" {
@@ -4623,6 +4794,11 @@ impl Control {
             return bad(format!(
                 "session '{sender}' cannot publish to another session's status channel '{channel}'"
             ));
+        }
+        if channel == "#general" && !can_publish_to_general(&sender, o.owner_directed, &o.metadata) {
+            return bad(
+                "channel '#general' is the owner's broadcast channel — agents cannot post to #general unless explicitly directed by the owner (use an owner-subscribed #topic channel or @handle instead)",
+            );
         }
         let claim_st = if o.claimable { "pending" } else { "none" };
         Self::verify_session_owner(c, namespace, &sender, principal_id, true).await?;
@@ -9499,5 +9675,209 @@ mod tests {
             assert!(!is_valid_wake_channel(bad_ch), "{bad_ch:?} must fail is_valid_wake_channel");
             assert!(validate_channel_opts(bad_ch, false).is_err(), "{bad_ch:?} must fail validate_channel_opts");
         }
+    }
+
+    #[test]
+    fn test_general_broadcast_policy_and_inline_wake_formatting() {
+        // #general broadcast permissions
+        assert!(can_publish_to_general("owner", false, &json!({})));
+        assert!(can_publish_to_general("admin", false, &json!({})));
+        assert!(can_publish_to_general("workspace", false, &json!({})));
+        assert!(!can_publish_to_general("agy-webapp", false, &json!({})));
+        assert!(!can_publish_to_general("tommy-webapp", false, &json!({})));
+        assert!(can_publish_to_general("agy-webapp", true, &json!({})));
+        assert!(can_publish_to_general(
+            "agy-webapp",
+            false,
+            &json!({"owner_directed": true})
+        ));
+
+        // Actionable-only wake filtering
+        assert!(!is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "agy-webapp",
+            "task",
+            "self message",
+            &json!({}),
+            false
+        ));
+        assert!(!is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "status",
+            "All green, no action needed",
+            &json!({}),
+            false
+        ));
+        assert!(!is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "message",
+            "Thanks! No reply needed.",
+            &json!({}),
+            false
+        ));
+        assert!(is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "review_request",
+            "Please review PR #42",
+            &json!({}),
+            false
+        ));
+        assert!(is_actionable_for_wake(
+            "agy-webapp",
+            "#general",
+            "owner",
+            "message",
+            "Pause deploys until 5pm",
+            &json!({}),
+            false
+        ));
+
+        // Inline wake doorbell formatting + newline sanitization
+        let msg = format_inline_wake_doorbell(
+            "agy-webapp",
+            "proj:payments-sync",
+            &[WakeInlineItem {
+                id: 42,
+                channel: "#payments-sync".into(),
+                sender: "claude-webapp".into(),
+                intent: "review_request".into(),
+                content: "Line 1\nLine 2\twith tabs".into(),
+                is_inbox: false,
+            }],
+        );
+        assert!(!msg.contains('\n') && !msg.contains('\r'));
+        assert!(msg.starts_with("[MEMNOS wake #42 -> @agy-webapp | proj:payments-sync]"));
+        assert!(msg.contains("Line 1 Line 2 with tabs"));
+
+        // Retry backoff schedule
+        assert_eq!(next_wake_retry_backoff_secs(0), Some(0));
+        assert_eq!(next_wake_retry_backoff_secs(1), Some(30));
+        assert_eq!(next_wake_retry_backoff_secs(2), Some(90));
+        assert_eq!(next_wake_retry_backoff_secs(3), None);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_general_broadcast_policy_and_explicit_subscriptions() {
+        let Ok(dsn) = std::env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = crate::db::build_pool(&dsn, 4).unwrap();
+        Control::init(&pool).await.unwrap();
+        let ns = format!("proj:gen-guard-{}", std::process::id());
+        let p1 = Control::create_principal(&pool, &format!("genu-{}", std::process::id()), "user")
+            .await
+            .unwrap();
+        Control::create_namespace(&pool, &ns, Some(p1), None).await.unwrap();
+        Control::grant(&pool, p1, &ns, true, true).await.unwrap();
+
+        // 1. Registering an agent with empty channels subscribes ONLY @handle + #general
+        let reg = Control::session_register(
+            &pool,
+            &ns,
+            "agy-webapp",
+            p1,
+            &SessionOpts {
+                harness: "antigravity".into(),
+                channels: vec![],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut subs: Vec<String> = reg["subscribed_channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        subs.sort();
+        assert_eq!(subs, vec!["#general".to_string(), "@agy-webapp".to_string()]);
+
+        // 2. Agent posting directly to #general MUST be rejected
+        let err = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "agy-webapp",
+            p1,
+            "unsolicited agent chatter",
+            &PublishOpts::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ControlError::BadRequest(ref m) if m.contains("owner's broadcast channel")),
+            "expected #general broadcast guard error, got {err:?}"
+        );
+
+        // 3. Owner posting to #general MUST succeed and reach subscribed agents
+        let ok_owner = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "owner",
+            p1,
+            "Maintenance window at 6pm",
+            &PublishOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_owner["channel"], "#general");
+
+        // 4. Owner-directed agent post to #general MUST succeed when explicitly flagged
+        let ok_dir = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "agy-webapp",
+            p1,
+            "Owner-requested announcement",
+            &PublishOpts {
+                owner_directed: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_dir["channel"], "#general");
+
+        // 5. Agent posting to an explicit user-subscribed #topic channel MUST succeed
+        Control::channel_subscribe(
+            &pool,
+            &ns,
+            "agy-webapp",
+            p1,
+            &["#payments-sync".into()],
+            false,
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+        let ok_topic = Control::channel_publish(
+            &pool,
+            &ns,
+            "#payments-sync",
+            "agy-webapp",
+            p1,
+            "Ready for review",
+            &PublishOpts {
+                intent: "review_request".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_topic["channel"], "#payments-sync");
+
+        Control::delete_namespace(&pool, &ns, false).await.unwrap();
     }
 }

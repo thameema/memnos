@@ -1693,6 +1693,7 @@ async fn run_builtin_turn(
                         what_you_get: String::new(),
                         claimable,
                         reply_to: None,
+                        owner_directed: true,
                     };
                     if Control::channel_publish(pool, &target_ns, &ch, "owner", pid, body_txt, &opts).await.is_ok() {
                         channel_notify.notify_waiters();
