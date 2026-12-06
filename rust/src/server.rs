@@ -1643,7 +1643,6 @@ async fn workspace_ws_handler(
                                             what_you_get: String::new(),
                                             claimable,
                                             reply_to: None,
-                                            owner_directed: true,
                                         };
                                         match Control::channel_publish(&st.pool, ns, ch, sender, pid, content, &opts).await {
                                             Ok(v) => {
@@ -2616,7 +2615,6 @@ async fn workspace_api_handler(
                 what_you_get: String::new(),
                 claimable,
                 reply_to: b.get("reply_to").and_then(|v| v.as_i64()).filter(|&x| x > 0),
-                owner_directed: true,
             };
             match Control::channel_publish(&st.pool, ns, ch, sender, pid, content, &opts).await {
                 Ok(v) => {
@@ -5239,10 +5237,6 @@ async fn api_post_handler(
                     .get("reply_to")
                     .and_then(|v| v.as_i64())
                     .filter(|&x| x > 0),
-                owner_directed: req
-                    .get("owner_directed")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
             };
             match Control::channel_publish(&st.pool, &ns, ch, sender, pid, content, &opts).await {
                 Ok(mut v) => {

@@ -547,6 +547,25 @@ sys.exit(0)
             f"statuses={(s1, s2, s3, s4, s5)}",
         )
 
+        # --- B3a-general: #general is owner/admin-only broadcast (non-admin denied 403, admin allowed 200) ---
+        st_gen_deny, _ = http_json(url, "POST", "/channel/publish", peer_tok, {
+            "namespace": "proj:sec",
+            "channel": "#general",
+            "sender_session": "owner",
+            "content": "non-admin spoof attempt on #general",
+        })
+        st_gen_allow, _ = http_json(url, "POST", "/channel/publish", admin_tok, {
+            "namespace": "proj:sec",
+            "channel": "#general",
+            "sender_session": "owner",
+            "content": "admin owner broadcast on #general",
+        })
+        check(
+            "B3a-general: #general denies non-admin token (403, even with sender='owner') and allows admin token (200)",
+            st_gen_deny == 403 and st_gen_allow == 200,
+            f"deny={st_gen_deny} allow={st_gen_allow}",
+        )
+
         # --- B3b: Admin `chat/send` defaults to skip_permissions=false, allow_api_keys=false, and wraps untrusted digest ---
         http_json(url, "POST", "/channel/publish", peer_tok, {
             "namespace": "proj:sec",

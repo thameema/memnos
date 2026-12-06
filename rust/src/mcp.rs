@@ -479,7 +479,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "channel_publish",
-            "Publish a message or claimable task to an owner-assigned #topic channel, @session, or status:<session>. Do NOT post to #general (owner broadcast channel) unless the owner explicitly instructs you to (pass owner_directed=true).",
+            "Publish a message or claimable task to an owner-assigned #topic channel, @session, or status:<session>. `#general` is the owner's broadcast channel (admin/owner tokens only).",
             json!({
                 "channel": {"type": "string"},
                 "content": {"type": "string"},
@@ -488,7 +488,6 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "remember": {"type": "boolean"},
                 "reply_to": {"type": "integer"},
                 "claimable": {"type": "boolean"},
-                "owner_directed": {"type": "boolean"},
                 "namespace": {"type": "string"}
             }),
             &["channel", "content"],
@@ -880,7 +879,6 @@ pub fn dispatch_tool_call(ctx: &McpContext, name: &str, args: &Value) -> Result<
                 "sender_session": sname,
                 "remember": args.get("remember").and_then(|v| v.as_bool()).unwrap_or(false),
                 "claimable": args.get("claimable").and_then(|v| v.as_bool()).unwrap_or(false),
-                "owner_directed": args.get("owner_directed").and_then(|v| v.as_bool()).unwrap_or(false),
             });
             if let Some(rt) = args.get("reply_to").and_then(|v| v.as_i64()).filter(|&x| x > 0) {
                 body["metadata"] = json!({"reply_to": rt});

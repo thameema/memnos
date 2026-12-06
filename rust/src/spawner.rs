@@ -1582,7 +1582,6 @@ async fn post_worker_reply_if_needed(
             what_you_get: String::new(),
             claimable: false,
             reply_to: None,
-            owner_directed: false,
         };
         let _ = Control::channel_publish(
             pool,

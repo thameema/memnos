@@ -1367,12 +1367,13 @@ impl Control {
         Self::authorize_on(&**c, principal_id, namespace, write).await
     }
 
-    /// Admin = the `*` read grant, direct or via a role.
-    pub async fn is_admin(pool: &Pool, principal_id: i64) -> CResult<bool> {
-        let c = conn(pool).await?;
+    /// Admin = the `*` read grant (direct or via a role) or `principals.kind = 'admin'`.
+    pub async fn is_admin_on(c: &impl GenericClient, principal_id: i64) -> CResult<bool> {
         let r = c
             .query_opt(
-                "SELECT 1 FROM memnos_control.grants WHERE principal_id=$1 AND namespace='*' AND can_read
+                "SELECT 1 FROM memnos_control.principals WHERE id=$1 AND kind='admin'
+                 UNION ALL
+                 SELECT 1 FROM memnos_control.grants WHERE principal_id=$1 AND namespace='*' AND can_read
                  UNION ALL
                  SELECT 1 FROM memnos_control.role_grants rg
                  JOIN memnos_control.role_members rm ON rm.role_id = rg.role_id
@@ -1382,6 +1383,12 @@ impl Control {
             )
             .await?;
         Ok(r.is_some())
+    }
+
+    /// Admin = the `*` read grant, direct or via a role (or `kind = 'admin'`).
+    pub async fn is_admin(pool: &Pool, principal_id: i64) -> CResult<bool> {
+        let c = conn(pool).await?;
+        Self::is_admin_on(&**c, principal_id).await
     }
 
     /// Expand exact + wildcard ACL entries against `existing` namespace names.
@@ -3587,9 +3594,6 @@ pub struct PublishOpts {
     pub what_you_get: String,
     pub claimable: bool,
     pub reply_to: Option<i64>,
-    /// True when the owner (via desktop/CLI/admin UI) publishes to `#general` or explicitly
-    /// directs an agent to post an announcement on `#general`.
-    pub owner_directed: bool,
 }
 
 impl Default for PublishOpts {
@@ -3601,29 +3605,8 @@ impl Default for PublishOpts {
             what_you_get: String::new(),
             claimable: false,
             reply_to: None,
-            owner_directed: false,
         }
     }
-}
-
-/// `#general` is the owner's broadcast channel across all agents. Agents are subscribed to
-/// `#general` by default to receive owner broadcasts, but cannot post to `#general` unless
-/// the sender is the owner (`owner`/`admin`/`workspace`) or `owner_directed` is explicitly set.
-pub fn can_publish_to_general(sender_session: &str, owner_directed: bool, metadata: &Value) -> bool {
-    let s = sender_session.trim().trim_start_matches('@');
-    if s.eq_ignore_ascii_case("owner")
-        || s.eq_ignore_ascii_case("admin")
-        || s.eq_ignore_ascii_case("workspace")
-    {
-        return true;
-    }
-    if owner_directed {
-        return true;
-    }
-    metadata
-        .get("owner_directed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3672,8 +3655,8 @@ pub fn is_actionable_for_wake(
     let norm_intent = intent.trim().to_ascii_lowercase();
     let mention_tag = format!("@{}", target.to_ascii_lowercase());
     let explicitly_mentioned = !target.is_empty() && lower.contains(&mention_tag);
-    // Owner broadcasts on #general always wake unless marked no_wake / status
-    if channel == "#general" && can_publish_to_general(snd, false, metadata) {
+    // Broadcasts on #general always wake unless marked no_wake / status
+    if channel == "#general" {
         return !matches!(norm_intent.as_str(), "status" | "ack" | "fyi");
     }
     if matches!(
@@ -3718,9 +3701,9 @@ pub fn sanitize_wake_snippet(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Format a compact, token-efficient inline wake doorbell containing the actual unread
-/// message(s) so the agent can act immediately on Turn 1 without burning an extra round-trip
-/// just to call `channel_poll` / `inbox_list`.
+/// Format a metadata-only wake doorbell (ZERO message content on the wake wire or terminal
+/// scrollback, per security invariant Test I). The agent reads full message content via its
+/// normal PreInvocation `<memnos:inbox>` injection / MCP poll.
 pub fn format_inline_wake_doorbell(
     session_name: &str,
     namespace: &str,
@@ -3729,35 +3712,30 @@ pub fn format_inline_wake_doorbell(
     if items.is_empty() {
         return String::new();
     }
-    let lead_id = items[0].id;
-    let max_items = 3usize;
-    let per_item_cap = if items.len() == 1 { 340 } else { 150 };
-    let mut parts: Vec<String> = Vec::with_capacity(items.len().min(max_items));
-    for it in items.iter().take(max_items) {
-        let src = if it.is_inbox {
-            format!("DM @{}", it.sender.trim_start_matches('@'))
-        } else {
-            format!("{} @{}", it.channel, it.sender.trim_start_matches('@'))
-        };
-        let snippet = sanitize_wake_snippet(&it.content, per_item_cap);
-        let tag = if it.intent.is_empty() || it.intent == "message" {
-            format!("#{}", it.id)
-        } else {
-            format!("{} #{}", it.intent, it.id)
-        };
-        parts.push(format!("[{} ({})]: {}", src, tag, snippet));
-    }
-    let extra = if items.len() > max_items {
-        format!(" (+{} more — poll MCP for full list)", items.len() - max_items)
+    let lead = &items[0];
+    let refs: Vec<String> = items
+        .iter()
+        .take(5)
+        .map(|it| {
+            let src = if it.is_inbox {
+                format!("DM @{}", it.sender.trim_start_matches('@'))
+            } else {
+                format!("{} @{}", it.channel, it.sender.trim_start_matches('@'))
+            };
+            format!("#{} ({}, {})", it.id, src, it.intent)
+        })
+        .collect();
+    let extra = if items.len() > 5 {
+        format!(" (+{} more)", items.len() - 5)
     } else {
         String::new()
     };
     format!(
-        "[MEMNOS wake #{} -> @{} | {}] {}{} — Act directly; reply only if needed.",
-        lead_id,
+        "[MEMNOS wake #{} -> @{} | {}] {}{} — poll and process via memnos MCP.",
+        lead.id,
         session_name.trim_start_matches('@'),
         namespace,
-        parts.join(" | "),
+        refs.join(", "),
         extra
     )
 }
@@ -4795,13 +4773,13 @@ impl Control {
                 "session '{sender}' cannot publish to another session's status channel '{channel}'"
             ));
         }
-        if channel == "#general" && !can_publish_to_general(&sender, o.owner_directed, &o.metadata) {
-            return bad(
-                "channel '#general' is the owner's broadcast channel — agents cannot post to #general unless explicitly directed by the owner (use an owner-subscribed #topic channel or @handle instead)",
-            );
-        }
         let claim_st = if o.claimable { "pending" } else { "none" };
         Self::verify_session_owner(c, namespace, &sender, principal_id, true).await?;
+        if channel == "#general" && !Self::is_admin_on(c, principal_id).await? {
+            return Err(ControlError::Forbidden(
+                "channel '#general' is the owner's broadcast channel — only admin/owner principals may publish to #general (use an owner-subscribed #topic channel or @handle instead)".into(),
+            ));
+        }
         Self::ensure_catalog_on(c, namespace, &[channel.clone()], principal_id).await?;
         // reply_to rides in metadata (channel_messages has no dedicated column)
         let mut meta = obj(o.metadata.clone());
@@ -9679,19 +9657,6 @@ mod tests {
 
     #[test]
     fn test_general_broadcast_policy_and_inline_wake_formatting() {
-        // #general broadcast permissions
-        assert!(can_publish_to_general("owner", false, &json!({})));
-        assert!(can_publish_to_general("admin", false, &json!({})));
-        assert!(can_publish_to_general("workspace", false, &json!({})));
-        assert!(!can_publish_to_general("agy-webapp", false, &json!({})));
-        assert!(!can_publish_to_general("tommy-webapp", false, &json!({})));
-        assert!(can_publish_to_general("agy-webapp", true, &json!({})));
-        assert!(can_publish_to_general(
-            "agy-webapp",
-            false,
-            &json!({"owner_directed": true})
-        ));
-
         // Actionable-only wake filtering
         assert!(!is_actionable_for_wake(
             "agy-webapp",
@@ -9739,7 +9704,8 @@ mod tests {
             false
         ));
 
-        // Inline wake doorbell formatting + newline sanitization
+        // Metadata-only wake doorbell: ZERO message content leaked into wake prompt (Test I)
+        let secret_body = "TOP_SECRET_MESSAGE_BODY_DO_NOT_LEAK\nLine 2";
         let msg = format_inline_wake_doorbell(
             "agy-webapp",
             "proj:payments-sync",
@@ -9748,13 +9714,17 @@ mod tests {
                 channel: "#payments-sync".into(),
                 sender: "claude-webapp".into(),
                 intent: "review_request".into(),
-                content: "Line 1\nLine 2\twith tabs".into(),
+                content: secret_body.into(),
                 is_inbox: false,
             }],
         );
         assert!(!msg.contains('\n') && !msg.contains('\r'));
         assert!(msg.starts_with("[MEMNOS wake #42 -> @agy-webapp | proj:payments-sync]"));
-        assert!(msg.contains("Line 1 Line 2 with tabs"));
+        assert!(msg.contains("#payments-sync @claude-webapp"));
+        assert!(
+            !msg.contains("TOP_SECRET_MESSAGE_BODY_DO_NOT_LEAK"),
+            "wake doorbell must never embed message content: {msg}"
+        );
 
         // Retry backoff schedule
         assert_eq!(next_wake_retry_backoff_secs(0), Some(0));
@@ -9772,18 +9742,22 @@ mod tests {
         let pool = crate::db::build_pool(&dsn, 4).unwrap();
         Control::init(&pool).await.unwrap();
         let ns = format!("proj:gen-guard-{}", std::process::id());
-        let p1 = Control::create_principal(&pool, &format!("genu-{}", std::process::id()), "user")
+        let p_agent = Control::create_principal(&pool, &format!("gen-agent-{}", std::process::id()), "agent")
             .await
             .unwrap();
-        Control::create_namespace(&pool, &ns, Some(p1), None).await.unwrap();
-        Control::grant(&pool, p1, &ns, true, true).await.unwrap();
+        let p_admin = Control::create_principal(&pool, &format!("gen-admin-{}", std::process::id()), "admin")
+            .await
+            .unwrap();
+        Control::create_namespace(&pool, &ns, Some(p_admin), None).await.unwrap();
+        Control::grant(&pool, p_agent, &ns, true, true).await.unwrap();
+        Control::grant(&pool, p_admin, "*", true, true).await.unwrap();
 
         // 1. Registering an agent with empty channels subscribes ONLY @handle + #general
         let reg = Control::session_register(
             &pool,
             &ns,
             "agy-webapp",
-            p1,
+            p_agent,
             &SessionOpts {
                 harness: "antigravity".into(),
                 channels: vec![],
@@ -9801,60 +9775,63 @@ mod tests {
         subs.sort();
         assert_eq!(subs, vec!["#general".to_string(), "@agy-webapp".to_string()]);
 
-        // 2. Agent posting directly to #general MUST be rejected
-        let err = Control::channel_publish(
+        // 2. Non-admin agent token posting to #general MUST be denied with Forbidden
+        let err_agent = Control::channel_publish(
             &pool,
             &ns,
             "#general",
             "agy-webapp",
-            p1,
+            p_agent,
             "unsolicited agent chatter",
             &PublishOpts::default(),
         )
         .await
         .unwrap_err();
         assert!(
-            matches!(err, ControlError::BadRequest(ref m) if m.contains("owner's broadcast channel")),
-            "expected #general broadcast guard error, got {err:?}"
+            matches!(err_agent, ControlError::Forbidden(ref m) if m.contains("owner's broadcast channel")),
+            "expected Forbidden for non-admin agent on #general, got {err_agent:?}"
         );
 
-        // 3. Owner posting to #general MUST succeed and reach subscribed agents
-        let ok_owner = Control::channel_publish(
+        // 3. Non-admin spoofing sender_session="owner" + metadata.owner_directed=true MUST STILL be denied
+        let err_spoof = Control::channel_publish(
             &pool,
             &ns,
             "#general",
             "owner",
-            p1,
+            p_agent,
+            "spoofed owner bypass attempt",
+            &PublishOpts {
+                metadata: json!({"owner_directed": true}),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_spoof, ControlError::Forbidden(_)),
+            "spoofed sender_session/owner_directed must still be Forbidden for non-admin, got {err_spoof:?}"
+        );
+
+        // 4. Admin/owner token posting to #general MUST succeed
+        let ok_admin = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "owner",
+            p_admin,
             "Maintenance window at 6pm",
             &PublishOpts::default(),
         )
         .await
         .unwrap();
-        assert_eq!(ok_owner["channel"], "#general");
+        assert_eq!(ok_admin["channel"], "#general");
 
-        // 4. Owner-directed agent post to #general MUST succeed when explicitly flagged
-        let ok_dir = Control::channel_publish(
-            &pool,
-            &ns,
-            "#general",
-            "agy-webapp",
-            p1,
-            "Owner-requested announcement",
-            &PublishOpts {
-                owner_directed: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(ok_dir["channel"], "#general");
-
-        // 5. Agent posting to an explicit user-subscribed #topic channel MUST succeed
+        // 5. Non-admin agent posting to an explicit user-subscribed #topic channel MUST succeed
         Control::channel_subscribe(
             &pool,
             &ns,
             "agy-webapp",
-            p1,
+            p_agent,
             &["#payments-sync".into()],
             false,
             "",
@@ -9867,7 +9844,7 @@ mod tests {
             &ns,
             "#payments-sync",
             "agy-webapp",
-            p1,
+            p_agent,
             "Ready for review",
             &PublishOpts {
                 intent: "review_request".into(),
