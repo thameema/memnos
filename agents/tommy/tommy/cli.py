@@ -229,22 +229,29 @@ def _find_latest_claude_transcript(
 
 def _agy_transcript_matches_run(path: Path, cwd: Optional[Path], run_id: Optional[str]) -> bool:
     """Verify an Antigravity transcript belongs to this workspace or Tommy run before ingesting."""
-    needles: list[str] = []
-    if run_id:
-        needles.append(run_id)
+    import re
+
+    cwd_candidates: list[str] = []
     if cwd is not None:
         for cand in (Path(cwd).resolve(), Path(cwd)):
-            s = str(cand)
-            if s and s not in needles:
-                needles.append(s)
-    if not needles:
+            s = str(cand).rstrip("/\\")
+            if s and s not in cwd_candidates:
+                cwd_candidates.append(s)
+    if not run_id and not cwd_candidates:
         return True
     try:
         with open(path, "r", errors="replace") as fh:
             head = fh.read(131_072)
     except OSError:
         return False
-    return any(n in head for n in needles)
+    if run_id and re.search(rf"(?<![A-Za-z0-9_-]){re.escape(run_id)}(?![A-Za-z0-9_-])", head):
+        return True
+    for s in cwd_candidates:
+        # Require a path boundary so `/repos/app` never matches `/repos/app-two`
+        pat = rf"(?<![A-Za-z0-9_./\\-]){re.escape(s)}(?=$|[/\\\"'\s,\}}\)\]])"
+        if re.search(pat, head):
+            return True
+    return False
 
 
 def _find_latest_agy_transcript(

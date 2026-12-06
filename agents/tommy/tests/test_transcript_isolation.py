@@ -150,3 +150,29 @@ def test_post_run_capture_skips_unrelated_project_transcript(tmp_path, monkeypat
     cli._post_run_capture(client, cfg, "run-iso", "payments-sync", cwd=ws_a, since_ts=run_start)
     assert client.ingested == [], "must never ingest another project's transcript"
     assert any("transcript_ingested=False" in r for r in client.remembered)
+
+
+def test_agy_transcript_cwd_requires_path_boundary(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ws_short = tmp_path / "repos" / "app"
+    ws_prefix_sibling = tmp_path / "repos" / "app-two"
+    ws_short.mkdir(parents=True)
+    ws_prefix_sibling.mkdir(parents=True)
+
+    run_start = time.time()
+    _write_file(
+        tmp_path / ".gemini" / "antigravity-cli" / "brain" / "conv-sibling"
+        / ".system_generated" / "logs" / "transcript.jsonl",
+        f'{{"workspace":"{ws_prefix_sibling.resolve()}","content":"sibling repo"}}\n',
+        run_start + 10,
+    )
+    assert cli._find_latest_agy_transcript(cwd=ws_short, since_ts=run_start) is None
+
+    # Subpath inside ws_short MUST still match
+    inside = _write_file(
+        tmp_path / ".gemini" / "antigravity-cli" / "brain" / "conv-inside"
+        / ".system_generated" / "logs" / "transcript.jsonl",
+        f'{{"file":"{ws_short.resolve()}/src/main.py","content":"real repo"}}\n',
+        run_start + 12,
+    )
+    assert cli._find_latest_agy_transcript(cwd=ws_short, since_ts=run_start) == inside
