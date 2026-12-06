@@ -1973,34 +1973,36 @@ async fn run_wake_sweep(
             &lead_tk,
         );
 
-        // Enforce per-session daily budget, cooldown/hourly cap, and per-thread hop cap
-        match Control::check_wake_budget(pool, &ns, &name, &thread_key, &policy).await {
-            Ok(memnos_core::control::WakeDecision::Fire) => {}
-            Ok(memnos_core::control::WakeDecision::Suppress { outcome, reason }) => {
-                let _ = Control::record_wake_event(
-                    pool, &ns, &name, &lead_sender, &thread_key, &lead_channel, &all_ids,
-                    "daemon", &outcome, &reason,
-                )
-                .await;
+        // Atomically reserve a wake budget slot (daily budget, cooldown/hourly cap, hop cap).
+        // Fails closed and logs on any DB error so limits can never be bypassed under races.
+        match Control::try_reserve_wake_event(
+            pool,
+            &ns,
+            &name,
+            &lead_sender,
+            &thread_key,
+            &lead_channel,
+            &all_ids,
+            "daemon",
+            &policy,
+        )
+        .await
+        {
+            Ok((memnos_core::control::WakeDecision::Fire, _event_id)) => {}
+            Ok((memnos_core::control::WakeDecision::Suppress { reason, .. }, _event_id)) => {
                 println!("[memnos-wake] suppressed wake for @{} in {}: {}", name, ns, reason);
                 cooldowns.insert(dedupe_key, now_scan);
                 pending_bursts.remove(&burst_key);
                 continue;
             }
-            Ok(memnos_core::control::WakeDecision::PauseThread {
-                thread_key: ptk,
-                hops,
-                should_notify_owner,
-            }) => {
-                let reason = format!(
-                    "thread {} reached {} agent-to-agent wake hops in {}m; paused for owner review",
-                    ptk, hops, policy.thread_window_mins
-                );
-                let _ = Control::record_wake_event(
-                    pool, &ns, &name, &lead_sender, &ptk, &lead_channel, &all_ids,
-                    "daemon", "suppressed_hop_limit", &reason,
-                )
-                .await;
+            Ok((
+                memnos_core::control::WakeDecision::PauseThread {
+                    thread_key: ptk,
+                    hops,
+                    should_notify_owner,
+                },
+                _event_id,
+            )) => {
                 println!("[memnos-wake] paused thread {} for @{} in {}", ptk, name, ns);
                 if should_notify_owner && !lead_channel.is_empty() && principal_id > 0 {
                     let notice = memnos_core::control::PublishOpts {
@@ -2026,7 +2028,13 @@ async fn run_wake_sweep(
                 pending_bursts.remove(&burst_key);
                 continue;
             }
-            Err(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "[memnos-wake] atomic wake reserve failed closed for @{} in {}: {:?}",
+                    name, ns, e
+                );
+                continue;
+            }
         }
 
         pending_targets.push(PendingWakeTarget {
@@ -2109,19 +2117,6 @@ async fn run_wake_sweep(
 
     let now = std::time::Instant::now();
     for t in delivered {
-        let _ = Control::record_wake_event(
-            pool,
-            &t.ns,
-            &t.name,
-            &t.sender,
-            &t.thread_key,
-            &t.channel,
-            &t.msg_ids,
-            "daemon",
-            "fired",
-            "",
-        )
-        .await;
         cooldowns.insert(t.dedupe_key, now);
         pending_bursts.remove(&t.burst_key);
     }

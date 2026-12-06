@@ -578,9 +578,9 @@ CREATE TABLE IF NOT EXISTS memnos_control.wake_events (
     reason         TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS wake_events_target_ts_idx
-    ON memnos_control.wake_events(namespace, target_session, ts DESC);
+    ON memnos_control.wake_events(namespace, target_session, outcome, ts DESC);
 CREATE INDEX IF NOT EXISTS wake_events_thread_ts_idx
-    ON memnos_control.wake_events(namespace, thread_key, ts DESC);
+    ON memnos_control.wake_events(namespace, thread_key, outcome, ts DESC);
 CREATE TABLE IF NOT EXISTS memnos_control.channel_subscriptions(
     id             bigserial PRIMARY KEY,
     namespace      text NOT NULL,
@@ -2118,18 +2118,28 @@ impl Control {
         Ok(rows_json(&rows))
     }
 
-    /// Check whether a wake for `(namespace, target_session, thread_key)` is permitted under the
-    /// active wake policy (daily budget, per-session cooldown/hourly rate limit, and per-thread
-    /// agent-to-agent hop cap). Does NOT write a row; call `record_wake_event` with the outcome.
-    pub async fn check_wake_budget(
-        pool: &Pool,
+    /// Derive a deterministic 64-bit advisory lock key scoped to `(kind, namespace, scope)` so
+    /// concurrent wake checks serialize per `(namespace, target_session)` and `(namespace, thread_key)`
+    /// without ever taking a global lock.
+    fn wake_lock_key(kind: &str, namespace: &str, scope: &str) -> i64 {
+        let mut h = Sha256::new();
+        h.update(b"memnos_wake_lock_v1:");
+        h.update(kind.as_bytes());
+        h.update(b":");
+        h.update(namespace.as_bytes());
+        h.update(b":");
+        h.update(scope.as_bytes());
+        let d = h.finalize();
+        i64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+    }
+
+    async fn eval_wake_budget_on(
+        c: &impl deadpool_postgres::GenericClient,
         namespace: &str,
         target_session: &str,
         thread_key: &str,
         policy: &WakePolicy,
     ) -> CResult<WakeDecision> {
-        let c = conn(pool).await?;
-
         // 1. Per-session daily wake budget (0 = unlimited)
         if policy.daily_budget > 0 {
             let daily_cnt: i64 = c
@@ -2195,7 +2205,7 @@ impl Control {
             }
         }
 
-        // 3. Per-thread agent-to-agent hop limit (within 30-minute rolling window)
+        // 3. Per-thread agent-to-agent hop limit (within rolling window)
         if policy.max_thread_hops > 0 && !thread_key.trim().is_empty() {
             let win_mins = policy.thread_window_mins.max(1) as f64;
             let hops: i64 = c
@@ -2226,6 +2236,91 @@ impl Control {
         }
 
         Ok(WakeDecision::Fire)
+    }
+
+    /// Atomically check wake policy limits AND insert the `wake_events` row in ONE transaction
+    /// guarded by sorted `pg_advisory_xact_lock` keys scoped to `(namespace, target_session)` and
+    /// `(namespace, thread_key)`. Prevents concurrent `wake-daemon` and `Stop` hook races from
+    /// double-waking or exceeding cooldown/hop/daily caps. Fails closed on any DB error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_reserve_wake_event(
+        pool: &Pool,
+        namespace: &str,
+        target_session: &str,
+        sender_session: &str,
+        thread_key: &str,
+        channel: &str,
+        message_ids: &[i64],
+        source: &str,
+        policy: &WakePolicy,
+    ) -> CResult<(WakeDecision, i64)> {
+        let mut locks = vec![Self::wake_lock_key("sess", namespace, target_session)];
+        if !thread_key.trim().is_empty() {
+            locks.push(Self::wake_lock_key("thread", namespace, thread_key));
+        }
+        locks.sort_unstable();
+        locks.dedup();
+        let ids_vec: Vec<i64> = message_ids.to_vec();
+
+        let mut c = conn(pool).await?;
+        let tx = c.transaction().await?;
+        for lk in &locks {
+            tx.execute("SELECT pg_advisory_xact_lock($1)", params![lk])
+                .await?;
+        }
+        let decision =
+            Self::eval_wake_budget_on(&tx, namespace, target_session, thread_key, policy).await?;
+        let (outcome, reason) = match &decision {
+            WakeDecision::Fire => ("fired".to_string(), String::new()),
+            WakeDecision::Suppress { outcome, reason } => (outcome.clone(), reason.clone()),
+            WakeDecision::PauseThread {
+                thread_key: ptk,
+                hops,
+                ..
+            } => (
+                "suppressed_hop_limit".to_string(),
+                format!(
+                    "thread {} reached {} agent-to-agent wake hops in {}m; paused for owner review",
+                    ptk, hops, policy.thread_window_mins
+                ),
+            ),
+        };
+        let row = tx
+            .query_one(
+                "INSERT INTO memnos_control.wake_events(
+                    namespace, target_session, sender_session, thread_key, channel,
+                    message_ids, source, outcome, reason
+                 ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                 RETURNING id",
+                params![
+                    namespace,
+                    target_session,
+                    sender_session,
+                    thread_key,
+                    channel,
+                    ids_vec,
+                    source,
+                    outcome,
+                    reason
+                ],
+            )
+            .await?;
+        let event_id: i64 = row.get(0);
+        tx.commit().await?;
+        Ok((decision, event_id))
+    }
+
+    /// Read-only budget check (use `try_reserve_wake_event` on live wake paths so check+insert
+    /// are atomic under concurrency).
+    pub async fn check_wake_budget(
+        pool: &Pool,
+        namespace: &str,
+        target_session: &str,
+        thread_key: &str,
+        policy: &WakePolicy,
+    ) -> CResult<WakeDecision> {
+        let c = conn(pool).await?;
+        Self::eval_wake_budget_on(&c, namespace, target_session, thread_key, policy).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9164,6 +9259,67 @@ mod tests {
         assert!(st["fired"].as_i64().unwrap_or(0) >= 4);
         assert!(st["suppressed"].as_i64().unwrap_or(0) >= 1);
         assert!(st["paused_threads"].as_i64().unwrap_or(0) >= 1);
+
+        // 5. Atomic concurrency test: 50 concurrent senders racing on try_reserve_wake_event
+        //    must NEVER exceed hop cap (4) or produce double wakes.
+        let conc_tk = "ch:#payments-sync:conc";
+        let conc_pol = WakePolicy {
+            max_thread_hops: 4,
+            thread_window_mins: 30,
+            cooldown_secs: 0,
+            hourly_cap: 100,
+            daily_budget: 100,
+            debounce_secs: 0,
+        };
+        let mut handles = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let p = pool.clone();
+            let ns_c = ns.clone();
+            let pol_c = conc_pol.clone();
+            handles.push(tokio::spawn(async move {
+                Control::try_reserve_wake_event(
+                    &p,
+                    &ns_c,
+                    "agy-concurrent",
+                    &format!("sender-{}", i),
+                    conc_tk,
+                    "#payments-sync",
+                    &[1000 + i as i64],
+                    "test_concurrent",
+                    &pol_c,
+                )
+                .await
+            }));
+        }
+        let mut fired_cnt = 0usize;
+        let mut paused_cnt = 0usize;
+        let mut owner_notices = 0usize;
+        for h in handles {
+            let (dec, eid) = h.await.unwrap().expect("atomic reserve must succeed");
+            assert!(eid > 0);
+            match dec {
+                WakeDecision::Fire => fired_cnt += 1,
+                WakeDecision::PauseThread {
+                    should_notify_owner,
+                    ..
+                } => {
+                    paused_cnt += 1;
+                    if should_notify_owner {
+                        owner_notices += 1;
+                    }
+                }
+                WakeDecision::Suppress { .. } => {}
+            }
+        }
+        assert_eq!(
+            fired_cnt, 4,
+            "50 concurrent senders must produce exactly 4 fired wakes, got {fired_cnt}"
+        );
+        assert_eq!(paused_cnt, 46, "remaining 46 senders must hit PauseThread");
+        assert_eq!(
+            owner_notices, 1,
+            "owner pause notice must fire exactly once under concurrency"
+        );
 
         let c = pool.get().await.unwrap();
         let _ = c

@@ -4878,31 +4878,22 @@ async fn api_post_handler(
                 .unwrap_or_default();
             let tk = crate::control::wake_thread_key(channel, sender, target, explicit_tk);
             let policy = crate::control::WakePolicy::from_env();
-            match Control::check_wake_budget(&st.pool, &ns, target, &tk, &policy).await {
-                Ok(crate::control::WakeDecision::Fire) => {
-                    let _ = Control::record_wake_event(
-                        &st.pool, &ns, target, sender, &tk, channel, &msg_ids, source, "fired", "",
-                    )
-                    .await;
-                    Ok((StatusCode::OK, json!({ "allow": true, "thread_key": tk })))
+            match Control::try_reserve_wake_event(
+                &st.pool, &ns, target, sender, &tk, channel, &msg_ids, source, &policy,
+            )
+            .await
+            {
+                Ok((crate::control::WakeDecision::Fire, event_id)) => {
+                    Ok((StatusCode::OK, json!({ "allow": true, "thread_key": tk, "event_id": event_id })))
                 }
-                Ok(crate::control::WakeDecision::Suppress { outcome, reason }) => {
-                    let _ = Control::record_wake_event(
-                        &st.pool, &ns, target, sender, &tk, channel, &msg_ids, source, &outcome, &reason,
-                    )
-                    .await;
-                    Ok((StatusCode::OK, json!({ "allow": false, "outcome": outcome, "reason": reason })))
+                Ok((crate::control::WakeDecision::Suppress { outcome, reason }, event_id)) => {
+                    Ok((StatusCode::OK, json!({ "allow": false, "outcome": outcome, "reason": reason, "event_id": event_id })))
                 }
-                Ok(crate::control::WakeDecision::PauseThread { thread_key, hops, should_notify_owner }) => {
+                Ok((crate::control::WakeDecision::PauseThread { thread_key, hops, should_notify_owner }, event_id)) => {
                     let reason = format!(
                         "thread {} reached {} agent-to-agent wake hops in {}m; paused for owner review",
                         thread_key, hops, policy.thread_window_mins
                     );
-                    let _ = Control::record_wake_event(
-                        &st.pool, &ns, target, sender, &thread_key, channel, &msg_ids, source,
-                        "suppressed_hop_limit", &reason,
-                    )
-                    .await;
                     if should_notify_owner && !channel.is_empty() {
                         let notice = PublishOpts {
                             intent: "status".to_string(),
@@ -4923,9 +4914,12 @@ async fn api_post_handler(
                         )
                         .await;
                     }
-                    Ok((StatusCode::OK, json!({ "allow": false, "outcome": "suppressed_hop_limit", "reason": reason, "paused": true })))
+                    Ok((StatusCode::OK, json!({ "allow": false, "outcome": "suppressed_hop_limit", "reason": reason, "paused": true, "event_id": event_id })))
                 }
-                Err(e) => Err(ctrl_err_resp(e)),
+                Err(e) => {
+                    eprintln!("[memnos] /wake/check atomic reserve failed closed for @{} in {}: {:?}", target, ns, e);
+                    Err(ctrl_err_resp(e))
+                }
             }
         }
         "/inbox/recall" | "/inbox/retract" => {
