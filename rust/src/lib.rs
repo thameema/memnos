@@ -26,3 +26,4 @@ pub mod spawner;
 pub mod store;
 pub mod temporal;
 pub mod vault;
+pub mod wake_client;

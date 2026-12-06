@@ -1,0 +1,1225 @@
+//! Unified HTTP/SSE server-push wake client (`memnos wake-daemon`).
+//!
+//! Connects outbound to `<MEMNOS_URL>/wake/stream` (identical code path for embedded
+//! `127.0.0.1` and remote `https://` / Tailscale servers) with Bearer auth,
+//! `Last-Event-ID` cursor resume, 45s heartbeat watchdog, jittered exponential backoff,
+//! automatic `/wake/poll` fallback for SSE-incompatible proxies, pluggable local
+//! `WakeBackend` delivery (`orca`, `tmux`, `noop`), and mandatory `POST /wake/ack`.
+
+use futures_util::StreamExt;
+use rand::Rng;
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+
+/// Metadata-only wire payload emitted by `GET /wake/stream` and `GET /wake/poll`.
+/// Strictly contains zero message body text (Test I).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WakeWireEvent {
+    pub event_id: i64,
+    pub session: String,
+    pub namespace: String,
+    pub channel: String,
+    pub ref_id: i64,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Structured delivery result reported back to `POST /wake/ack`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeDeliveryOutcome {
+    Rang,
+    Busy,
+    NoTerminal,
+    Error(String),
+}
+
+impl WakeDeliveryOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rang => "rang",
+            Self::Busy => "busy",
+            Self::NoTerminal => "no_terminal",
+            Self::Error(_) => "error",
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Error(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Pluggable local terminal doorbell backend.
+pub trait WakeBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn ring(
+        &self,
+        event: &WakeWireEvent,
+        doorbell: &str,
+        sessions: &[Value],
+        local_machine_id: &str,
+    ) -> WakeDeliveryOutcome;
+}
+
+/// Format the metadata-only wake doorbell string (zero message content, Test I).
+pub fn format_wake_doorbell(ev: &WakeWireEvent) -> String {
+    let target = ev.session.trim().trim_start_matches('@');
+    format!(
+        "New Memnos message (#{} on {}) for @{} in {} — poll and process via memnos MCP.",
+        ev.ref_id, ev.channel, target, ev.namespace
+    )
+}
+
+/// Redact any accidental appearance of the bearer token from log/error strings.
+pub fn sanitize_wake_log(msg: &str, token: &str) -> String {
+    if token.is_empty() {
+        return msg.to_string();
+    }
+    msg.replace(token, "<redacted>")
+}
+
+/// Configuration for the HTTP/SSE wake client. `Debug` always redacts `token`.
+#[derive(Clone)]
+pub struct WakeClientConfig {
+    pub base_url: String,
+    pub token: String,
+    pub machine_id: String,
+    pub namespace: Option<String>,
+    pub session: Option<String>,
+    pub initial_cursor: i64,
+    pub cursor_file: Option<PathBuf>,
+    pub heartbeat_timeout: Duration,
+    pub poll_timeout_secs: u64,
+    pub poll_fallback_threshold: usize,
+    pub poll_fallback_cycles: usize,
+    pub min_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl fmt::Debug for WakeClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WakeClientConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .field("machine_id", &self.machine_id)
+            .field("namespace", &self.namespace)
+            .field("session", &self.session)
+            .field("initial_cursor", &self.initial_cursor)
+            .field("cursor_file", &self.cursor_file)
+            .field("heartbeat_timeout", &self.heartbeat_timeout)
+            .field("poll_timeout_secs", &self.poll_timeout_secs)
+            .finish()
+    }
+}
+
+impl WakeClientConfig {
+    pub fn new(base_url: String, token: String, machine_id: String) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token,
+            machine_id,
+            namespace: None,
+            session: None,
+            initial_cursor: 0,
+            cursor_file: None,
+            heartbeat_timeout: Duration::from_secs(45),
+            poll_timeout_secs: 25,
+            poll_fallback_threshold: 3,
+            poll_fallback_cycles: 6,
+            min_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Parsed SSE frame from `/wake/stream`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseFrame {
+    Wake { id: Option<i64>, event: WakeWireEvent },
+    Reconnect,
+    Comment,
+    Other(String),
+}
+
+/// Incremental line/frame parser for `text/event-stream` chunks (handles `\n\n` and `\r\n\r\n`).
+#[derive(Default)]
+pub struct SseParser {
+    buf: String,
+}
+
+impl SseParser {
+    pub fn new() -> Self {
+        Self { buf: String::new() }
+    }
+
+    pub fn push_str(&mut self, chunk: &str) -> Vec<SseFrame> {
+        // Normalize CRLF -> LF for clean frame splitting.
+        if chunk.contains('\r') {
+            self.buf.push_str(&chunk.replace("\r\n", "\n"));
+        } else {
+            self.buf.push_str(chunk);
+        }
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.find("\n\n") {
+            let raw = self.buf[..pos].to_string();
+            self.buf.drain(..pos + 2);
+            if let Some(frame) = Self::parse_block(&raw) {
+                out.push(frame);
+            }
+        }
+        out
+    }
+
+    fn parse_block(raw: &str) -> Option<SseFrame> {
+        let mut ev_name = String::from("message");
+        let mut ev_id: Option<i64> = None;
+        let mut data_lines: Vec<&str> = Vec::new();
+        let mut saw_comment = false;
+
+        for line in raw.lines() {
+            if line.starts_with(':') {
+                saw_comment = true;
+                continue;
+            }
+            if let Some(v) = line.strip_prefix("event:") {
+                ev_name = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("id:") {
+                ev_id = v.trim().parse::<i64>().ok();
+            } else if let Some(v) = line.strip_prefix("data:") {
+                data_lines.push(v.trim_start());
+            }
+        }
+
+        if data_lines.is_empty() {
+            return if saw_comment {
+                Some(SseFrame::Comment)
+            } else {
+                None
+            };
+        }
+
+        let data = data_lines.join("\n");
+        match ev_name.as_str() {
+            "wake" => serde_json::from_str::<WakeWireEvent>(&data)
+                .ok()
+                .map(|event| SseFrame::Wake { id: ev_id, event }),
+            "reconnect" => Some(SseFrame::Reconnect),
+            other => Some(SseFrame::Other(other.to_string())),
+        }
+    }
+}
+
+/// Compute exponential backoff with +/-20% jitter clamped to `[min_backoff, max_backoff]`.
+pub fn compute_backoff(attempt: u32, min_backoff: Duration, max_backoff: Duration) -> Duration {
+    let shift = attempt.min(6);
+    let base_ms = min_backoff
+        .as_millis()
+        .saturating_mul(1u128 << shift)
+        .min(max_backoff.as_millis());
+    let jitter_pct: f64 = rand::thread_rng().gen_range(0.8..=1.2);
+    let jittered = ((base_ms as f64) * jitter_pct).round() as u64;
+    let floor = min_backoff.as_millis().min(u64::MAX as u128) as u64;
+    let ceil = max_backoff.as_millis().min(u64::MAX as u128) as u64;
+    Duration::from_millis(jittered.clamp(floor, ceil.max(floor)))
+}
+
+fn load_cursor(path: Option<&Path>, fallback: i64) -> i64 {
+    let Some(p) = path else {
+        return fallback;
+    };
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|v| v.max(fallback))
+        .unwrap_or(fallback)
+}
+
+fn save_cursor(path: Option<&Path>, cursor: i64) {
+    let Some(p) = path else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, format!("{}\n", cursor)).is_ok() {
+        let _ = std::fs::rename(&tmp, p);
+    }
+}
+
+fn build_wake_url(
+    base: &str,
+    path: &str,
+    machine_id: &str,
+    session: Option<&str>,
+    cursor: Option<i64>,
+    timeout_secs: Option<u64>,
+) -> Result<String, String> {
+    let mut u = url::Url::parse(&format!("{}{}", base.trim_end_matches('/'), path))
+        .map_err(|e| format!("invalid MEMNOS_URL '{}': {}", base, e))?;
+    {
+        let mut qp = u.query_pairs_mut();
+        qp.append_pair("machine_id", machine_id);
+        if let Some(s) = session.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("session", s.trim_start_matches('@'));
+        }
+        if let Some(c) = cursor {
+            if c > 0 {
+                qp.append_pair("cursor", &c.to_string());
+            }
+        }
+        if let Some(t) = timeout_secs {
+            qp.append_pair("timeout", &t.to_string());
+        }
+    }
+    Ok(u.to_string())
+}
+
+async fn fetch_namespace_sessions(
+    api_client: &Client,
+    cfg: &WakeClientConfig,
+    namespace: &str,
+    cache: &mut HashMap<String, (Instant, Vec<Value>)>,
+) -> Vec<Value> {
+    if let Some((ts, cached)) = cache.get(namespace) {
+        if ts.elapsed() < Duration::from_secs(5) {
+            return cached.clone();
+        }
+    }
+    let url = format!("{}/session/list", cfg.base_url);
+    let mut req = api_client
+        .post(&url)
+        .json(&json!({ "namespace": namespace, "include_expired": false }));
+    if !cfg.token.is_empty() {
+        req = req.bearer_auth(&cfg.token);
+    }
+    let sessions = match req.send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("sessions").and_then(|s| s.as_array()).cloned())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    cache.insert(namespace.to_string(), (Instant::now(), sessions.clone()));
+    sessions
+}
+
+async fn post_wake_ack(
+    api_client: &Client,
+    cfg: &WakeClientConfig,
+    event_id: i64,
+    outcome: &WakeDeliveryOutcome,
+) {
+    let url = format!("{}/wake/ack", cfg.base_url);
+    let mut body = json!({
+        "event_id": event_id,
+        "outcome": outcome.as_str(),
+    });
+    if let Some(d) = outcome.detail() {
+        body["detail"] = json!(sanitize_wake_log(d, &cfg.token));
+    }
+    let mut req = api_client.post(&url).json(&body);
+    if !cfg.token.is_empty() {
+        req = req.bearer_auth(&cfg.token);
+    }
+    if let Err(e) = req.send().await {
+        eprintln!(
+            "[memnos-wake] ack failed for event #{}: {}",
+            event_id,
+            sanitize_wake_log(&e.to_string(), &cfg.token)
+        );
+    }
+}
+
+async fn handle_wake_event(
+    api_client: &Client,
+    cfg: &WakeClientConfig,
+    backend: &Arc<dyn WakeBackend>,
+    ev: &WakeWireEvent,
+    session_cache: &mut HashMap<String, (Instant, Vec<Value>)>,
+    cursor: &mut i64,
+) {
+    if ev.event_id <= *cursor {
+        return;
+    }
+    if let Some(ref ns_filter) = cfg.namespace {
+        if !ns_filter.is_empty() && ev.namespace != *ns_filter {
+            *cursor = (*cursor).max(ev.event_id);
+            save_cursor(cfg.cursor_file.as_deref(), *cursor);
+            return;
+        }
+    }
+    let doorbell = format_wake_doorbell(ev);
+    let sessions = fetch_namespace_sessions(api_client, cfg, &ev.namespace, session_cache).await;
+    let outcome = backend.ring(ev, &doorbell, &sessions, &cfg.machine_id);
+    post_wake_ack(api_client, cfg, ev.event_id, &outcome).await;
+    println!(
+        "[memnos-wake] event #{} -> @{} ({} / {}) backend={} outcome={}",
+        ev.event_id,
+        ev.session,
+        ev.namespace,
+        ev.channel,
+        backend.name(),
+        outcome.as_str()
+    );
+    *cursor = (*cursor).max(ev.event_id);
+    save_cursor(cfg.cursor_file.as_deref(), *cursor);
+}
+
+enum SseExit {
+    Shutdown,
+    GracefulReconnect,
+    AuthError(StatusCode),
+    IncompatibleProxy(String),
+    TransportError(String),
+    HeartbeatTimeout,
+}
+
+async fn run_sse_session(
+    stream_client: &Client,
+    api_client: &Client,
+    cfg: &WakeClientConfig,
+    backend: &Arc<dyn WakeBackend>,
+    cursor: &mut i64,
+    session_cache: &mut HashMap<String, (Instant, Vec<Value>)>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> SseExit {
+    let url = match build_wake_url(
+        &cfg.base_url,
+        "/wake/stream",
+        &cfg.machine_id,
+        cfg.session.as_deref(),
+        None,
+        None,
+    ) {
+        Ok(u) => u,
+        Err(e) => return SseExit::TransportError(e),
+    };
+
+    let mut req = stream_client
+        .get(&url)
+        .header("Accept", "text/event-stream");
+    if !cfg.token.is_empty() {
+        req = req.bearer_auth(&cfg.token);
+    }
+    if *cursor > 0 {
+        req = req.header("Last-Event-ID", cursor.to_string());
+    }
+
+    let resp = tokio::select! {
+        _ = shutdown_rx.changed() => return SseExit::Shutdown,
+        res = req.send() => match res {
+            Ok(r) => r,
+            Err(e) => return SseExit::TransportError(sanitize_wake_log(&e.to_string(), &cfg.token)),
+        }
+    };
+
+    let status = resp.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return SseExit::AuthError(status);
+    }
+    if !status.is_success() {
+        return SseExit::IncompatibleProxy(format!("HTTP {}", status.as_u16()));
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.contains("text/event-stream") {
+        return SseExit::IncompatibleProxy(format!(
+            "unexpected content-type '{}' (expected text/event-stream)",
+            content_type
+        ));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut parser = SseParser::new();
+
+    loop {
+        let watchdog = tokio::time::sleep(cfg.heartbeat_timeout);
+        tokio::pin!(watchdog);
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return SseExit::Shutdown;
+                }
+            }
+            _ = &mut watchdog => {
+                return SseExit::HeartbeatTimeout;
+            }
+            chunk = stream.next() => {
+                match chunk {
+                    Some(Ok(bytes)) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        for frame in parser.push_str(&text) {
+                            match frame {
+                                SseFrame::Wake { id, event } => {
+                                    let mut ev = event;
+                                    if let Some(fid) = id {
+                                        if ev.event_id == 0 {
+                                            ev.event_id = fid;
+                                        }
+                                    }
+                                    handle_wake_event(
+                                        api_client,
+                                        cfg,
+                                        backend,
+                                        &ev,
+                                        session_cache,
+                                        cursor,
+                                    )
+                                    .await;
+                                }
+                                SseFrame::Reconnect => {
+                                    return SseExit::GracefulReconnect;
+                                }
+                                SseFrame::Comment | SseFrame::Other(_) => {}
+                            }
+                        }
+                    }
+                    Some(Err(e)) => {
+                        return SseExit::TransportError(sanitize_wake_log(&e.to_string(), &cfg.token));
+                    }
+                    None => {
+                        return SseExit::TransportError("SSE stream closed by peer".to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_poll_cycle(
+    api_client: &Client,
+    cfg: &WakeClientConfig,
+    backend: &Arc<dyn WakeBackend>,
+    cursor: &mut i64,
+    session_cache: &mut HashMap<String, (Instant, Vec<Value>)>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let url = build_wake_url(
+        &cfg.base_url,
+        "/wake/poll",
+        &cfg.machine_id,
+        cfg.session.as_deref(),
+        Some(*cursor),
+        Some(cfg.poll_timeout_secs),
+    )?;
+    let mut req = api_client.get(&url);
+    if !cfg.token.is_empty() {
+        req = req.bearer_auth(&cfg.token);
+    }
+    let resp = tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(()),
+        res = req.send() => res.map_err(|e| sanitize_wake_log(&e.to_string(), &cfg.token))?,
+    };
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|e| sanitize_wake_log(&e.to_string(), &cfg.token))?;
+    if let Some(arr) = payload.get("events").and_then(|v| v.as_array()) {
+        for raw in arr {
+            if let Ok(ev) = serde_json::from_value::<WakeWireEvent>(raw.clone()) {
+                handle_wake_event(api_client, cfg, backend, &ev, session_cache, cursor).await;
+            }
+        }
+    }
+    if let Some(c) = payload.get("cursor").and_then(|v| v.as_i64()) {
+        if c > *cursor {
+            *cursor = c;
+            save_cursor(cfg.cursor_file.as_deref(), *cursor);
+        }
+    }
+    Ok(())
+}
+
+/// Run the resilient HTTP/SSE wake client loop until `shutdown_rx` signals `true`.
+pub async fn run_http_wake_daemon(
+    cfg: WakeClientConfig,
+    backend: Arc<dyn WakeBackend>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let stream_client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("failed to build streaming HTTP client: {}", e))?;
+    let api_client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(cfg.poll_timeout_secs.saturating_add(15)))
+        .build()
+        .map_err(|e| format!("failed to build API HTTP client: {}", e))?;
+
+    let mut cursor = load_cursor(cfg.cursor_file.as_deref(), cfg.initial_cursor);
+    let mut session_cache: HashMap<String, (Instant, Vec<Value>)> = HashMap::new();
+    let mut sse_failures: usize = 0;
+    let mut backoff_attempt: u32 = 0;
+
+    println!(
+        "[memnos-wake] connecting SSE wake client to {} (machine_id={}, backend={}, namespace={}, cursor={})",
+        cfg.base_url,
+        cfg.machine_id,
+        backend.name(),
+        cfg.namespace.as_deref().unwrap_or("*"),
+        cursor
+    );
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+
+        if sse_failures >= cfg.poll_fallback_threshold {
+            eprintln!(
+                "[memnos-wake] SSE failed {}x; falling back to /wake/poll for {} cycles",
+                sse_failures, cfg.poll_fallback_cycles
+            );
+            for _ in 0..cfg.poll_fallback_cycles {
+                if *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+                if let Err(e) = run_poll_cycle(
+                    &api_client,
+                    &cfg,
+                    &backend,
+                    &mut cursor,
+                    &mut session_cache,
+                    &mut shutdown_rx,
+                )
+                .await
+                {
+                    eprintln!("[memnos-wake] /wake/poll error: {}", e);
+                    let wait = compute_backoff(backoff_attempt, cfg.min_backoff, cfg.max_backoff);
+                    backoff_attempt = backoff_attempt.saturating_add(1);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => return Ok(()),
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                } else {
+                    backoff_attempt = 0;
+                }
+            }
+            sse_failures = 0;
+            continue;
+        }
+
+        let started = Instant::now();
+        let exit = run_sse_session(
+            &stream_client,
+            &api_client,
+            &cfg,
+            &backend,
+            &mut cursor,
+            &mut session_cache,
+            &mut shutdown_rx,
+        )
+        .await;
+
+        if started.elapsed() >= Duration::from_secs(5) {
+            backoff_attempt = 0;
+            sse_failures = 0;
+        }
+
+        match exit {
+            SseExit::Shutdown => return Ok(()),
+            SseExit::GracefulReconnect => {
+                backoff_attempt = 0;
+                sse_failures = 0;
+                let jitter_ms: u64 = rand::thread_rng().gen_range(100..=300);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
+                }
+            }
+            SseExit::AuthError(code) => {
+                eprintln!(
+                    "[memnos-wake] auth rejected ({}) by {}; verify MEMNOS_TOKEN / session ownership",
+                    code.as_u16(),
+                    cfg.base_url
+                );
+                let wait = compute_backoff(backoff_attempt.max(2), cfg.min_backoff, cfg.max_backoff);
+                backoff_attempt = backoff_attempt.saturating_add(1);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return Ok(()),
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+            SseExit::IncompatibleProxy(reason) => {
+                sse_failures += 1;
+                eprintln!(
+                    "[memnos-wake] SSE stream unavailable ({}); attempt {}/{}",
+                    reason, sse_failures, cfg.poll_fallback_threshold
+                );
+                if sse_failures < cfg.poll_fallback_threshold {
+                    let wait = compute_backoff(backoff_attempt, cfg.min_backoff, cfg.max_backoff);
+                    backoff_attempt = backoff_attempt.saturating_add(1);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => return Ok(()),
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+            SseExit::HeartbeatTimeout => {
+                eprintln!(
+                    "[memnos-wake] heartbeat watchdog fired ({:?} idle); reconnecting with Last-Event-ID={}",
+                    cfg.heartbeat_timeout, cursor
+                );
+                let wait = compute_backoff(backoff_attempt, cfg.min_backoff, cfg.max_backoff);
+                backoff_attempt = backoff_attempt.saturating_add(1);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return Ok(()),
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+            SseExit::TransportError(reason) => {
+                eprintln!("[memnos-wake] SSE disconnected ({}); reconnecting", reason);
+                let wait = compute_backoff(backoff_attempt, cfg.min_backoff, cfg.max_backoff);
+                backoff_attempt = backoff_attempt.saturating_add(1);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return Ok(()),
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Built-in Backends
+
+/// No-op backend for headless/server machines without a local terminal multiplexer.
+/// Always reports `no_terminal` so the server records delivery honestly via `/wake/ack`.
+pub struct NoopWakeBackend;
+
+impl WakeBackend for NoopWakeBackend {
+    fn name(&self) -> &'static str {
+        "noop"
+    }
+
+    fn ring(
+        &self,
+        _event: &WakeWireEvent,
+        _doorbell: &str,
+        _sessions: &[Value],
+        _local_machine_id: &str,
+    ) -> WakeDeliveryOutcome {
+        WakeDeliveryOutcome::NoTerminal
+    }
+}
+
+/// Orca terminal multiplexer backend (strict multi-session terminal matching).
+pub struct OrcaWakeBackend {
+    pub orca_bin: PathBuf,
+}
+
+impl OrcaWakeBackend {
+    pub fn new(orca_bin: PathBuf) -> Self {
+        Self { orca_bin }
+    }
+}
+
+fn fetch_orca_terminals(orca_bin: &Path) -> Vec<Value> {
+    let Ok(out) = Command::new(orca_bin)
+        .args(["terminal", "list", "--json"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    if let Some(arr) = parsed.as_array() {
+        return arr.clone();
+    }
+    parsed
+        .get("result")
+        .and_then(|r| r.get("terminals"))
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn is_orca_terminal_idle(term: &Value) -> bool {
+    if !term.get("connected").and_then(|v| v.as_bool()).unwrap_or(true)
+        || !term.get("writable").and_then(|v| v.as_bool()).unwrap_or(true)
+    {
+        return false;
+    }
+    if let Some(st) = term
+        .get("state")
+        .or_else(|| term.get("status"))
+        .and_then(|v| v.as_str())
+    {
+        return matches!(st, "waiting" | "tui-idle" | "idle");
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last_out = term.get("lastOutputAt").and_then(|v| v.as_u64()).unwrap_or(0);
+    if last_out > 0 && now_ms.saturating_sub(last_out) < 4500 {
+        return false;
+    }
+    let preview = term.get("preview").and_then(|v| v.as_str()).unwrap_or("");
+    let tail: String = preview
+        .lines()
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let low_tail = tail.to_ascii_lowercase();
+    if low_tail.contains("running")
+        || low_tail.contains("esc to interrupt")
+        || low_tail.contains("esc to cancel")
+        || tail
+            .chars()
+            .any(|ch| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣽⣾⣷⣯⣟⡿⢿⣻".contains(ch))
+    {
+        return false;
+    }
+    true
+}
+
+fn orca_handle_from_pid(pid: Option<i64>) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let p = pid.filter(|&n| n > 1 && n <= u32::MAX as i64)?;
+        let out = Command::new("ps")
+            .args(["eww", "-o", "command=", "-p", &p.to_string()])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&out.stdout);
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok
+                .strip_prefix("ORCA_TERMINAL_HANDLE=")
+                .or_else(|| tok.strip_prefix("ORCA_TERMINAL_ID="))
+            {
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn match_orca_handle(
+    terms: &[Value],
+    harness: &str,
+    cwd: &str,
+    meta: &Value,
+    pid: Option<i64>,
+    claimed_handles: &HashSet<String>,
+    claimed_panes: &HashSet<String>,
+    cwd_session_count: usize,
+) -> Option<Value> {
+    let explicit_opt = meta
+        .get("orca_terminal_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| orca_handle_from_pid(pid));
+    if let Some(ref explicit) = explicit_opt {
+        return terms
+            .iter()
+            .find(|t| {
+                t.get("handle").and_then(|v| v.as_str()) == Some(explicit.as_str())
+                    || t.get("id").and_then(|v| v.as_str()) == Some(explicit.as_str())
+                    || t.get("terminal_id").and_then(|v| v.as_str()) == Some(explicit.as_str())
+            })
+            .cloned();
+    }
+    if let Some(pane_key) = meta
+        .get("orca_pane_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return terms
+            .iter()
+            .find(|t| {
+                if t.get("paneKey").and_then(|v| v.as_str()) == Some(pane_key) {
+                    return true;
+                }
+                if let Some((tab_id, leaf_id)) = pane_key.split_once(':') {
+                    t.get("tabId").and_then(|v| v.as_str()) == Some(tab_id)
+                        && t.get("leafId").and_then(|v| v.as_str()) == Some(leaf_id)
+                } else {
+                    false
+                }
+            })
+            .cloned();
+    }
+    if cwd_session_count > 1 {
+        return None;
+    }
+    let expected_ident = match harness {
+        "claude-code" | "claude" => "claude",
+        "antigravity" | "agy" => "antigravity",
+        other => other,
+    };
+    let meta_wt_id = meta
+        .get("orca_worktree_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let matches: Vec<&Value> = terms
+        .iter()
+        .filter(|t| {
+            let t_handle = t
+                .get("handle")
+                .or_else(|| t.get("id"))
+                .or_else(|| t.get("terminal_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !t_handle.is_empty() && claimed_handles.contains(t_handle) {
+                return false;
+            }
+            if let (Some(tab), Some(leaf)) = (
+                t.get("tabId").and_then(|v| v.as_str()),
+                t.get("leafId").and_then(|v| v.as_str()),
+            ) {
+                if claimed_panes.contains(&format!("{}:{}", tab, leaf)) {
+                    return false;
+                }
+            }
+            let wt = t.get("worktreePath").and_then(|v| v.as_str()).unwrap_or("");
+            let wt_id = t.get("worktreeId").and_then(|v| v.as_str()).unwrap_or("");
+            let ident = t
+                .get("agentIdentity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let path_ok =
+                (!cwd.is_empty() && wt == cwd) || (!meta_wt_id.is_empty() && wt_id == meta_wt_id);
+            path_ok && !expected_ident.is_empty() && ident == expected_ident
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0].clone())
+    } else {
+        None
+    }
+}
+
+impl WakeBackend for OrcaWakeBackend {
+    fn name(&self) -> &'static str {
+        "orca"
+    }
+
+    fn ring(
+        &self,
+        event: &WakeWireEvent,
+        doorbell: &str,
+        sessions: &[Value],
+        local_machine_id: &str,
+    ) -> WakeDeliveryOutcome {
+        let mut claimed_handles: HashSet<String> = HashSet::new();
+        let mut claimed_panes: HashSet<String> = HashSet::new();
+        let mut cwd_counts: HashMap<String, usize> = HashMap::new();
+        let mut target_sess: Option<&Value> = None;
+
+        for s in sessions {
+            let mid = s.get("machine_id").and_then(|v| v.as_str()).unwrap_or("");
+            if !mid.is_empty() && mid != local_machine_id {
+                continue;
+            }
+            let cwd = s.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            if !cwd.is_empty() {
+                *cwd_counts.entry(cwd.to_string()).or_insert(0) += 1;
+            }
+            let meta = s.get("metadata").unwrap_or(&Value::Null);
+            if let Some(h) = meta
+                .get("orca_terminal_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                claimed_handles.insert(h.to_string());
+            }
+            if let Some(pk) = meta
+                .get("orca_pane_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                claimed_panes.insert(pk.to_string());
+            }
+            let name = s
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_start_matches('@');
+            if name.eq_ignore_ascii_case(event.session.trim_start_matches('@')) {
+                target_sess = Some(s);
+            }
+        }
+
+        let Some(sess) = target_sess else {
+            return WakeDeliveryOutcome::NoTerminal;
+        };
+        let terms = fetch_orca_terminals(&self.orca_bin);
+        if terms.is_empty() {
+            return WakeDeliveryOutcome::NoTerminal;
+        }
+        let harness = sess.get("harness").and_then(|v| v.as_str()).unwrap_or("");
+        let cwd = sess.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+        let meta = sess.get("metadata").unwrap_or(&Value::Null);
+        let pid = sess.get("pid").and_then(|v| v.as_i64());
+        let cwd_n = cwd_counts.get(cwd).copied().unwrap_or(0);
+
+        let Some(term) = match_orca_handle(
+            &terms,
+            harness,
+            cwd,
+            meta,
+            pid,
+            &claimed_handles,
+            &claimed_panes,
+            cwd_n,
+        ) else {
+            return WakeDeliveryOutcome::NoTerminal;
+        };
+
+        if !is_orca_terminal_idle(&term) {
+            return WakeDeliveryOutcome::Busy;
+        }
+        let handle = term
+            .get("handle")
+            .or_else(|| term.get("id"))
+            .or_else(|| term.get("terminal_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if handle.is_empty() {
+            return WakeDeliveryOutcome::NoTerminal;
+        }
+
+        let ok = Command::new(&self.orca_bin)
+            .args([
+                "terminal",
+                "send",
+                "--terminal",
+                handle,
+                "--text",
+                doorbell,
+                "--enter",
+                "--wait-submit",
+                "5",
+                "--json",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            WakeDeliveryOutcome::Rang
+        } else {
+            WakeDeliveryOutcome::Error("orca terminal send failed".to_string())
+        }
+    }
+}
+
+/// Tmux terminal multiplexer backend.
+pub struct TmuxWakeBackend;
+
+impl WakeBackend for TmuxWakeBackend {
+    fn name(&self) -> &'static str {
+        "tmux"
+    }
+
+    fn ring(
+        &self,
+        event: &WakeWireEvent,
+        doorbell: &str,
+        sessions: &[Value],
+        local_machine_id: &str,
+    ) -> WakeDeliveryOutcome {
+        let target = sessions.iter().find(|s| {
+            let mid = s.get("machine_id").and_then(|v| v.as_str()).unwrap_or("");
+            if !mid.is_empty() && mid != local_machine_id {
+                return false;
+            }
+            s.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case(event.session.trim_start_matches('@'))
+        });
+        let Some(sess) = target else {
+            return WakeDeliveryOutcome::NoTerminal;
+        };
+        let pane = sess
+            .get("metadata")
+            .and_then(|m| m.get("tmux_pane"))
+            .or_else(|| sess.get("tmux_pane"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(pane_id) = pane else {
+            return WakeDeliveryOutcome::NoTerminal;
+        };
+
+        let Ok(out) = Command::new("tmux")
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id} #{pane_in_mode} #{pane_current_command}",
+            ])
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return WakeDeliveryOutcome::Error("tmux list-panes failed".to_string());
+        };
+        if !out.status.success() {
+            return WakeDeliveryOutcome::NoTerminal;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut found = false;
+        let mut idle = false;
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.first().copied() == Some(pane_id) {
+                found = true;
+                let in_mode = parts.get(1).copied() == Some("1");
+                let cmd = parts
+                    .get(2)
+                    .copied()
+                    .unwrap_or("")
+                    .trim_start_matches('-')
+                    .to_ascii_lowercase();
+                idle = !in_mode
+                    && matches!(
+                        cmd.as_str(),
+                        "bash"
+                            | "zsh"
+                            | "sh"
+                            | "fish"
+                            | "dash"
+                            | "ksh"
+                            | "tcsh"
+                            | "nu"
+                            | "pwsh"
+                            | "elvish"
+                    );
+                break;
+            }
+        }
+        if !found {
+            return WakeDeliveryOutcome::NoTerminal;
+        }
+        if !idle {
+            return WakeDeliveryOutcome::Busy;
+        }
+        let ok = Command::new("tmux")
+            .args(["send-keys", "-t", pane_id, doorbell, "Enter"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            WakeDeliveryOutcome::Rang
+        } else {
+            WakeDeliveryOutcome::Error("tmux send-keys failed".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parser_handles_split_chunks_crlf_comments_and_reconnect() {
+        let mut p = SseParser::new();
+        assert!(p.push_str(": keepalive\r\n\r\n").eq(&vec![SseFrame::Comment]));
+
+        // Split a wake frame across two chunks
+        let part1 = "id: 101\nevent: wake\ndata: {\"event_id\":101,\"session\":\"agy-webapp\",";
+        let part2 = "\"namespace\":\"proj:acme\",\"channel\":\"#payments-sync\",\"ref_id\":55,\"reason\":\"mention\"}\n\n";
+        assert!(p.push_str(part1).is_empty());
+        let frames = p.push_str(part2);
+        assert_eq!(frames.len(), 1);
+        match &frames[0] {
+            SseFrame::Wake { id, event } => {
+                assert_eq!(*id, Some(101));
+                assert_eq!(event.event_id, 101);
+                assert_eq!(event.session, "agy-webapp");
+                assert_eq!(event.channel, "#payments-sync");
+                assert_eq!(event.ref_id, 55);
+            }
+            other => panic!("expected Wake frame, got {:?}", other),
+        }
+
+        let rec = p.push_str("event: reconnect\ndata: {\"reason\":\"shutdown\"}\n\n");
+        assert_eq!(rec, vec![SseFrame::Reconnect]);
+    }
+
+    #[test]
+    fn wake_doorbell_and_logging_are_metadata_only_and_never_leak_tokens() {
+        let ev = WakeWireEvent {
+            event_id: 77,
+            session: "@agy-webapp".into(),
+            namespace: "proj:acme".into(),
+            channel: "#payments-sync".into(),
+            ref_id: 412,
+            reason: "mention".into(),
+        };
+        let doorbell = format_wake_doorbell(&ev);
+        assert_eq!(
+            doorbell,
+            "New Memnos message (#412 on #payments-sync) for @agy-webapp in proj:acme — poll and process via memnos MCP."
+        );
+
+        let secret_tok = "memnos_live_supersecret_token_9911";
+        let cfg = WakeClientConfig::new(
+            "http://100.64.0.2:8900".into(),
+            secret_tok.into(),
+            "laptop-1".into(),
+        );
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains(secret_tok), "Debug output leaked bearer token!");
+        assert!(dbg.contains("<redacted>"));
+
+        let sanitized = sanitize_wake_log(&format!("err with bearer {}", secret_tok), secret_tok);
+        assert!(!sanitized.contains(secret_tok));
+        assert!(sanitized.contains("<redacted>"));
+    }
+
+    #[test]
+    fn backoff_is_clamped_within_min_and_max() {
+        let min = Duration::from_secs(1);
+        let max = Duration::from_secs(30);
+        for attempt in 0..10 {
+            let d = compute_backoff(attempt, min, max);
+            assert!(d >= min && d <= max, "backoff {:?} out of bounds for attempt {}", d, attempt);
+        }
+    }
+}

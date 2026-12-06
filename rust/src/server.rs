@@ -6767,4 +6767,439 @@ mod tests {
         let _ = Control::delete_namespace(&pool, &ns2, false).await;
         c.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
     }
+
+    /// End-to-end PR B client test against live Axum server + PG16:
+    /// 1) SSE wake delivery -> WakeBackend::ring -> POST /wake/ack ('rang') + metadata-only doorbell (Test I)
+    /// 2) Headless session with no local terminal -> POST /wake/ack ('no_terminal') (Condition 3)
+    /// 3) Graceful server reload (`event: reconnect`) + restart -> Last-Event-ID resume, 0 duplicates, 0 lost wakes
+    /// 4) Proxy returning 502 on `/wake/stream` -> automatic `/wake/poll` fallback + `/wake/ack`
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_wake_daemon_client_sse_ack_and_poll_fallback() {
+        use crate::wake_client::{
+            run_http_wake_daemon, WakeBackend, WakeClientConfig, WakeDeliveryOutcome, WakeWireEvent,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        let Ok(pg_dsn) = env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = crate::db::build_pool(&pg_dsn, 12).unwrap();
+        Control::init(&pool).await.unwrap();
+        let schema = format!("tenant_wake_cli_{}", std::process::id());
+        let embedder = Arc::new(Embedder::synthetic_for_test(384, "test"));
+        let extractor = Arc::new(Extractor::from_env(None));
+        let store = Arc::new(
+            BrainStore::new(pool.clone(), Some(&schema), embedder.clone(), extractor.clone())
+                .unwrap(),
+        );
+        store.init_schema().await.unwrap();
+
+        env::set_var("MEMNOS_WAKE_HEARTBEAT_SECS", "1");
+        env::set_var("MEMNOS_WAKE_COOLDOWN_SECS", "0");
+        env::set_var("MEMNOS_WAKE_MAX_PER_HOUR", "500");
+        env::set_var("MEMNOS_WAKE_MAX_HOPS", "100");
+
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let ns = format!("proj:wake-cli-{}", suffix);
+        let p1 = Control::create_principal(&pool, &format!("wakecli-{}", suffix), "user")
+            .await
+            .unwrap();
+        Control::create_namespace(&pool, &ns, Some(p1), None)
+            .await
+            .unwrap();
+        Control::grant(&pool, p1, &ns, true, true).await.unwrap();
+        let tok = Control::mint_token(&pool, p1, Some("wake-cli-tok"), None)
+            .await
+            .unwrap();
+
+        for (name, mid) in [
+            ("agy-m1", "laptop-cli-1"),
+            ("agy-headless", "laptop-cli-1"),
+            ("claude-peer", "laptop-cli-1"),
+        ] {
+            Control::session_register(
+                &pool,
+                &ns,
+                name,
+                p1,
+                &SessionOpts {
+                    harness: "antigravity".into(),
+                    machine_id: mid.into(),
+                    channels: vec!["#payments-sync".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let spawn_srv_on = |port: u16,
+                            pool_c: deadpool_postgres::Pool,
+                            store_c: Arc<BrainStore>,
+                            emb_c: Arc<Embedder>,
+                            ext_c: Arc<Extractor>,
+                            dsn_c: String| async move {
+            let (event_tx, _) = tokio::sync::broadcast::channel::<Value>(256);
+            let (wake_tx, _) =
+                tokio::sync::broadcast::channel::<crate::control::WakeStreamEvent>(256);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let state = AppState {
+                port,
+                pg_dsn: dsn_c,
+                pool: pool_c,
+                store: store_c,
+                embedder: emb_c,
+                extractor: ext_c,
+                channel_notify: Arc::new(Notify::new()),
+                event_tx,
+                wake_tx,
+                wake_streams_by_principal: Arc::new(Mutex::new(HashMap::new())),
+                shutdown_rx,
+                warm_proven: Arc::new(AtomicBool::new(true)),
+                embed_configured: Arc::new(AtomicBool::new(true)),
+                setup_reason: Arc::new(Mutex::new(String::new())),
+                ns_cache: Arc::new(Mutex::new(None)),
+                mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+                mcp_semaphore: Arc::new(Semaphore::new(16)),
+                spawner: crate::spawner::HeadlessSpawner::new(),
+                copilot: crate::copilot::CopilotEngine::new(),
+                started_at: Instant::now(),
+            };
+            let app = Router::new()
+                .route("/wake/stream", get(wake_stream_handler))
+                .route("/wake/poll", get(wake_poll_handler))
+                .route("/wake/ack", post(wake_ack_handler))
+                .fallback(any(api_post_handler))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut rx_stop = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx_stop.changed().await;
+                    })
+                    .await;
+            });
+            (addr.port(), format!("http://{}", addr), shutdown_tx, handle)
+        };
+
+        struct RecordingBackend {
+            calls: StdMutex<Vec<(WakeWireEvent, String)>>,
+        }
+        impl WakeBackend for RecordingBackend {
+            fn name(&self) -> &'static str {
+                "mock"
+            }
+            fn ring(
+                &self,
+                event: &WakeWireEvent,
+                doorbell: &str,
+                _sessions: &[Value],
+                _local_machine_id: &str,
+            ) -> WakeDeliveryOutcome {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((event.clone(), doorbell.to_string()));
+                if event.session == "agy-headless" {
+                    WakeDeliveryOutcome::NoTerminal
+                } else {
+                    WakeDeliveryOutcome::Rang
+                }
+            }
+        }
+
+        let (srv_port, base, srv_stop1, srv_handle1) = spawn_srv_on(
+            0,
+            pool.clone(),
+            store.clone(),
+            embedder.clone(),
+            extractor.clone(),
+            pg_dsn.clone(),
+        )
+        .await;
+
+        let backend = Arc::new(RecordingBackend {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let (cli_stop_tx, cli_stop_rx) = tokio::sync::watch::channel(false);
+        let mut cli_cfg = WakeClientConfig::new(base.clone(), tok.clone(), "laptop-cli-1".into());
+        cli_cfg.namespace = Some(ns.clone());
+        cli_cfg.heartbeat_timeout = Duration::from_secs(5);
+        cli_cfg.min_backoff = Duration::from_millis(50);
+        cli_cfg.max_backoff = Duration::from_millis(250);
+        let backend_dyn: Arc<dyn WakeBackend> = backend.clone();
+        let cli_handle = tokio::spawn(async move {
+            let _ = run_http_wake_daemon(cli_cfg, backend_dyn, cli_stop_rx).await;
+        });
+
+        // Allow SSE connection to establish
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let http = reqwest::Client::new();
+        let secret = "CLI_SECRET_DO_NOT_LEAK_44291";
+        let pub1 = http
+            .post(format!("{}/channel/publish", base))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "namespace": ns,
+                "channel": "#payments-sync",
+                "sender_session": "claude-peer",
+                "intent": "review_request",
+                "content": format!("Review PR ({})", secret),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub1.status(), StatusCode::OK);
+
+        // Wait until both agy-m1 (rang) and agy-headless (no_terminal) are delivered
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if backend.calls.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for SSE wake delivery"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Small settle so POST /wake/ack commits
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        {
+            let calls = backend.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            for (_, doorbell) in calls.iter() {
+                assert!(
+                    !doorbell.contains(secret),
+                    "Test I FAILED: doorbell contained secret message text: {doorbell}"
+                );
+                assert!(doorbell.contains("poll and process via memnos MCP"));
+            }
+            let c = pool.get().await.unwrap();
+            for (ev, _) in calls.iter() {
+                let row = c
+                    .query_one(
+                        "SELECT outcome FROM memnos_control.wake_events WHERE id = $1",
+                        &[&ev.event_id],
+                    )
+                    .await
+                    .unwrap();
+                let outcome: String = row.get(0);
+                if ev.session == "agy-headless" {
+                    assert_eq!(
+                        outcome, "no_terminal",
+                        "Condition 3: headless session must ack no_terminal"
+                    );
+                } else {
+                    assert_eq!(outcome, "rang");
+                }
+            }
+        }
+
+        // 3) Graceful server reload (`event: reconnect`) + restart on SAME port -> Last-Event-ID resume
+        let _ = srv_stop1.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle1).await;
+        let (_port2, base2, srv_stop2, srv_handle2) = spawn_srv_on(
+            srv_port,
+            pool.clone(),
+            store.clone(),
+            embedder.clone(),
+            extractor.clone(),
+            pg_dsn.clone(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let pub2 = http
+            .post(format!("{}/inbox/send", base2))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "namespace": ns,
+                "from_session": "claude-peer",
+                "to_session": "agy-m1",
+                "content": "Post-reload direct wake",
+                "priority": "urgent",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub2.status(), StatusCode::OK);
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if backend.calls.lock().unwrap().len() >= 3 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "timed out waiting for post-restart SSE wake delivery"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let calls = backend.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3, "zero duplicate wakes across server reload");
+            let uniq_ids: HashSet<i64> = calls.iter().map(|(e, _)| e.event_id).collect();
+            assert_eq!(uniq_ids.len(), 3);
+        }
+
+        let _ = cli_stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), cli_handle).await;
+
+        // 4) Proxy returning 502 on `/wake/stream` -> automatic `/wake/poll` fallback + `/wake/ack`
+        let upstream_base = base2.clone();
+        let proxy_client = reqwest::Client::new();
+        let proxy_app = Router::new()
+            .route(
+                "/wake/stream",
+                get(|| async { (StatusCode::BAD_GATEWAY, "proxy blocks sse") }),
+            )
+            .fallback(any(move |req: axum::http::Request<axum::body::Body>| {
+                let up = upstream_base.clone();
+                let cl = proxy_client.clone();
+                async move {
+                    let method = req.method().clone();
+                    let pq = req
+                        .uri()
+                        .path_and_query()
+                        .map(|x| x.as_str().to_string())
+                        .unwrap_or_else(|| "/".to_string());
+                    let auth = req
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let ct = req
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let mut rb = cl.request(method, format!("{}{}", up, pq)).body(body.to_vec());
+                    if let Some(a) = auth {
+                        rb = rb.header("Authorization", a);
+                    }
+                    if let Some(c) = ct {
+                        rb = rb.header("Content-Type", c);
+                    }
+                    let resp = rb.send().await.unwrap();
+                    let status = resp.status();
+                    let bytes = resp.bytes().await.unwrap_or_default();
+                    (status, bytes)
+                }
+            }));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_base = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let (proxy_stop_tx, mut proxy_stop_rx) = tokio::sync::watch::channel(false);
+        let proxy_handle = tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app)
+                .with_graceful_shutdown(async move {
+                    let _ = proxy_stop_rx.changed().await;
+                })
+                .await;
+        });
+
+        let last_seen_id = backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(e, _)| e.event_id)
+            .max()
+            .unwrap_or(0);
+        let fallback_backend = Arc::new(RecordingBackend {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let (fb_stop_tx, fb_stop_rx) = tokio::sync::watch::channel(false);
+        let mut fb_cfg = WakeClientConfig::new(proxy_base, tok.clone(), "laptop-cli-1".into());
+        fb_cfg.namespace = Some(ns.clone());
+        fb_cfg.initial_cursor = last_seen_id;
+        fb_cfg.poll_fallback_threshold = 2;
+        fb_cfg.poll_timeout_secs = 2;
+        fb_cfg.min_backoff = Duration::from_millis(30);
+        fb_cfg.max_backoff = Duration::from_millis(80);
+        let fb_dyn: Arc<dyn WakeBackend> = fallback_backend.clone();
+        let fb_handle = tokio::spawn(async move {
+            let _ = run_http_wake_daemon(fb_cfg, fb_dyn, fb_stop_rx).await;
+        });
+
+        // Publish a direct message while SSE is 502-blocked; `/wake/poll` fallback must pick it up & ack
+        let pub3 = http
+            .post(format!("{}/inbox/send", base2))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "namespace": ns,
+                "from_session": "claude-peer",
+                "to_session": "agy-m1",
+                "content": "Delivered over /wake/poll fallback",
+                "priority": "urgent",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub3.status(), StatusCode::OK);
+
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if !fallback_backend.calls.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline3,
+                "timed out waiting for /wake/poll fallback delivery"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let calls = fallback_backend.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let ev_id = calls[0].0.event_id;
+            let c = pool.get().await.unwrap();
+            let outcome: String = c
+                .query_one(
+                    "SELECT outcome FROM memnos_control.wake_events WHERE id = $1",
+                    &[&ev_id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(outcome, "rang", "/wake/poll fallback must persist ack outcome");
+        }
+
+        let _ = fb_stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), fb_handle).await;
+        let _ = proxy_stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), proxy_handle).await;
+        let _ = srv_stop2.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle2).await;
+
+        let c = pool.get().await.unwrap();
+        let _ = c
+            .execute(
+                "DELETE FROM memnos_control.wake_events WHERE namespace = $1",
+                &[&ns],
+            )
+            .await;
+        let _ = Control::delete_namespace(&pool, &ns, false).await;
+        c.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema))
+            .await
+            .unwrap();
+    }
 }
