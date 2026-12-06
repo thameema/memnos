@@ -1966,6 +1966,14 @@ async fn wake_stream_handler(
             return Some((Ok::<Event, Infallible>(sse_ev), state));
         }
         loop {
+            if *state.shutdown_rx.borrow() {
+                state.closing = true;
+                let sse_ev = Event::default()
+                    .event("reconnect")
+                    .data(json!({ "reason": "server_reloading" }).to_string());
+                return Some((Ok::<Event, Infallible>(sse_ev), state));
+            }
+
             // Must-Fix #1: never starve token-revocation / session-existence checks even under
             // heavy broadcast traffic from other principals or replay bursts.
             if tokio::time::Instant::now() >= state.next_check {
@@ -2005,14 +2013,6 @@ async fn wake_stream_handler(
                     .id(ev.event_id.to_string())
                     .event("wake")
                     .data(ev.to_wire_json().to_string());
-                return Some((Ok::<Event, Infallible>(sse_ev), state));
-            }
-
-            if *state.shutdown_rx.borrow() {
-                state.closing = true;
-                let sse_ev = Event::default()
-                    .event("reconnect")
-                    .data(json!({ "reason": "server_reloading" }).to_string());
                 return Some((Ok::<Event, Infallible>(sse_ev), state));
             }
 
@@ -6706,12 +6706,19 @@ mod tests {
         // --- TEST C: graceful reload/shutdown mid-stream emits `reconnect` & zero lost wakes after restart ---
         let _ = shutdown_tx.send(true);
         let mut saw_reconnect = false;
-        for _ in 0..4 {
-            if let Some((ev, _, _)) = next_wake_event(&mut s_replay, &mut buf_r, 1500).await {
-                if ev == "reconnect" {
+        let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < rec_deadline {
+            let rem_ms = rec_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis()
+                .max(1) as u64;
+            match next_wake_event(&mut s_replay, &mut buf_r, rem_ms).await {
+                Some((ev, _, _)) if ev == "reconnect" => {
                     saw_reconnect = true;
                     break;
                 }
+                Some(_) => continue, // Drain any buffered heartbeat frames emitted while Tests D/F/G ran
+                None => break,
             }
         }
         assert!(saw_reconnect, "Test C: graceful shutdown must emit SSE reconnect event");
