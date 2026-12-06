@@ -1356,6 +1356,20 @@ pub fn run_hook(which: &str, reset: bool, cfg: &Config) {
             }
         }
 
+        let is_compact_restart = data
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("compact"))
+            .unwrap_or(false)
+            || data
+                .get("trigger")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("compact"))
+                .unwrap_or(false);
+        if is_compact_restart {
+            clear_session_injected_keys(session_id.as_deref(), &ns);
+        }
+
         if agy {
             println!("{}", agy_inject(&[msg], true));
         } else if is_cursor_hook(&data) {
@@ -2256,6 +2270,12 @@ fn load_session_injected_keys(session_id: Option<&str>, ns: &str) -> Vec<String>
         .unwrap_or_default()
 }
 
+fn clear_session_injected_keys(session_id: Option<&str>, ns: &str) {
+    if let Some(path) = injected_keys_path(session_id, ns) {
+        let _ = fs::remove_file(&path);
+    }
+}
+
 fn record_session_injected_keys(session_id: Option<&str>, ns: &str, new_keys: &[String]) {
     let Some(path) = injected_keys_path(session_id, ns) else {
         return;
@@ -2265,6 +2285,10 @@ fn record_session_injected_keys(session_id: Option<&str>, ns: &str, new_keys: &[
     }
     let mut merged = load_session_injected_keys(session_id, ns);
     for k in new_keys {
+        // Never suppress pinned constraints across turns or after /compact
+        if k.starts_with("pin:") {
+            continue;
+        }
         if !merged.contains(k) {
             merged.push(k.clone());
         }
@@ -2379,5 +2403,32 @@ mod tests {
         );
         assert_eq!(hook_recall_max_chars(), 3000);
         assert_eq!(hook_said_max_chars(), 400);
+    }
+
+    #[test]
+    fn test_injected_keys_never_stores_pins_and_clears_on_compact() {
+        let sid = format!("test-compact-sid-{}", std::process::id());
+        let ns = "proj:payments-sync";
+        clear_session_injected_keys(Some(&sid), ns);
+        record_session_injected_keys(
+            Some(&sid),
+            ns,
+            &[
+                "pin:10".to_string(),
+                "fact:20".to_string(),
+                "turn:30".to_string(),
+            ],
+        );
+        let stored = load_session_injected_keys(Some(&sid), ns);
+        assert!(
+            !stored.iter().any(|k| k == "pin:10"),
+            "pinned constraint key must never be stored in injected_keys: {stored:?}"
+        );
+        assert!(stored.iter().any(|k| k == "fact:20"));
+        assert!(stored.iter().any(|k| k == "turn:30"));
+
+        // Compact clears delta state cleanly
+        clear_session_injected_keys(Some(&sid), ns);
+        assert!(load_session_injected_keys(Some(&sid), ns).is_empty());
     }
 }

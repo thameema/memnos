@@ -465,16 +465,33 @@ pub fn memory_row_key(r: &Value) -> Option<String> {
     Some(format!("{}:{}", prefix, id))
 }
 
-/// Token-dense grouped format for automatic hook injection (`compact=true`): drops repeated
-/// per-row `- (fact, 2026-11-30)` / `CONSTRAINT:` prefixes in favor of `[rules]` / `[facts]` /
-/// `[recent]` sections while preserving peer-memory XML escaping, dedupe, and `max_said_chars`.
-pub fn render_context_compact(
+/// Filter recall rows against `exclude_keys` for delta-only session injection.
+/// Pinned constraints are ALWAYS retained so `/compact` or context eviction never drops active rules.
+pub fn filter_rows_for_delta(mut rows: Vec<Value>, exclude_keys: &HashSet<String>) -> Vec<Value> {
+    if exclude_keys.is_empty() {
+        return rows;
+    }
+    rows.retain(|r| {
+        if r.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return true;
+        }
+        memory_row_key(r)
+            .map(|k| !exclude_keys.contains(&k))
+            .unwrap_or(true)
+    });
+    rows
+}
+
+/// Token-dense grouped format for automatic hook injection (`compact=true`), returning both the
+/// rendered context string and the exact keys of non-pinned rows that were actually rendered
+/// (omitting rows skipped due to `max_chars` or dedupe, and never recording `pin:*` keys).
+pub fn render_context_compact_with_keys(
     rows: &[Value],
     max_chars: usize,
     max_said_chars: Option<usize>,
     viewer: Option<&str>,
     query: Option<&str>,
-) -> String {
+) -> (String, Vec<String>) {
     let mut ordered: Vec<&Value> = rows.iter().collect();
     if let Some(q) = query {
         if matches!(query_intent(q), "list" | "broad") {
@@ -489,6 +506,7 @@ pub fn render_context_compact(
     let mut rules: Vec<String> = Vec::new();
     let mut facts: Vec<String> = Vec::new();
     let mut recent: Vec<String> = Vec::new();
+    let mut rendered_keys: Vec<String> = Vec::new();
     let mut seen_norm: HashSet<String> = HashSet::new();
     let mut used = 0usize;
 
@@ -568,6 +586,9 @@ pub fn render_context_compact(
             continue;
         }
         used += line.len();
+        if let Some(k) = memory_row_key(r) {
+            rendered_keys.push(k);
+        }
         if kind == "fact" {
             facts.push(line);
         } else {
@@ -585,18 +606,32 @@ pub fn render_context_compact(
     if !recent.is_empty() {
         sections.push(format!("[recent]\n{}", recent.join("\n")));
     }
-    sections.join("\n")
+    (sections.join("\n"), rendered_keys)
 }
 
-/// Same as `render_context`, with optional `max_said_chars` clipping for non-pinned raw-turn
-/// `(said)` snippets and case/whitespace-normalized deduplication across ranked rows.
-pub fn render_context_with_opts(
+/// Token-dense grouped format for automatic hook injection (`compact=true`): drops repeated
+/// per-row `- (fact, 2026-11-30)` / `CONSTRAINT:` prefixes in favor of `[rules]` / `[facts]` /
+/// `[recent]` sections while preserving peer-memory XML escaping, dedupe, and `max_said_chars`.
+pub fn render_context_compact(
     rows: &[Value],
     max_chars: usize,
     max_said_chars: Option<usize>,
     viewer: Option<&str>,
     query: Option<&str>,
 ) -> String {
+    render_context_compact_with_keys(rows, max_chars, max_said_chars, viewer, query).0
+}
+
+/// Same as `render_context_with_opts`, returning both the rendered context string and the exact
+/// keys of non-pinned rows that actually fit within `max_chars` (never recording truncated rows
+/// or pinned constraints).
+pub fn render_context_with_opts_and_keys(
+    rows: &[Value],
+    max_chars: usize,
+    max_said_chars: Option<usize>,
+    viewer: Option<&str>,
+    query: Option<&str>,
+) -> (String, Vec<String>) {
     let mut ordered: Vec<&Value> = rows.iter().collect();
     if let Some(q) = query {
         if matches!(query_intent(q), "list" | "broad") {
@@ -609,6 +644,7 @@ pub fn render_context_with_opts(
         }
     }
     let (mut out, mut used) = (Vec::new(), 0usize);
+    let mut rendered_keys: Vec<String> = Vec::new();
     let mut seen_norm: HashSet<String> = HashSet::new();
     for r in ordered {
         let tag = match s_of(r, "namespace") {
@@ -683,9 +719,24 @@ pub fn render_context_with_opts(
             continue;
         }
         used += line.len();
+        if let Some(k) = memory_row_key(r) {
+            rendered_keys.push(k);
+        }
         out.push(line);
     }
-    out.join("\n")
+    (out.join("\n"), rendered_keys)
+}
+
+/// Same as `render_context`, with optional `max_said_chars` clipping for non-pinned raw-turn
+/// `(said)` snippets and case/whitespace-normalized deduplication across ranked rows.
+pub fn render_context_with_opts(
+    rows: &[Value],
+    max_chars: usize,
+    max_said_chars: Option<usize>,
+    viewer: Option<&str>,
+    query: Option<&str>,
+) -> String {
+    render_context_with_opts_and_keys(rows, max_chars, max_said_chars, viewer, query).0
 }
 
 static DATE_RE: Lazy<Regex> = Lazy::new(|| {
@@ -3741,16 +3792,9 @@ impl BrainStore {
             None => &out.ranked,
         };
         ctx_rows.extend(ranked_for_ctx.iter().cloned());
-        if !opts.exclude_keys.is_empty() {
-            ctx_rows.retain(|r| {
-                memory_row_key(r)
-                    .map(|k| !opts.exclude_keys.contains(&k))
-                    .unwrap_or(true)
-            });
-        }
-        let injected_keys: Vec<String> = ctx_rows.iter().filter_map(memory_row_key).collect();
-        let context = if opts.compact {
-            render_context_compact(
+        let ctx_rows = filter_rows_for_delta(ctx_rows, &opts.exclude_keys);
+        let (context, injected_keys) = if opts.compact {
+            render_context_compact_with_keys(
                 &ctx_rows,
                 opts.max_chars,
                 opts.max_said_chars,
@@ -3758,7 +3802,7 @@ impl BrainStore {
                 Some(query),
             )
         } else {
-            render_context_with_opts(
+            render_context_with_opts_and_keys(
                 &ctx_rows,
                 opts.max_chars,
                 opts.max_said_chars,
@@ -6931,5 +6975,67 @@ mod tests {
         srv.abort();
         let conn = st.conn().await.unwrap();
         conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
+    }
+
+    /// PR #254 Finding (1) negative test: rows skipped due to `max_chars` MUST NOT be recorded in
+    /// `injected_keys`, so the next turn still offers them!
+    #[test]
+    fn injected_keys_excludes_truncated_items_so_next_turn_offers_them() {
+        let rows = vec![
+            json!({"id": 1, "kind": "fact", "date": "2026-12-01", "content": "Fact one alpha short text"}),
+            json!({"id": 2, "kind": "fact", "date": "2026-12-02", "content": "Fact two beta that exceeds tiny budget"}),
+            json!({"id": 3, "kind": "fact", "date": "2026-12-03", "content": "Fact three gamma also truncated"}),
+        ];
+
+        // Compact renderer with tight budget fitting only Fact one
+        let (ctx_c1, keys_c1) = render_context_compact_with_keys(&rows, 42, None, None, None);
+        assert!(ctx_c1.contains("Fact one"), "turn 1 must render Fact one: {ctx_c1}");
+        assert!(!ctx_c1.contains("Fact two"), "turn 1 budget must truncate Fact two: {ctx_c1}");
+        assert_eq!(
+            keys_c1,
+            vec!["fact:1".to_string()],
+            "only actually rendered keys may be recorded"
+        );
+
+        // Next turn excludes keys_c1 -> Fact two must NOW be offered!
+        let excl: HashSet<String> = keys_c1.into_iter().collect();
+        let turn2_rows = filter_rows_for_delta(rows.clone(), &excl);
+        let (ctx_c2, keys_c2) = render_context_compact_with_keys(&turn2_rows, 80, None, None, None);
+        assert!(ctx_c2.contains("Fact two"), "turn 2 must offer previously truncated Fact two: {ctx_c2}");
+        assert!(keys_c2.contains(&"fact:2".to_string()));
+
+        // Standard renderer obeys the exact same rule
+        let (ctx_s1, keys_s1) = render_context_with_opts_and_keys(&rows, 55, None, None, None);
+        assert!(ctx_s1.contains("Fact one"));
+        assert!(!ctx_s1.contains("Fact two"));
+        assert_eq!(keys_s1, vec!["fact:1".to_string()]);
+    }
+
+    /// PR #254 Finding (2) negative test: pinned constraints are NEVER excluded by `exclude_keys`
+    /// and NEVER recorded in `injected_keys`, so `/compact` or delta turns never lose active rules.
+    #[test]
+    fn pinned_constraints_always_injected_even_when_in_exclude_keys() {
+        let rows = vec![
+            json!({"id": 10, "kind": "fact", "pinned": true, "type": "constraint", "content": "CONSTRAINT: Always run pg_restore verification before pruning backups."}),
+            json!({"id": 20, "kind": "fact", "date": "2026-12-01", "content": "AcmeApp uses port 8900."}),
+        ];
+        // Even if a caller passes pin:10 in exclude_keys alongside fact:20, pin:10 MUST survive!
+        let excl: HashSet<String> = ["pin:10".to_string(), "fact:20".to_string()]
+            .into_iter()
+            .collect();
+        let filtered = filter_rows_for_delta(rows, &excl);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["id"], 10);
+
+        let (ctx_c, keys_c) = render_context_compact_with_keys(&filtered, 3000, None, None, None);
+        assert!(ctx_c.contains("Always run pg_restore verification"));
+        assert!(
+            keys_c.is_empty(),
+            "pinned constraints must never be added to injected_keys: {keys_c:?}"
+        );
+
+        let (ctx_s, keys_s) = render_context_with_opts_and_keys(&filtered, 3000, None, None, None);
+        assert!(ctx_s.contains("CONSTRAINT:"));
+        assert!(keys_s.is_empty());
     }
 }
