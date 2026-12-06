@@ -564,6 +564,42 @@ CREATE TABLE IF NOT EXISTS memnos_control.agent_inbox (
 );
 CREATE INDEX IF NOT EXISTS agent_inbox_ns_to_status_idx
     ON memnos_control.agent_inbox(namespace, to_session, status, id);
+CREATE TABLE IF NOT EXISTS memnos_control.wake_events (
+    id              BIGSERIAL PRIMARY KEY,
+    ts              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    principal_id    BIGINT NOT NULL DEFAULT 0,
+    machine_id      TEXT NOT NULL DEFAULT '',
+    namespace       TEXT NOT NULL,
+    target_session  TEXT NOT NULL,
+    sender_session  TEXT NOT NULL DEFAULT '',
+    thread_key      TEXT NOT NULL DEFAULT '',
+    channel         TEXT NOT NULL DEFAULT '',
+    ref_kind        TEXT NOT NULL DEFAULT 'channel',
+    ref_id          BIGINT NOT NULL DEFAULT 0,
+    intent          TEXT NOT NULL DEFAULT 'message',
+    message_ids     BIGINT[] NOT NULL DEFAULT '{}',
+    source          TEXT NOT NULL DEFAULT 'server',
+    outcome         TEXT NOT NULL DEFAULT 'emitted',
+    reason          TEXT NOT NULL DEFAULT '',
+    acked_at        TIMESTAMPTZ
+);
+ALTER TABLE memnos_control.wake_events ADD COLUMN IF NOT EXISTS principal_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE memnos_control.wake_events ADD COLUMN IF NOT EXISTS machine_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE memnos_control.wake_events ADD COLUMN IF NOT EXISTS ref_kind TEXT NOT NULL DEFAULT 'channel';
+ALTER TABLE memnos_control.wake_events ADD COLUMN IF NOT EXISTS ref_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE memnos_control.wake_events ADD COLUMN IF NOT EXISTS intent TEXT NOT NULL DEFAULT 'message';
+ALTER TABLE memnos_control.wake_events ADD COLUMN IF NOT EXISTS message_ids BIGINT[] NOT NULL DEFAULT '{}';
+ALTER TABLE memnos_control.wake_events ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'server';
+ALTER TABLE memnos_control.wake_events ADD COLUMN IF NOT EXISTS acked_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS wake_events_stream_idx
+    ON memnos_control.wake_events(principal_id, machine_id, id);
+CREATE INDEX IF NOT EXISTS wake_events_target_ts_idx
+    ON memnos_control.wake_events(namespace, target_session, outcome, ts DESC);
+CREATE INDEX IF NOT EXISTS wake_events_thread_ts_idx
+    ON memnos_control.wake_events(namespace, thread_key, outcome, ts DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS wake_events_dedupe_ref_idx
+    ON memnos_control.wake_events(namespace, target_session, ref_kind, ref_id)
+    WHERE ref_id > 0 AND outcome IN ('emitted', 'fired', 'rang', 'busy', 'no_terminal', 'error');
 CREATE TABLE IF NOT EXISTS memnos_control.channel_subscriptions(
     id             bigserial PRIMARY KEY,
     namespace      text NOT NULL,
@@ -687,6 +723,163 @@ const SUB_MATCH_POLL: &str = "(
     AND (NOT m.claimable OR m.claim_status = 'pending'
          OR (m.claim_status = 'claimed' AND m.claim_lease_until < now() AND m.claim_attempts < 3)
          OR (m.claimed_by = s.session_name AND m.claimed_by_ns = s.namespace))";
+
+/// Metadata-only server-push wake event emitted over `GET /wake/stream` and `GET /wake/poll`.
+/// Intentionally carries ZERO message content (Test I); agents read message bodies through
+/// their normal authenticated channel/inbox flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeStreamEvent {
+    pub event_id: i64,
+    pub principal_id: i64,
+    pub machine_id: String,
+    pub session: String,
+    pub namespace: String,
+    pub channel: String,
+    pub ref_id: i64,
+    pub reason: String,
+}
+
+impl WakeStreamEvent {
+    pub fn to_wire_json(&self) -> Value {
+        json!({
+            "event_id": self.event_id,
+            "session": self.session,
+            "namespace": self.namespace,
+            "channel": self.channel,
+            "ref_id": self.ref_id,
+            "reason": self.reason,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WakePolicy {
+    pub max_thread_hops: usize,
+    pub thread_window_mins: i64,
+    pub cooldown_secs: u64,
+    pub hourly_cap: usize,
+    pub daily_budget: usize,
+}
+
+impl Default for WakePolicy {
+    fn default() -> Self {
+        Self {
+            max_thread_hops: 4,
+            thread_window_mins: 30,
+            cooldown_secs: 30,
+            hourly_cap: 10,
+            daily_budget: 30,
+        }
+    }
+}
+
+impl WakePolicy {
+    pub fn from_env() -> Self {
+        let parse_usize = |k: &str, def: usize| -> usize {
+            std::env::var(k)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(def)
+        };
+        let parse_u64 = |k: &str, def: u64| -> u64 {
+            std::env::var(k)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(def)
+        };
+        let parse_i64 = |k: &str, def: i64| -> i64 {
+            std::env::var(k)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(def)
+        };
+        Self {
+            max_thread_hops: parse_usize("MEMNOS_WAKE_MAX_HOPS", 4),
+            thread_window_mins: parse_i64("MEMNOS_WAKE_THREAD_WINDOW_MINS", 30).max(1),
+            cooldown_secs: parse_u64("MEMNOS_WAKE_COOLDOWN_SECS", 30),
+            hourly_cap: parse_usize("MEMNOS_WAKE_HOURLY_CAP", 10),
+            daily_budget: parse_usize("MEMNOS_WAKE_DAILY_BUDGET", 30),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeDecision {
+    Fire,
+    Suppress { outcome: String, reason: String },
+}
+
+pub fn wake_thread_key(channel: &str, sender: &str, target: &str, explicit: &str) -> String {
+    let exp = explicit.trim();
+    if !exp.is_empty() {
+        return exp.to_string();
+    }
+    let ch = channel.trim();
+    if ch.starts_with('#') {
+        return format!("ch:{}", ch);
+    }
+    let mut pair = [
+        sender.trim().trim_start_matches('@').to_ascii_lowercase(),
+        target.trim().trim_start_matches('@').to_ascii_lowercase(),
+    ];
+    pair.sort();
+    format!("dm:{}:{}", pair[0], pair[1])
+}
+
+pub fn is_actionable_for_wake_event(
+    target_session: &str,
+    channel: &str,
+    sender: &str,
+    intent: &str,
+    content: &str,
+    metadata: &Value,
+    is_inbox: bool,
+) -> bool {
+    let target = target_session.trim().trim_start_matches('@');
+    let snd = sender.trim().trim_start_matches('@');
+    if !target.is_empty() && snd.eq_ignore_ascii_case(target) {
+        return false;
+    }
+    if metadata
+        .get("no_wake")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let lower = content.to_ascii_lowercase();
+    if lower.contains("no reply needed")
+        || lower.contains("no response needed")
+        || lower.contains("[no-wake]")
+        || lower.contains("[nowake]")
+    {
+        return false;
+    }
+    let norm_intent = intent.trim().to_ascii_lowercase();
+    let mention = format!("@{}", target.to_ascii_lowercase());
+    let mentioned = !target.is_empty() && lower.contains(&mention);
+    if matches!(
+        norm_intent.as_str(),
+        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
+    ) {
+        return mentioned;
+    }
+    if is_inbox || channel.starts_with('@') || channel == "#general" {
+        return true;
+    }
+    matches!(
+        norm_intent.as_str(),
+        "task"
+            | "request"
+            | "question"
+            | "review_request"
+            | "critique"
+            | "handoff"
+            | "blocker"
+            | "message"
+            | ""
+    ) || mentioned
+}
 
 pub struct Control;
 
@@ -2099,6 +2292,546 @@ impl Control {
             )
             .await?;
         Ok(rows_json(&rows))
+    }
+
+    // ---------------------------------------------------------------- Server-Push Wake Stream
+
+    /// Check whether a raw bearer token is still valid and unrevoked (used on SSE heartbeats).
+    pub async fn is_token_active(pool: &Pool, raw_token: &str) -> CResult<bool> {
+        let th = hash_token(raw_token);
+        let c = conn(pool).await?;
+        let r = c
+            .query_opt(
+                "SELECT 1 FROM memnos_control.api_tokens
+                 WHERE token_hash=$1 AND NOT revoked AND (expires_at IS NULL OR expires_at > now())
+                 LIMIT 1",
+                params![th],
+            )
+            .await?;
+        Ok(r.is_some())
+    }
+
+    /// Verify that `session_name` exists, is not `offline`, belongs to `principal_id`, and (when
+    /// registered with a non-empty `machine_id`) matches `machine_id`.
+    /// Returns `Ok(true)` if owned & active, `Ok(false)` if missing/offline, or `Err(Forbidden)`
+    /// if the session is actively owned by another principal.
+    pub async fn verify_wake_stream_session(
+        pool: &Pool,
+        principal_id: i64,
+        machine_id: &str,
+        session_name: &str,
+    ) -> CResult<bool> {
+        let clean = session_name.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            return Ok(true);
+        }
+        let c = conn(pool).await?;
+        let rows = c
+            .query(
+                "SELECT principal_id::bigint AS pid, COALESCE(machine_id, '') AS mid
+                 FROM memnos_control.agent_sessions
+                 WHERE name = $1 AND status <> 'offline'",
+                params![clean],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let mut owned_match = false;
+        let mut owned_other_principal = false;
+        for r in rows {
+            let r_pid: i64 = r.get("pid");
+            let r_mid: String = r.get("mid");
+            if r_pid == principal_id {
+                if r_mid.is_empty() || r_mid == machine_id {
+                    owned_match = true;
+                }
+            } else {
+                owned_other_principal = true;
+            }
+        }
+        if owned_match {
+            Ok(true)
+        } else if owned_other_principal {
+            Err(ControlError::Forbidden(format!(
+                "session '@{}' belongs to another principal",
+                clean
+            )))
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn wake_lock_key(kind: &str, namespace: &str, scope: &str) -> i64 {
+        let mut h = Sha256::new();
+        h.update(b"memnos_wake_lock_v1:");
+        h.update(kind.as_bytes());
+        h.update(b":");
+        h.update(namespace.as_bytes());
+        h.update(b":");
+        h.update(scope.as_bytes());
+        let d = h.finalize();
+        i64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+    }
+
+    async fn eval_wake_budget_on(
+        c: &impl deadpool_postgres::GenericClient,
+        namespace: &str,
+        target_session: &str,
+        thread_key: &str,
+        policy: &WakePolicy,
+    ) -> CResult<WakeDecision> {
+        const ACTIVE_OUTCOMES: &str = "('emitted','fired','rang','busy','no_terminal','error')";
+        if policy.daily_budget > 0 {
+            let q = format!(
+                "SELECT count(*)::bigint FROM memnos_control.wake_events
+                 WHERE namespace=$1 AND target_session=$2 AND outcome IN {ACTIVE_OUTCOMES}
+                   AND ts > now() - interval '24 hours'"
+            );
+            let daily_cnt: i64 = c
+                .query_one(q.as_str(), params![namespace, target_session])
+                .await?
+                .get(0);
+            if daily_cnt >= policy.daily_budget as i64 {
+                return Ok(WakeDecision::Suppress {
+                    outcome: "suppressed_daily_budget".to_string(),
+                    reason: format!(
+                        "daily wake budget reached ({}/{}) for @{}",
+                        daily_cnt, policy.daily_budget, target_session
+                    ),
+                });
+            }
+        }
+        if policy.cooldown_secs > 0 {
+            let cooldown_f = policy.cooldown_secs as f64;
+            let q = format!(
+                "SELECT count(*)::bigint FROM memnos_control.wake_events
+                 WHERE namespace=$1 AND target_session=$2 AND outcome IN {ACTIVE_OUTCOMES}
+                   AND ts > now() - ($3::float8 * interval '1 second')"
+            );
+            let recent_cnt: i64 = c
+                .query_one(q.as_str(), params![namespace, target_session, cooldown_f])
+                .await?
+                .get(0);
+            if recent_cnt > 0 {
+                return Ok(WakeDecision::Suppress {
+                    outcome: "suppressed_rate_limit".to_string(),
+                    reason: format!(
+                        "per-session wake cooldown ({}s) active for @{}",
+                        policy.cooldown_secs, target_session
+                    ),
+                });
+            }
+        }
+        if policy.hourly_cap > 0 {
+            let q = format!(
+                "SELECT count(*)::bigint FROM memnos_control.wake_events
+                 WHERE namespace=$1 AND target_session=$2 AND outcome IN {ACTIVE_OUTCOMES}
+                   AND ts > now() - interval '1 hour'"
+            );
+            let hourly_cnt: i64 = c
+                .query_one(q.as_str(), params![namespace, target_session])
+                .await?
+                .get(0);
+            if hourly_cnt >= policy.hourly_cap as i64 {
+                return Ok(WakeDecision::Suppress {
+                    outcome: "suppressed_rate_limit".to_string(),
+                    reason: format!(
+                        "hourly wake cap reached ({}/{}) for @{}",
+                        hourly_cnt, policy.hourly_cap, target_session
+                    ),
+                });
+            }
+        }
+        if policy.max_thread_hops > 0 && !thread_key.trim().is_empty() {
+            let win_mins = policy.thread_window_mins.max(1) as f64;
+            let q = format!(
+                "SELECT count(*)::bigint FROM memnos_control.wake_events
+                 WHERE namespace=$1 AND thread_key=$2 AND outcome IN {ACTIVE_OUTCOMES}
+                   AND ts > now() - ($3::float8 * interval '1 minute')"
+            );
+            let hops: i64 = c
+                .query_one(q.as_str(), params![namespace, thread_key, win_mins])
+                .await?
+                .get(0);
+            if hops >= policy.max_thread_hops as i64 {
+                return Ok(WakeDecision::Suppress {
+                    outcome: "suppressed_hop_limit".to_string(),
+                    reason: format!(
+                        "thread {} reached {} wake hops in {}m",
+                        thread_key, hops, policy.thread_window_mins
+                    ),
+                });
+            }
+        }
+        Ok(WakeDecision::Fire)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_single_wake_event(
+        pool: &Pool,
+        principal_id: i64,
+        machine_id: &str,
+        namespace: &str,
+        target_session: &str,
+        sender_session: &str,
+        thread_key: &str,
+        channel: &str,
+        ref_kind: &str,
+        ref_id: i64,
+        intent: &str,
+        policy: &WakePolicy,
+    ) -> CResult<Option<WakeStreamEvent>> {
+        let mut locks = vec![Self::wake_lock_key("sess", namespace, target_session)];
+        if !thread_key.trim().is_empty() {
+            locks.push(Self::wake_lock_key("thread", namespace, thread_key));
+        }
+        locks.sort_unstable();
+        locks.dedup();
+        let ids_vec = if ref_id > 0 { vec![ref_id] } else { vec![] };
+
+        let mut c = conn(pool).await?;
+        let tx = c.transaction().await?;
+        for lk in &locks {
+            tx.execute("SELECT pg_advisory_xact_lock($1)", params![lk])
+                .await?;
+        }
+        let decision =
+            Self::eval_wake_budget_on(&tx, namespace, target_session, thread_key, policy).await?;
+        match decision {
+            WakeDecision::Fire => {
+                let reason = format!("{}:{}", ref_kind, intent);
+                let row_opt = tx
+                    .query_opt(
+                        "INSERT INTO memnos_control.wake_events(
+                            principal_id, machine_id, namespace, target_session, sender_session,
+                            thread_key, channel, ref_kind, ref_id, intent, message_ids,
+                            source, outcome, reason
+                         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'server','emitted',$12)
+                         ON CONFLICT DO NOTHING
+                         RETURNING id",
+                        params![
+                            principal_id,
+                            machine_id,
+                            namespace,
+                            target_session,
+                            sender_session,
+                            thread_key,
+                            channel,
+                            ref_kind,
+                            ref_id,
+                            intent,
+                            ids_vec,
+                            reason
+                        ],
+                    )
+                    .await?;
+                tx.commit().await?;
+                Ok(row_opt.map(|r| WakeStreamEvent {
+                    event_id: r.get(0),
+                    principal_id,
+                    machine_id: machine_id.to_string(),
+                    session: target_session.to_string(),
+                    namespace: namespace.to_string(),
+                    channel: channel.to_string(),
+                    ref_id,
+                    reason,
+                }))
+            }
+            WakeDecision::Suppress { outcome, reason } => {
+                tx.execute(
+                    "INSERT INTO memnos_control.wake_events(
+                        principal_id, machine_id, namespace, target_session, sender_session,
+                        thread_key, channel, ref_kind, ref_id, intent, message_ids,
+                        source, outcome, reason
+                     ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'server',$12,$13)",
+                    params![
+                        principal_id,
+                        machine_id,
+                        namespace,
+                        target_session,
+                        sender_session,
+                        thread_key,
+                        channel,
+                        ref_kind,
+                        ref_id,
+                        intent,
+                        ids_vec,
+                        outcome,
+                        reason
+                    ],
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Emit durable, metadata-only wake events for all eligible active subscribers of a newly
+    /// published channel message. Independent of `channel_subscriptions.cursor` so PreInvocation
+    /// hooks never race with wake emission.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn emit_wakes_for_channel_message(
+        pool: &Pool,
+        origin_namespace: &str,
+        channel: &str,
+        ref_id: i64,
+        sender_session: &str,
+        intent: &str,
+        content: &str,
+        metadata: &Value,
+        policy: &WakePolicy,
+    ) -> CResult<Vec<WakeStreamEvent>> {
+        let c = conn(pool).await?;
+        let is_global_topic: bool = if channel.starts_with('#') && channel != "#general" {
+            c.query_opt(
+                "SELECT 1 FROM memnos_control.channel_catalog WHERE channel=$1 AND global_topic=true LIMIT 1",
+                params![channel],
+            )
+            .await?
+            .is_some()
+        } else {
+            false
+        };
+
+        let targets = if is_global_topic {
+            c.query(
+                "SELECT DISTINCT a.namespace, a.name, a.principal_id::bigint AS pid, COALESCE(a.machine_id, '') AS mid
+                 FROM memnos_control.channel_subscriptions s
+                 JOIN memnos_control.agent_sessions a
+                   ON a.namespace = s.namespace AND a.name = s.session_name
+                 WHERE s.channel = $1
+                   AND a.status = 'active'
+                   AND COALESCE(a.machine_id, '') <> ''
+                   AND a.expires_at > now() - interval '24 hours'",
+                params![channel],
+            )
+            .await?
+        } else {
+            c.query(
+                "SELECT DISTINCT a.namespace, a.name, a.principal_id::bigint AS pid, COALESCE(a.machine_id, '') AS mid
+                 FROM memnos_control.channel_subscriptions s
+                 JOIN memnos_control.agent_sessions a
+                   ON a.namespace = s.namespace AND a.name = s.session_name
+                 WHERE s.namespace = $1 AND s.channel = $2
+                   AND a.status = 'active'
+                   AND COALESCE(a.machine_id, '') <> ''
+                   AND a.expires_at > now() - interval '24 hours'",
+                params![origin_namespace, channel],
+            )
+            .await?
+        };
+        drop(c);
+
+        let mut emitted = Vec::new();
+        for r in targets {
+            let target_ns: String = r.get("namespace");
+            let target_session: String = r.get("name");
+            let target_pid: i64 = r.get("pid");
+            let target_mid: String = r.get("mid");
+            if !is_actionable_for_wake_event(
+                &target_session,
+                channel,
+                sender_session,
+                intent,
+                content,
+                metadata,
+                false,
+            ) {
+                continue;
+            }
+            if !Self::authorize(pool, target_pid, origin_namespace, false)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let explicit_tk = metadata
+                .get("thread_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tk = wake_thread_key(channel, sender_session, &target_session, explicit_tk);
+            if let Some(ev) = Self::reserve_single_wake_event(
+                pool,
+                target_pid,
+                &target_mid,
+                &target_ns,
+                &target_session,
+                sender_session,
+                &tk,
+                channel,
+                "channel",
+                ref_id,
+                intent,
+                policy,
+            )
+            .await?
+            {
+                emitted.push(ev);
+            }
+        }
+        Ok(emitted)
+    }
+
+    /// Emit a durable, metadata-only wake event for a newly sent inbox item.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn emit_wakes_for_inbox_item(
+        pool: &Pool,
+        namespace: &str,
+        to_session: &str,
+        ref_id: i64,
+        from_session: &str,
+        intent: &str,
+        content: &str,
+        thread_key: &str,
+        metadata: &Value,
+        policy: &WakePolicy,
+    ) -> CResult<Vec<WakeStreamEvent>> {
+        let target_clean = to_session.trim().trim_start_matches('@');
+        if !is_actionable_for_wake_event(
+            target_clean,
+            &format!("@{}", target_clean),
+            from_session,
+            intent,
+            content,
+            metadata,
+            true,
+        ) {
+            return Ok(vec![]);
+        }
+        let c = conn(pool).await?;
+        let row_opt = c
+            .query_opt(
+                "SELECT principal_id::bigint AS pid, COALESCE(machine_id, '') AS mid
+                 FROM memnos_control.agent_sessions
+                 WHERE namespace = $1 AND name = $2
+                   AND status = 'active'
+                   AND COALESCE(machine_id, '') <> ''
+                   AND expires_at > now() - interval '24 hours'
+                 LIMIT 1",
+                params![namespace, target_clean],
+            )
+            .await?;
+        drop(c);
+        let Some(r) = row_opt else {
+            return Ok(vec![]);
+        };
+        let target_pid: i64 = r.get("pid");
+        let target_mid: String = r.get("mid");
+        if !Self::authorize(pool, target_pid, namespace, false)
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(vec![]);
+        }
+        let ch = format!("@{}", target_clean);
+        let tk = wake_thread_key(&ch, from_session, target_clean, thread_key);
+        let mut out = Vec::new();
+        if let Some(ev) = Self::reserve_single_wake_event(
+            pool,
+            target_pid,
+            &target_mid,
+            namespace,
+            target_clean,
+            from_session,
+            &tk,
+            &ch,
+            "inbox",
+            ref_id,
+            intent,
+            policy,
+        )
+        .await?
+        {
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    /// Replay monotonic wake events strictly after `after_event_id` for `(principal_id, machine_id)`
+    /// (excluding already-acked terminal events and filtering by live session & namespace grants).
+    pub async fn replay_wake_events(
+        pool: &Pool,
+        principal_id: i64,
+        machine_id: &str,
+        after_event_id: i64,
+        session_filter: Option<&str>,
+        limit: i64,
+    ) -> CResult<Vec<WakeStreamEvent>> {
+        let cap = limit.clamp(1, 200);
+        let sess_f = session_filter
+            .map(|s| s.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty());
+        let c = conn(pool).await?;
+        let rows = c
+            .query(
+                "SELECT w.id, w.principal_id, w.machine_id, w.target_session, w.namespace,
+                        w.channel, w.ref_id, w.reason
+                 FROM memnos_control.wake_events w
+                 JOIN memnos_control.agent_sessions a
+                   ON a.namespace = w.namespace
+                  AND a.name = w.target_session
+                  AND a.principal_id = w.principal_id
+                  AND a.status <> 'offline'
+                 WHERE w.principal_id = $1
+                   AND w.machine_id = $2
+                   AND w.id > $3
+                   AND w.outcome IN ('emitted', 'busy')
+                   AND ($4::text IS NULL OR w.target_session = $4)
+                 ORDER BY w.id ASC
+                 LIMIT $5",
+                params![principal_id, machine_id, after_event_id, sess_f, cap],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let ns: String = r.get("namespace");
+            if !Self::authorize_on(&**c, principal_id, &ns, false)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            out.push(WakeStreamEvent {
+                event_id: r.get("id"),
+                principal_id: r.get("principal_id"),
+                machine_id: r.get("machine_id"),
+                session: r.get("target_session"),
+                namespace: ns,
+                channel: r.get("channel"),
+                ref_id: r.get("ref_id"),
+                reason: r.get("reason"),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Record client-side delivery outcome (`rang`, `no_terminal`, `busy`, `error`) for an emitted
+    /// wake event, scoped strictly to `principal_id`.
+    pub async fn ack_wake_event(
+        pool: &Pool,
+        principal_id: i64,
+        event_id: i64,
+        outcome: &str,
+        detail: &str,
+    ) -> CResult<bool> {
+        let norm = outcome.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "rang" | "no_terminal" | "busy" | "error") {
+            return bad("outcome must be one of: rang, no_terminal, busy, error");
+        }
+        let c = conn(pool).await?;
+        let n = c
+            .execute(
+                "UPDATE memnos_control.wake_events
+                 SET outcome = $3,
+                     reason = CASE WHEN $4 <> '' THEN $4 ELSE reason END,
+                     acked_at = now()
+                 WHERE id = $1 AND principal_id = $2",
+                params![event_id, principal_id, norm, detail.trim()],
+            )
+            .await?;
+        Ok(n > 0)
     }
 
     pub async fn recent_errors(pool: &Pool, hours: i32, limit: i64) -> CResult<Vec<Value>> {
@@ -8697,5 +9430,42 @@ mod tests {
         assert_eq!(agy["metadata"]["orca_terminal_id"], "term_agy_1");
 
         Control::delete_namespace(&pool, &ns, false).await.unwrap();
+    }
+
+    #[test]
+    fn wake_stream_event_wire_json_and_actionability_helpers() {
+        let ev = WakeStreamEvent {
+            event_id: 42,
+            principal_id: 7,
+            machine_id: "machine-1".into(),
+            session: "agy-webapp".into(),
+            namespace: "proj:acme".into(),
+            channel: "#payments-sync".into(),
+            ref_id: 901,
+            reason: "mention".into(),
+        };
+        let wire = ev.to_wire_json();
+        let obj = wire.as_object().unwrap();
+        // Strictly metadata-only: no content, principal_id, or machine_id leaked on the wire
+        assert_eq!(obj.len(), 6);
+        assert_eq!(wire["event_id"], 42);
+        assert_eq!(wire["session"], "agy-webapp");
+        assert_eq!(wire["namespace"], "proj:acme");
+        assert_eq!(wire["channel"], "#payments-sync");
+        assert_eq!(wire["ref_id"], 901);
+        assert_eq!(wire["reason"], "mention");
+        assert!(wire.get("content").is_none());
+
+        let empty = json!({});
+        assert!(is_actionable_for_wake_event("agy-webapp", "#payments-sync", "claude", "review_request", "", &empty, false));
+        assert!(is_actionable_for_wake_event("agy-webapp", "#payments-sync", "claude", "status", "please check @agy-webapp", &empty, false));
+        assert!(!is_actionable_for_wake_event("agy-webapp", "#payments-sync", "claude", "status", "FYI status update", &empty, false));
+        assert!(!is_actionable_for_wake_event("agy-webapp", "#payments-sync", "agy-webapp", "review_request", "self message", &empty, false));
+        assert!(!is_actionable_for_wake_event("agy-webapp", "#payments-sync", "claude", "review_request", "hi", &json!({"no_wake": true}), false));
+        assert!(is_actionable_for_wake_event("agy-webapp", "inbox", "claude", "info", "direct handoff", &empty, true));
+
+        assert_eq!(wake_thread_key("#payments-sync", "claude", "agy", "thread-9"), "thread-9");
+        assert_eq!(wake_thread_key("#payments-sync", "claude", "agy", ""), "ch:#payments-sync");
+        assert_eq!(wake_thread_key("inbox", "claude", "agy", ""), "dm:agy:claude");
     }
 }

@@ -120,6 +120,7 @@ struct GatewayState {
     public_port: u16,
     control_token: String,
     http: Client,
+    stream_http: Client,
     inner: Arc<Mutex<GatewayInner>>,
 }
 
@@ -591,10 +592,9 @@ async fn gateway_handler(
     };
 
     let target_url = format!("http://127.0.0.1:{}{}", port, path_and_q);
-    let mut req_builder = st.http.request(method, &target_url).body(body.to_vec());
-    if path == "/workspace/events" {
-        req_builder = req_builder.timeout(Duration::from_secs(3600));
-    }
+    let is_long_stream = matches!(path, "/workspace/events" | "/wake/stream");
+    let client_ref = if is_long_stream { &st.stream_http } else { &st.http };
+    let mut req_builder = client_ref.request(method, &target_url).body(body.to_vec());
     for (k, v) in &headers {
         let name = k.as_str().to_ascii_lowercase();
         if matches!(name.as_str(), "host" | "content-length" | "connection") {
@@ -678,11 +678,16 @@ pub async fn run_gateway(public_port: u16) -> Result<(), String> {
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let stream_http = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Streaming HTTP client init failed: {}", e))?;
 
     let state = GatewayState {
         public_port,
         control_token: control_token.clone(),
         http: http.clone(),
+        stream_http,
         inner: Arc::new(Mutex::new(GatewayInner {
             next_id: 1,
             current: None,

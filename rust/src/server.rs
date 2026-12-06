@@ -63,6 +63,9 @@ pub struct AppState {
     pub extractor: Arc<Extractor>,
     pub channel_notify: Arc<Notify>,
     pub event_tx: tokio::sync::broadcast::Sender<Value>,
+    pub wake_tx: tokio::sync::broadcast::Sender<crate::control::WakeStreamEvent>,
+    pub wake_streams_by_principal: Arc<Mutex<HashMap<i64, usize>>>,
+    pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
     pub warm_proven: Arc<AtomicBool>,
     pub embed_configured: Arc<AtomicBool>,
     pub setup_reason: Arc<Mutex<String>>,
@@ -1502,6 +1505,8 @@ async fn workspace_ws_handler(
                                         };
                                         match Control::channel_publish(&st.pool, ns, ch, sender, pid, content, &opts).await {
                                             Ok(v) => {
+                                                let ref_id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                                                emit_and_broadcast_channel_wakes(&st, ns, ch, ref_id, sender, &opts.intent, content, &opts.metadata).await;
                                                 st.channel_notify.notify_waiters();
                                                 let _ = st.event_tx.send(json!({
                                                     "type": "activity",
@@ -1546,6 +1551,8 @@ async fn workspace_ws_handler(
                                         };
                                         match Control::inbox_send(&st.pool, ns, to_s, from_s, pid, content, &opts).await {
                                             Ok(mut v) => {
+                                                let ref_id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                                                emit_and_broadcast_inbox_wakes(&st, ns, to_s, ref_id, from_s, &opts.intent, content, &opts.thread_key, &opts.metadata).await;
                                                 let is_adm = Control::is_admin(&st.pool, pid).await.unwrap_or(false);
                                                 if let Some(hd_mode) = st.spawner.deliver_dm(
                                                     &st.pool,
@@ -1702,6 +1709,472 @@ async fn workspace_events_handler(
         header::HeaderValue::from_static("no"),
     );
     resp
+}
+
+struct WakeStreamGuard {
+    counts: Arc<Mutex<HashMap<i64, usize>>>,
+    pid: i64,
+}
+
+impl Drop for WakeStreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.counts.lock() {
+            if let Some(c) = g.get_mut(&self.pid) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    g.remove(&self.pid);
+                }
+            }
+        }
+    }
+}
+
+fn wake_max_streams_per_principal() -> usize {
+    env::var("MEMNOS_WAKE_MAX_STREAMS_PER_PRINCIPAL")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(16)
+        .clamp(1, 2000)
+}
+
+fn wake_heartbeat_secs() -> u64 {
+    env::var("MEMNOS_WAKE_HEARTBEAT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(15)
+        .clamp(1, 300)
+}
+
+async fn emit_and_broadcast_channel_wakes(
+    st: &AppState,
+    ns: &str,
+    channel: &str,
+    ref_id: i64,
+    sender: &str,
+    intent: &str,
+    content: &str,
+    metadata: &Value,
+) {
+    let policy = crate::control::WakePolicy::from_env();
+    match Control::emit_wakes_for_channel_message(
+        &st.pool, ns, channel, ref_id, sender, intent, content, metadata, &policy,
+    )
+    .await
+    {
+        Ok(events) => {
+            for ev in events {
+                let _ = st.wake_tx.send(ev);
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "[memnos] wake emit failed closed for channel {} in {}: {:?}",
+                channel, ns, e
+            );
+        }
+    }
+}
+
+async fn emit_and_broadcast_inbox_wakes(
+    st: &AppState,
+    ns: &str,
+    to_session: &str,
+    ref_id: i64,
+    from_session: &str,
+    intent: &str,
+    content: &str,
+    thread_key: &str,
+    metadata: &Value,
+) {
+    let policy = crate::control::WakePolicy::from_env();
+    match Control::emit_wakes_for_inbox_item(
+        &st.pool,
+        ns,
+        to_session,
+        ref_id,
+        from_session,
+        intent,
+        content,
+        thread_key,
+        metadata,
+        &policy,
+    )
+    .await
+    {
+        Ok(events) => {
+            for ev in events {
+                let _ = st.wake_tx.send(ev);
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "[memnos] wake emit failed closed for inbox @{} in {}: {:?}",
+                to_session, ns, e
+            );
+        }
+    }
+}
+
+/// Server-push outbound SSE wake stream (`GET /wake/stream?machine_id=<mid>[&session=<name>][&cursor=<id>]`).
+/// Enforces Bearer auth, strict `(principal_id, machine_id)` + namespace read-grant filtering,
+/// `Last-Event-ID` cursor replay, live token revocation & session-deletion checks on every
+/// heartbeat, per-principal stream cap, graceful reload close, and ZERO message content on the wire.
+async fn wake_stream_handler(
+    State(st): State<AppState>,
+    Query(qs): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let tok = bearer_token(&headers).unwrap_or_default();
+    if tok.is_empty() {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let pid = match Control::authenticate(&st.pool, &tok).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })),
+        Err(e) => return ctrl_err_resp(e),
+    };
+    let machine_id = qs
+        .get("machine_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(machine_id) = machine_id else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "machine_id query parameter required" }),
+        );
+    };
+    let session_filter = qs
+        .get("session")
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref sf) = session_filter {
+        match Control::verify_wake_stream_session(&st.pool, pid, &machine_id, sf).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return json_resp(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("session '@{}' not active on machine '{}'", sf, machine_id) }),
+                );
+            }
+            Err(e) => return ctrl_err_resp(e),
+        }
+    }
+
+    let max_streams = wake_max_streams_per_principal();
+    {
+        let mut g = st.wake_streams_by_principal.lock().unwrap();
+        let cur = g.get(&pid).copied().unwrap_or(0);
+        if cur >= max_streams {
+            return json_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": format!("per-principal wake stream cap reached ({})", max_streams) }),
+            );
+        }
+        *g.entry(pid).or_insert(0) += 1;
+    }
+    let guard = WakeStreamGuard {
+        counts: Arc::clone(&st.wake_streams_by_principal),
+        pid,
+    };
+
+    let after_id: i64 = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .or_else(|| qs.get("cursor").and_then(|s| s.trim().parse::<i64>().ok()))
+        .unwrap_or(0)
+        .max(0);
+
+    // Subscribe BEFORE replaying so no event emitted between replay and live stream is lost
+    let wake_rx = st.wake_tx.subscribe();
+    let initial_replay = Control::replay_wake_events(
+        &st.pool,
+        pid,
+        &machine_id,
+        after_id,
+        session_filter.as_deref(),
+        100,
+    )
+    .await
+    .unwrap_or_default();
+
+    struct WakeStreamState {
+        pool: Pool,
+        raw_token: String,
+        pid: i64,
+        machine_id: String,
+        session_filter: Option<String>,
+        wake_rx: tokio::sync::broadcast::Receiver<crate::control::WakeStreamEvent>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        pending: std::collections::VecDeque<crate::control::WakeStreamEvent>,
+        last_sent_id: i64,
+        hb_secs: u64,
+        closing: bool,
+        _guard: WakeStreamGuard,
+    }
+
+    let init_state = WakeStreamState {
+        pool: st.pool.clone(),
+        raw_token: tok,
+        pid,
+        machine_id,
+        session_filter,
+        wake_rx,
+        shutdown_rx: st.shutdown_rx.clone(),
+        pending: initial_replay.into_iter().collect(),
+        last_sent_id: after_id,
+        hb_secs: wake_heartbeat_secs(),
+        closing: false,
+        _guard: guard,
+    };
+
+    let s = futures_util::stream::unfold(init_state, |mut state| async move {
+        if state.closing {
+            return None;
+        }
+        loop {
+            if let Some(ev) = state.pending.pop_front() {
+                if ev.event_id <= state.last_sent_id {
+                    continue;
+                }
+                state.last_sent_id = ev.event_id;
+                let sse_ev = Event::default()
+                    .id(ev.event_id.to_string())
+                    .event("wake")
+                    .data(ev.to_wire_json().to_string());
+                return Some((Ok::<Event, Infallible>(sse_ev), state));
+            }
+
+            if *state.shutdown_rx.borrow() {
+                state.closing = true;
+                let sse_ev = Event::default()
+                    .event("reconnect")
+                    .data(json!({ "reason": "server_reloading" }).to_string());
+                return Some((Ok::<Event, Infallible>(sse_ev), state));
+            }
+
+            let hb_sleep = tokio::time::sleep(Duration::from_secs(state.hb_secs));
+            tokio::select! {
+                _ = state.shutdown_rx.changed() => {
+                    if *state.shutdown_rx.borrow() {
+                        state.closing = true;
+                        let sse_ev = Event::default()
+                            .event("reconnect")
+                            .data(json!({ "reason": "server_reloading" }).to_string());
+                        return Some((Ok::<Event, Infallible>(sse_ev), state));
+                    }
+                }
+                rec = state.wake_rx.recv() => {
+                    match rec {
+                        Ok(ev) => {
+                            let sess_ok = state.session_filter.as_deref().map(|f| f == ev.session).unwrap_or(true);
+                            if ev.principal_id == state.pid
+                                && ev.machine_id == state.machine_id
+                                && ev.event_id > state.last_sent_id
+                                && sess_ok
+                            {
+                                state.last_sent_id = ev.event_id;
+                                let sse_ev = Event::default()
+                                    .id(ev.event_id.to_string())
+                                    .event("wake")
+                                    .data(ev.to_wire_json().to_string());
+                                return Some((Ok::<Event, Infallible>(sse_ev), state));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Backpressure recovery: replay missed events from durable cursor
+                            if let Ok(missed) = Control::replay_wake_events(
+                                &state.pool,
+                                state.pid,
+                                &state.machine_id,
+                                state.last_sent_id,
+                                state.session_filter.as_deref(),
+                                100,
+                            )
+                            .await
+                            {
+                                for m in missed {
+                                    state.pending.push_back(m);
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return None;
+                        }
+                    }
+                }
+                _ = hb_sleep => {
+                    // Enforce Test D: close stream promptly when token is revoked or session deleted
+                    if !Control::is_token_active(&state.pool, &state.raw_token).await.unwrap_or(false) {
+                        return None;
+                    }
+                    if let Some(ref sf) = state.session_filter {
+                        if !Control::verify_wake_stream_session(&state.pool, state.pid, &state.machine_id, sf)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return None;
+                        }
+                    }
+                    let sse_ev = Event::default()
+                        .event("heartbeat")
+                        .data(json!({ "ts": chrono::Utc::now().to_rfc3339() }).to_string());
+                    return Some((Ok::<Event, Infallible>(sse_ev), state));
+                }
+            }
+        }
+    });
+
+    let mut resp = Sse::new(s).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    resp
+}
+
+/// Long-poll fallback when SSE streaming is blocked by an intermediary (`GET /wake/poll?machine_id=<mid>&cursor=<id>&timeout=<secs>`).
+async fn wake_poll_handler(
+    State(st): State<AppState>,
+    Query(qs): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let tok = bearer_token(&headers).unwrap_or_default();
+    let pid = match Control::authenticate(&st.pool, &tok).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })),
+        Err(e) => return ctrl_err_resp(e),
+    };
+    let Some(machine_id) = qs
+        .get("machine_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "machine_id query parameter required" }),
+        );
+    };
+    let session_filter = qs
+        .get("session")
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref sf) = session_filter {
+        match Control::verify_wake_stream_session(&st.pool, pid, &machine_id, sf).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return json_resp(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("session '@{}' not active on machine '{}'", sf, machine_id) }),
+                );
+            }
+            Err(e) => return ctrl_err_resp(e),
+        }
+    }
+    let after_id: i64 = qs
+        .get("cursor")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    let timeout_secs: u64 = qs
+        .get("timeout")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(20)
+        .min(30);
+
+    let mut wake_rx = st.wake_tx.subscribe();
+    let mut shutdown_rx = st.shutdown_rx.clone();
+    let mut events = Control::replay_wake_events(
+        &st.pool,
+        pid,
+        &machine_id,
+        after_id,
+        session_filter.as_deref(),
+        100,
+    )
+    .await
+    .unwrap_or_default();
+
+    if events.is_empty() && timeout_secs > 0 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline || *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = shutdown_rx.changed() => break,
+                rec = wake_rx.recv() => {
+                    match rec {
+                        Ok(ev) => {
+                            let sess_ok = session_filter.as_deref().map(|f| f == ev.session).unwrap_or(true);
+                            if ev.principal_id == pid && ev.machine_id == machine_id && ev.event_id > after_id && sess_ok {
+                                events.push(ev);
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            events = Control::replay_wake_events(
+                                &st.pool,
+                                pid,
+                                &machine_id,
+                                after_id,
+                                session_filter.as_deref(),
+                                100,
+                            )
+                            .await
+                            .unwrap_or_default();
+                            if !events.is_empty() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    let next_cursor = events.last().map(|e| e.event_id).unwrap_or(after_id);
+    let wire: Vec<Value> = events.iter().map(|e| e.to_wire_json()).collect();
+    json_resp(
+        StatusCode::OK,
+        json!({ "events": wire, "cursor": next_cursor }),
+    )
+}
+
+/// Client delivery acknowledgement (`POST /wake/ack` with `{event_id, outcome, detail?}`).
+async fn wake_ack_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let tok = bearer_token(&headers).unwrap_or_default();
+    let pid = match Control::authenticate(&st.pool, &tok).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return json_resp(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })),
+        Err(e) => return ctrl_err_resp(e),
+    };
+    let req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
+    };
+    let event_id = req.get("event_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let outcome = req.get("outcome").and_then(|v| v.as_str()).unwrap_or("");
+    let detail = req.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+    if event_id <= 0 {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "event_id required" }));
+    }
+    match Control::ack_wake_event(&st.pool, pid, event_id, outcome, detail).await {
+        Ok(true) => json_resp(StatusCode::OK, json!({ "ok": true, "event_id": event_id, "outcome": outcome })),
+        Ok(false) => json_resp(StatusCode::NOT_FOUND, json!({ "error": "wake event not found for this principal" })),
+        Err(e) => ctrl_err_resp(e),
+    }
 }
 
 async fn workspace_api_handler(
@@ -1920,6 +2393,8 @@ async fn workspace_api_handler(
             };
             match Control::channel_publish(&st.pool, ns, ch, sender, pid, content, &opts).await {
                 Ok(v) => {
+                    let ref_id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                    emit_and_broadcast_channel_wakes(&st, ns, ch, ref_id, sender, &opts.intent, content, &opts.metadata).await;
                     st.channel_notify.notify_waiters();
                     let _ = st.event_tx.send(json!({
                         "type": "activity",
@@ -2012,6 +2487,8 @@ async fn workspace_api_handler(
             };
             match Control::inbox_send(&st.pool, ns, to_s, from_s, pid, content, &opts).await {
                 Ok(mut v) => {
+                    let ref_id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                    emit_and_broadcast_inbox_wakes(&st, ns, to_s, ref_id, from_s, &opts.intent, content, &opts.thread_key, &opts.metadata).await;
                     let is_adm = Control::is_admin(&st.pool, pid).await.unwrap_or(false);
                     if let Some(hd_mode) = st
                         .spawner
@@ -4502,6 +4979,8 @@ async fn api_post_handler(
             };
             match Control::channel_publish(&st.pool, &ns, ch, sender, pid, content, &opts).await {
                 Ok(mut v) => {
+                    let ref_id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                    emit_and_broadcast_channel_wakes(&st, &ns, ch, ref_id, sender, &opts.intent, content, &opts.metadata).await;
                     if remember_flag && !content.trim().is_empty() {
                         let mem_text = format!(
                             "[{} -> {} ({})] {}",
@@ -4831,10 +5310,14 @@ async fn api_post_handler(
                     .filter(|&x| x > 0),
                 metadata: req.get("metadata").cloned().unwrap_or_else(|| json!({})),
             };
-            Control::inbox_send(&st.pool, &ns, to_s, from_s, pid, content, &opts)
-                .await
-                .map(|v| (StatusCode::OK, v))
-                .map_err(ctrl_err_resp)
+            match Control::inbox_send(&st.pool, &ns, to_s, from_s, pid, content, &opts).await {
+                Ok(v) => {
+                    let ref_id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                    emit_and_broadcast_inbox_wakes(&st, &ns, to_s, ref_id, from_s, &opts.intent, content, &opts.thread_key, &opts.metadata).await;
+                    Ok((StatusCode::OK, v))
+                }
+                Err(e) => Err(ctrl_err_resp(e)),
+            }
         }
         "/inbox/recall" | "/inbox/retract" => {
             let mid = req
@@ -5248,6 +5731,9 @@ pub async fn run_server_opts(
         }
     }
 
+    let (wake_tx, _) = tokio::sync::broadcast::channel::<crate::control::WakeStreamEvent>(2048);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
     let state = AppState {
         port,
         pg_dsn,
@@ -5257,6 +5743,9 @@ pub async fn run_server_opts(
         extractor,
         channel_notify,
         event_tx,
+        wake_tx,
+        wake_streams_by_principal: Arc::new(Mutex::new(HashMap::new())),
+        shutdown_rx,
         warm_proven,
         embed_configured,
         setup_reason,
@@ -5285,6 +5774,9 @@ pub async fn run_server_opts(
         .route("/readyz", get(readyz_handler))
         .route("/metrics", get(metrics_handler))
         .route("/metrics/prometheus", get(metrics_prometheus_handler))
+        .route("/wake/stream", get(wake_stream_handler))
+        .route("/wake/poll", get(wake_poll_handler))
+        .route("/wake/ack", post(wake_ack_handler))
         .route("/workspace/ws", get(workspace_ws_handler))
         .route("/workspace/events", get(workspace_events_handler))
         .route("/workspace/api/*sub", any(workspace_api_handler))
@@ -5319,12 +5811,29 @@ pub async fn run_server_opts(
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            #[cfg(unix)]
+            let term_fut = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            #[cfg(not(unix))]
+            let term_fut = std::future::pending::<()>();
+
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
+                _ = term_fut => {}
                 _ = gw_dead_rx.recv() => {
                     println!("[memnos] parent gateway exited — shutting down internal backend.");
                 }
             }
+            // Notify all active `/wake/stream` SSE subscribers to reconnect cleanly
+            let _ = shutdown_tx.send(true);
         })
         .await
         .map_err(|e| format!("server error: {}", e))
@@ -5370,6 +5879,8 @@ mod tests {
         Control::grant(&pool, pid, &ns, true, true).await.unwrap();
 
         let (event_tx, _) = tokio::sync::broadcast::channel::<Value>(64);
+        let (wake_tx, _) = tokio::sync::broadcast::channel::<crate::control::WakeStreamEvent>(64);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let state = AppState {
             port: 0,
             pg_dsn: pg_dsn.clone(),
@@ -5379,6 +5890,9 @@ mod tests {
             extractor,
             channel_notify: Arc::new(Notify::new()),
             event_tx,
+            wake_tx,
+            wake_streams_by_principal: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_rx,
             warm_proven: Arc::new(AtomicBool::new(true)),
             embed_configured: Arc::new(AtomicBool::new(true)),
             setup_reason: Arc::new(Mutex::new(String::new())),
@@ -5520,6 +6034,575 @@ mod tests {
         let c = pool.get().await.unwrap();
         let _ = c.execute("DELETE FROM memnos_control.audit_log WHERE namespace=$1", &[&ns]).await;
         let _ = Control::delete_namespace(&pool, &ns, false).await;
+        c.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
+    }
+
+    /// Comprehensive acceptance test suite for `/wake/stream`, `/wake/poll`, `/wake/ack`:
+    /// - A: machine_id, namespace grant, and principal isolation (exact-once on target machine)
+    /// - B: dropped stream replay via `Last-Event-ID` (all N replayed, zero duplicates)
+    /// - C: graceful reload/shutdown mid-stream emits clean `reconnect` + zero lost wakes after restart
+    /// - D: revoked token and deleted session close live SSE stream within heartbeat interval
+    /// - E: spoofed machine_id / cross-principal session rejected (403); cross-principal ack rejected (404)
+    /// - F: 50 concurrent senders respect `max_thread_hops=4` atomically (zero double wakes)
+    /// - G: 200 concurrent idle streams stay within memory budget (logs measured KB/stream)
+    /// - I: zero message content in wake events
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_wake_stream_acceptance_suite() {
+        use futures_util::StreamExt;
+
+        let Ok(pg_dsn) = env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        env::set_var("MEMNOS_WAKE_HEARTBEAT_SECS", "1");
+        env::set_var("MEMNOS_WAKE_COOLDOWN_SECS", "0");
+        env::set_var("MEMNOS_WAKE_HOURLY_CAP", "500");
+        env::set_var("MEMNOS_WAKE_DAILY_BUDGET", "500");
+        env::set_var("MEMNOS_WAKE_MAX_HOPS", "100");
+        env::set_var("MEMNOS_WAKE_MAX_STREAMS_PER_PRINCIPAL", "250");
+
+        let pool = build_pool(&pg_dsn, 24).unwrap();
+        Control::init(&pool).await.unwrap();
+        let schema = format!("t_wake_sse_{}", std::process::id());
+        let embedder = Arc::new(Embedder::synthetic_for_test(384, "test-wake-sse"));
+        let extractor = Arc::new(Extractor::from_env(None));
+        let store = Arc::new(
+            BrainStore::new(pool.clone(), Some(&schema), embedder.clone(), extractor.clone())
+                .unwrap(),
+        );
+        store.init_schema().await.unwrap();
+
+        let ns1 = format!("proj:wake-a-{}", std::process::id());
+        let ns2 = format!("proj:wake-b-{}", std::process::id());
+        let p1 = Control::create_principal(&pool, &format!("wake-u1-{}", std::process::id()), "user")
+            .await
+            .unwrap();
+        let p2 = Control::create_principal(&pool, &format!("wake-u2-{}", std::process::id()), "user")
+            .await
+            .unwrap();
+        let tok1 = Control::mint_token(&pool, p1, Some("wake-t1"), None).await.unwrap();
+        let tok1_rev = Control::mint_token(&pool, p1, Some("wake-t1-rev"), None).await.unwrap();
+        let tok2 = Control::mint_token(&pool, p2, Some("wake-t2"), None).await.unwrap();
+        Control::create_namespace(&pool, &ns1, Some(p1), None).await.unwrap();
+        Control::create_namespace(&pool, &ns2, Some(p2), None).await.unwrap();
+        Control::grant(&pool, p1, &ns1, true, true).await.unwrap();
+        Control::grant(&pool, p2, &ns2, true, true).await.unwrap();
+
+        let spawn_srv = |pool: Pool, store: Arc<BrainStore>, embedder: Arc<Embedder>, extractor: Arc<Extractor>, pg_dsn: String| async move {
+            let (event_tx, _) = tokio::sync::broadcast::channel::<Value>(64);
+            let (wake_tx, _) = tokio::sync::broadcast::channel::<crate::control::WakeStreamEvent>(2048);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let state = AppState {
+                port: 0,
+                pg_dsn,
+                pool,
+                store,
+                embedder,
+                extractor,
+                channel_notify: Arc::new(Notify::new()),
+                event_tx,
+                wake_tx,
+                wake_streams_by_principal: Arc::new(Mutex::new(HashMap::new())),
+                shutdown_rx,
+                warm_proven: Arc::new(AtomicBool::new(true)),
+                embed_configured: Arc::new(AtomicBool::new(true)),
+                setup_reason: Arc::new(Mutex::new(String::new())),
+                ns_cache: Arc::new(Mutex::new(None)),
+                mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+                mcp_semaphore: Arc::new(Semaphore::new(16)),
+                spawner: crate::spawner::HeadlessSpawner::new(),
+                copilot: crate::copilot::CopilotEngine::new(),
+                started_at: Instant::now(),
+            };
+            let app = Router::new()
+                .route("/wake/stream", get(wake_stream_handler))
+                .route("/wake/poll", get(wake_poll_handler))
+                .route("/wake/ack", post(wake_ack_handler))
+                .fallback(any(api_post_handler))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut rx_stop = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx_stop.changed().await;
+                    })
+                    .await;
+            });
+            (format!("http://{}", addr), shutdown_tx, handle)
+        };
+
+        let (base, shutdown_tx, srv_handle) =
+            spawn_srv(pool.clone(), store.clone(), embedder.clone(), extractor.clone(), pg_dsn.clone()).await;
+        let client = reqwest::Client::new();
+
+        // Register sessions:
+        // - agy-m1 on machine M1 (p1, ns1, #payments-sync)
+        // - agy-m2 on machine M2 (p1, ns1, #payments-sync)
+        // - claude-sender on M1 (p1, ns1, #payments-sync)
+        // - p2-agent on M1 (p2, ns2, #payments-sync)
+        let reg = |ns: &str, name: &str, mid: &str, pid: i64| {
+            let p = pool.clone();
+            let ns_s = ns.to_string();
+            let name_s = name.to_string();
+            let mid_s = mid.to_string();
+            async move {
+                Control::session_register(
+                    &p,
+                    &ns_s,
+                    &name_s,
+                    pid,
+                    &SessionOpts {
+                        harness: "antigravity".into(),
+                        machine_id: mid_s,
+                        channels: vec!["#payments-sync".into()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+        reg(&ns1, "agy-m1", "machine-m1", p1).await;
+        reg(&ns1, "agy-m2", "machine-m2", p1).await;
+        reg(&ns1, "claude-sender", "machine-m1", p1).await;
+        reg(&ns2, "p2-agent", "machine-m1", p2).await;
+
+        // Helper to read SSE chunks until predicate or timeout
+        async fn next_wake_event(
+            stream: &mut (impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin),
+            buf: &mut String,
+            timeout_ms: u64,
+        ) -> Option<(String, Option<i64>, String)> {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                if let Some(pos) = buf.find("\n\n") {
+                    let frame = buf[..pos].to_string();
+                    buf.drain(..pos + 2);
+                    let mut ev_name = String::from("message");
+                    let mut ev_id: Option<i64> = None;
+                    let mut data = String::new();
+                    for line in frame.lines() {
+                        if let Some(v) = line.strip_prefix("event:") {
+                            ev_name = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("id:") {
+                            ev_id = v.trim().parse().ok();
+                        } else if let Some(v) = line.strip_prefix("data:") {
+                            data.push_str(v.trim());
+                        }
+                    }
+                    if !data.is_empty() {
+                        return Some((ev_name, ev_id, data));
+                    }
+                    continue;
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return None;
+                }
+                match tokio::time::timeout(rem, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => buf.push_str(&String::from_utf8_lossy(&chunk)),
+                    _ => return None,
+                }
+            }
+        }
+
+        // --- TEST A + TEST I: exact-once delivery on M1, zero cross-machine/cross-principal leaks, ZERO content ---
+        let mut s_m1 = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-m1", base))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        let mut buf_m1 = String::new();
+
+        let mut s_p2 = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1", base))
+            .bearer_auth(&tok2)
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        let mut buf_p2 = String::new();
+
+        let secret_sentinel = "SECRET_PAYLOAD_DO_NOT_LEAK_IN_WAKE_99182";
+        let pub_res = client
+            .post(format!("{}/channel/publish", base))
+            .bearer_auth(&tok1)
+            .json(&json!({
+                "namespace": ns1,
+                "channel": "#payments-sync",
+                "sender_session": "claude-sender",
+                "intent": "review_request",
+                "content": format!("Please review PR #42 ({})", secret_sentinel),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_res.status(), StatusCode::OK);
+
+        // M1 receives exact wake event with zero message content
+        let mut got_a: Option<(i64, Value)> = None;
+        for _ in 0..4 {
+            if let Some((ev, id, data)) = next_wake_event(&mut s_m1, &mut buf_m1, 2000).await {
+                if ev == "wake" {
+                    assert!(
+                        !data.contains(secret_sentinel),
+                        "Test I FAILED: message content leaked into wake SSE event: {data}"
+                    );
+                    let v: Value = serde_json::from_str(&data).unwrap();
+                    got_a = Some((id.unwrap(), v));
+                    break;
+                }
+            }
+        }
+        let (first_ev_id, first_ev_json) = got_a.expect("Test A: M1 must receive wake event");
+        assert_eq!(first_ev_json["session"], "agy-m1");
+        assert_eq!(first_ev_json["namespace"], ns1);
+        assert_eq!(first_ev_json["channel"], "#payments-sync");
+
+        // Also verify direct inbox_send emits a wake event with zero content leakage (Test A + I)
+        let inbox_secret = "INBOX_SECRET_PAYLOAD_77123";
+        let inbox_res = client
+            .post(format!("{}/inbox/send", base))
+            .bearer_auth(&tok1)
+            .json(&json!({
+                "namespace": ns1,
+                "from_session": "claude-sender",
+                "to_session": "agy-m1",
+                "content": format!("Direct handoff {}", inbox_secret),
+                "priority": "urgent",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inbox_res.status(), StatusCode::OK);
+        let mut got_inbox: Option<(i64, Value)> = None;
+        for _ in 0..4 {
+            if let Some((ev, id, data)) = next_wake_event(&mut s_m1, &mut buf_m1, 2000).await {
+                if ev == "wake" {
+                    assert!(
+                        !data.contains(inbox_secret),
+                        "Test I FAILED: inbox content leaked into wake SSE event: {data}"
+                    );
+                    let v: Value = serde_json::from_str(&data).unwrap();
+                    got_inbox = Some((id.unwrap(), v));
+                    break;
+                }
+            }
+        }
+        let (inbox_ev_id, inbox_ev_json) = got_inbox.expect("Test A: M1 must receive direct inbox wake event");
+        assert_eq!(inbox_ev_json["session"], "agy-m1");
+        assert_eq!(inbox_ev_json["channel"], "@agy-m1");
+        assert!(inbox_ev_id > first_ev_id);
+
+        // p2 (different principal & namespace without grant on ns1) MUST receive NO wake event
+        let mut p2_saw_wake = false;
+        if let Some((ev, _, _)) = next_wake_event(&mut s_p2, &mut buf_p2, 400).await {
+            if ev == "wake" {
+                p2_saw_wake = true;
+            }
+        }
+        assert!(!p2_saw_wake, "Test A: different principal without grant must not receive wake");
+
+        // Ack event from wrong principal -> 404 (Test E); Ack from right principal -> 200
+        let bad_ack = client
+            .post(format!("{}/wake/ack", base))
+            .bearer_auth(&tok2)
+            .json(&json!({"event_id": first_ev_id, "outcome": "rang"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ack.status(), StatusCode::NOT_FOUND, "Test E: cross-principal ack must fail");
+
+        let ok_ack = client
+            .post(format!("{}/wake/ack", base))
+            .bearer_auth(&tok1)
+            .json(&json!({"event_id": first_ev_id, "outcome": "rang"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_ack.status(), StatusCode::OK);
+
+        // --- TEST E: spoofed cross-principal session & wrong machine_id rejected with 403; stream cap returns 429 ---
+        let spoof = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-m1", base))
+            .bearer_auth(&tok2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoof.status(), StatusCode::FORBIDDEN, "Test E: cross-principal session must return 403");
+
+        let wrong_machine = client
+            .get(format!("{}/wake/stream?machine_id=machine-m2&session=agy-m1", base))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_machine.status(), StatusCode::NOT_FOUND, "Test E: wrong machine_id for session must return 404");
+
+        // Verify per-principal concurrent stream cap returns 429
+        env::set_var("MEMNOS_WAKE_MAX_STREAMS_PER_PRINCIPAL", "2");
+        let cap_1 = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1", base))
+            .bearer_auth(&tok2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cap_1.status(), StatusCode::OK);
+        // s_p2 is already open on tok2 (count=2 now), so a 3rd stream on tok2 must return 429
+        let cap_over = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1", base))
+            .bearer_auth(&tok2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cap_over.status(), StatusCode::TOO_MANY_REQUESTS, "Test E: exceeding per-principal stream cap must return 429");
+        drop(cap_1);
+        env::set_var("MEMNOS_WAKE_MAX_STREAMS_PER_PRINCIPAL", "250");
+
+        // --- TEST B: drop stream, send 5 messages, reconnect with Last-Event-ID -> exact 5 replayed, 0 duplicates ---
+        drop(s_m1);
+        drop(s_p2);
+        for i in 1..=5 {
+            let r = client
+                .post(format!("{}/channel/publish", base))
+                .bearer_auth(&tok1)
+                .json(&json!({
+                    "namespace": ns1,
+                    "channel": "#payments-sync",
+                    "sender_session": "claude-sender",
+                    "intent": "task",
+                    "content": format!("Offline burst message {}", i),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let mut s_replay = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-m1", base))
+            .bearer_auth(&tok1)
+            .header("Last-Event-ID", inbox_ev_id.to_string())
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        let mut buf_r = String::new();
+        let mut replayed_ids = Vec::new();
+        for _ in 0..8 {
+            if let Some((ev, id, _)) = next_wake_event(&mut s_replay, &mut buf_r, 1500).await {
+                if ev == "wake" {
+                    replayed_ids.push(id.unwrap());
+                    if replayed_ids.len() == 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(replayed_ids.len(), 5, "Test B: all 5 missed wakes must replay, got {:?}", replayed_ids);
+        let uniq: HashSet<i64> = replayed_ids.iter().copied().collect();
+        assert_eq!(uniq.len(), 5, "Test B: zero duplicate event IDs on replay");
+        assert!(replayed_ids.windows(2).all(|w| w[0] < w[1]), "Test B: event IDs must be strictly monotonic");
+        let cursor_after_b = *replayed_ids.last().unwrap();
+
+        // Also verify `/wake/poll` fallback works cleanly
+        let poll_empty = client
+            .get(format!("{}/wake/poll?machine_id=machine-m1&session=agy-m1&cursor={}&timeout=0", base, cursor_after_b))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(poll_empty.status(), StatusCode::OK);
+        let poll_j: Value = poll_empty.json().await.unwrap();
+        assert_eq!(poll_j["events"].as_array().unwrap().len(), 0);
+
+        // --- TEST D: revoking token OR unregistering session closes live SSE stream within heartbeat time (1s) ---
+        let mut s_rev = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-m1&cursor={}", base, cursor_after_b))
+            .bearer_auth(&tok1_rev)
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        let mut buf_rev = String::new();
+        // Revoke tok1_rev in DB
+        {
+            let c = pool.get().await.unwrap();
+            let th = crate::control::hash_token(&tok1_rev);
+            c.execute("UPDATE memnos_control.api_tokens SET revoked = true WHERE token_hash = $1", &[&th])
+                .await
+                .unwrap();
+        }
+        let closed_promptly = tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(chunk) = s_rev.next().await {
+                if chunk.is_err() {
+                    break;
+                }
+                let _ = &mut buf_rev;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(closed_promptly, "Test D: revoked token must close live SSE stream within heartbeat time");
+
+        // Also test unregistering a session closes its scoped live SSE stream within heartbeat time
+        reg(&ns1, "agy-ephemeral", "machine-m1", p1).await;
+        let mut s_eph = client
+            .get(format!("{}/wake/stream?machine_id=machine-m1&session=agy-ephemeral&cursor={}", base, cursor_after_b))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap()
+            .bytes_stream();
+        Control::session_unregister(&pool, &ns1, "agy-ephemeral", p1)
+            .await
+            .unwrap();
+        let eph_closed = tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(chunk) = s_eph.next().await {
+                if chunk.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_ok();
+        assert!(eph_closed, "Test D: unregistered session must close live SSE stream within heartbeat time");
+
+        // --- TEST F: 50 concurrent senders respect max_thread_hops=4 atomically ---
+        env::set_var("MEMNOS_WAKE_MAX_HOPS", "4");
+        reg(&ns1, "agy-conc", "machine-conc", p1).await;
+        Control::channel_subscribe(&pool, &ns1, "agy-conc", p1, &["#conc-hop".into()], false, "", "")
+            .await
+            .unwrap();
+        let mut conc_handles = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let cl = client.clone();
+            let b = base.clone();
+            let t = tok1.clone();
+            let n = ns1.clone();
+            conc_handles.push(tokio::spawn(async move {
+                cl.post(format!("{}/channel/publish", b))
+                    .bearer_auth(&t)
+                    .json(&json!({
+                        "namespace": n,
+                        "channel": "#conc-hop",
+                        "sender_session": "claude-sender",
+                        "intent": "task",
+                        "content": format!("Concurrent ping {}", i),
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }));
+        }
+        for h in conc_handles {
+            assert_eq!(h.await.unwrap(), StatusCode::OK);
+        }
+        let conc_poll: Value = client
+            .get(format!("{}/wake/poll?machine_id=machine-conc&session=agy-conc&cursor=0&timeout=0", base))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let conc_events = conc_poll["events"].as_array().unwrap();
+        assert_eq!(
+            conc_events.len(),
+            4,
+            "Test F: 50 concurrent senders must emit exact max_thread_hops=4 wakes, got {}",
+            conc_events.len()
+        );
+        env::set_var("MEMNOS_WAKE_MAX_HOPS", "100");
+
+        // --- TEST G: 200 concurrent idle streams memory/RSS budget measurement ---
+        let rss_before_mb = current_process_memory_mb().0.unwrap_or(0.0);
+        let mut idle_streams = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let resp = client
+                .get(format!("{}/wake/stream?machine_id=machine-m2&cursor={}", base, cursor_after_b))
+                .bearer_auth(&tok1)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            idle_streams.push(resp);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let rss_after_mb = current_process_memory_mb().0.unwrap_or(rss_before_mb);
+        let delta_mb = (rss_after_mb - rss_before_mb).max(0.0);
+        let kb_per_stream = (delta_mb * 1024.0) / 200.0;
+        println!(
+            "[Test G] 200 concurrent idle /wake/stream connections: RSS before={:.1} MB, after={:.1} MB, delta={:.2} MB ({:.1} KB/stream)",
+            rss_before_mb, rss_after_mb, delta_mb, kb_per_stream
+        );
+        assert!(
+            delta_mb < 64.0,
+            "Test G: 200 idle streams exceeded 64 MB RSS delta ({:.2} MB)",
+            delta_mb
+        );
+        drop(idle_streams);
+
+        // --- TEST C: graceful reload/shutdown mid-stream emits `reconnect` & zero lost wakes after restart ---
+        let _ = shutdown_tx.send(true);
+        let mut saw_reconnect = false;
+        for _ in 0..4 {
+            if let Some((ev, _, _)) = next_wake_event(&mut s_replay, &mut buf_r, 1500).await {
+                if ev == "reconnect" {
+                    saw_reconnect = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_reconnect, "Test C: graceful shutdown must emit SSE reconnect event");
+        drop(s_replay);
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle).await;
+
+        // Boot fresh server instance simulating rolling reload / server restart
+        let (base2, shutdown_tx2, srv_handle2) =
+            spawn_srv(pool.clone(), store.clone(), embedder.clone(), extractor.clone(), pg_dsn.clone()).await;
+        let pub_after = client
+            .post(format!("{}/channel/publish", base2))
+            .bearer_auth(&tok1)
+            .json(&json!({
+                "namespace": ns1,
+                "channel": "#payments-sync",
+                "sender_session": "claude-sender",
+                "intent": "task",
+                "content": "Post-restart wake check",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_after.status(), StatusCode::OK);
+        let after_poll: Value = client
+            .get(format!("{}/wake/poll?machine_id=machine-m1&session=agy-m1&cursor={}&timeout=0", base2, cursor_after_b))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_poll["events"].as_array().unwrap().len(),
+            1,
+            "Test C: zero lost wakes across server reload/restart"
+        );
+
+        let _ = shutdown_tx2.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle2).await;
+
+        // Cleanup scratch rows/schema
+        let c = pool.get().await.unwrap();
+        let _ = c.execute("DELETE FROM memnos_control.wake_events WHERE namespace IN ($1,$2)", &[&ns1, &ns2]).await;
+        let _ = Control::delete_namespace(&pool, &ns1, false).await;
+        let _ = Control::delete_namespace(&pool, &ns2, false).await;
         c.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
     }
 }
