@@ -1724,17 +1724,61 @@ fn send_tmux_doorbell_if_idle(pane: &str, doorbell: &str) -> bool {
         .unwrap_or(false)
 }
 
+struct PendingWakeTarget {
+    ns: String,
+    name: String,
+    harness: String,
+    cwd: String,
+    meta: Value,
+    pid: Option<i64>,
+    msg_ids: Vec<i64>,
+    sender: String,
+    channel: String,
+    thread_key: String,
+    dedupe_key: String,
+    burst_key: String,
+}
+
+fn format_wake_doorbell(ids: &[i64], name: &str, ns: &str) -> String {
+    if ids.len() <= 1 {
+        let lead = ids.first().copied().unwrap_or(0);
+        format!(
+            "New Memnos message (#{}) for @{} in {} — poll and process via memnos MCP.",
+            lead, name, ns
+        )
+    } else {
+        let shown: Vec<String> = ids.iter().take(6).map(|id| format!("#{}", id)).collect();
+        let extra = if ids.len() > 6 {
+            format!(" +{} more", ids.len() - 6)
+        } else {
+            String::new()
+        };
+        format!(
+            "New Memnos messages ({}{}) for @{} in {} — poll and process via memnos MCP.",
+            shown.join(", "),
+            extra,
+            name,
+            ns
+        )
+    }
+}
+
 async fn run_wake_sweep(
     pool: &deadpool_postgres::Pool,
     backend: &str,
     ns_filter: Option<&str>,
     local_mid: &str,
     cooldowns: &mut std::collections::HashMap<String, std::time::Instant>,
+    pending_bursts: &mut std::collections::HashMap<String, (std::time::Instant, std::time::Instant, String)>,
 ) {
     if backend == "noop" {
         return;
     }
+    let policy = memnos_core::control::WakePolicy::from_env();
+    let debounce = Duration::from_secs(policy.debounce_secs);
+    let max_debounce_wait = Duration::from_secs((policy.debounce_secs.saturating_mul(3)).max(15));
     cooldowns.retain(|_, ts| ts.elapsed() < Duration::from_secs(300));
+    pending_bursts.retain(|_, (_, last, _)| last.elapsed() < Duration::from_secs(300));
 
     let Ok(client) = pool.get().await else {
         return;
@@ -1786,8 +1830,8 @@ async fn run_wake_sweep(
         }
     }
 
-    let mut pending_targets: Vec<(String, String, String, String, Value, Option<i64>, i64, String)> =
-        Vec::new();
+    let now_scan = std::time::Instant::now();
+    let mut pending_targets: Vec<PendingWakeTarget> = Vec::new();
     for r in rows {
         let ns: String = r.try_get("namespace").unwrap_or_default();
         let name: String = r.try_get("name").unwrap_or_default();
@@ -1807,7 +1851,10 @@ async fn run_wake_sweep(
             }
         }
 
-        let mut max_msg_id: i64 = 0;
+        let mut chan_ids: Vec<i64> = Vec::new();
+        let mut lead_sender = String::new();
+        let mut lead_channel = String::new();
+        let mut lead_tk = String::new();
         if let Ok(polled) =
             Control::channel_poll(pool, &ns, &name, principal_id, None, true, 15).await
         {
@@ -1817,17 +1864,32 @@ async fn run_wake_sweep(
                         .get("sender_session")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if sender != name {
-                        let id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                        if id > max_msg_id {
-                            max_msg_id = id;
-                        }
+                    if sender == name {
+                        continue;
+                    }
+                    let intent = m.get("intent").and_then(|v| v.as_str()).unwrap_or("");
+                    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let mmeta = m.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                    if !memnos_core::control::is_actionable_wake_intent(intent)
+                        || memnos_core::control::is_wake_suppressed(&mmeta, content)
+                    {
+                        continue;
+                    }
+                    let id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if id > 0 {
+                        chan_ids.push(id);
+                        lead_sender = sender.to_string();
+                        lead_channel = m
+                            .get("channel")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                     }
                 }
             }
         }
 
-        let mut max_inb_id: i64 = 0;
+        let mut inb_ids: Vec<i64> = Vec::new();
         if let Ok(inb) = Control::inbox_list(
             pool,
             &ns,
@@ -1847,25 +1909,148 @@ async fn run_wake_sweep(
                         .get("from_session")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if sender != name {
-                        let id = it.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                        if id > max_inb_id {
-                            max_inb_id = id;
-                        }
+                    if sender == name {
+                        continue;
+                    }
+                    let intent = it.get("intent").and_then(|v| v.as_str()).unwrap_or("task");
+                    let content = it.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let imeta = it.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                    if !memnos_core::control::is_actionable_wake_intent(intent)
+                        || memnos_core::control::is_wake_suppressed(&imeta, content)
+                    {
+                        continue;
+                    }
+                    let id = it.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if id > 0 {
+                        inb_ids.push(id);
+                        lead_sender = sender.to_string();
+                        lead_tk = it
+                            .get("thread_key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                     }
                 }
             }
         }
 
-        if max_msg_id == 0 && max_inb_id == 0 {
+        let burst_key = format!("{}::{}", ns, name);
+        if chan_ids.is_empty() && inb_ids.is_empty() {
+            pending_bursts.remove(&burst_key);
             continue;
         }
-        let lead_id = if max_inb_id > 0 { max_inb_id } else { max_msg_id };
+        chan_ids.sort_unstable();
+        chan_ids.dedup();
+        inb_ids.sort_unstable();
+        inb_ids.dedup();
+        let max_msg_id = chan_ids.last().copied().unwrap_or(0);
+        let max_inb_id = inb_ids.last().copied().unwrap_or(0);
         let dedupe_key = format!("{}::{}::m{}:i{}", ns, name, max_msg_id, max_inb_id);
         if cooldowns.contains_key(&dedupe_key) {
             continue;
         }
-        pending_targets.push((ns, name, harness, cwd, meta, pid, lead_id, dedupe_key));
+
+        // Burst batching / debounce: let rapid multi-message bursts settle into ONE doorbell
+        if !debounce.is_zero() {
+            let entry = pending_bursts
+                .entry(burst_key.clone())
+                .or_insert_with(|| (now_scan, now_scan, dedupe_key.clone()));
+            if entry.2 != dedupe_key {
+                entry.1 = now_scan;
+                entry.2 = dedupe_key.clone();
+            }
+            if entry.1.elapsed() < debounce && entry.0.elapsed() < max_debounce_wait {
+                continue;
+            }
+        }
+
+        let mut all_ids = inb_ids;
+        all_ids.extend(chan_ids);
+        let thread_key = memnos_core::control::wake_thread_key(
+            &lead_channel,
+            &lead_sender,
+            &name,
+            &lead_tk,
+        );
+
+        // Atomically reserve a wake budget slot (daily budget, cooldown/hourly cap, hop cap).
+        // Fails closed and logs on any DB error so limits can never be bypassed under races.
+        match Control::try_reserve_wake_event(
+            pool,
+            &ns,
+            &name,
+            &lead_sender,
+            &thread_key,
+            &lead_channel,
+            &all_ids,
+            "daemon",
+            &policy,
+        )
+        .await
+        {
+            Ok((memnos_core::control::WakeDecision::Fire, _event_id)) => {}
+            Ok((memnos_core::control::WakeDecision::Suppress { reason, .. }, _event_id)) => {
+                println!("[memnos-wake] suppressed wake for @{} in {}: {}", name, ns, reason);
+                cooldowns.insert(dedupe_key, now_scan);
+                pending_bursts.remove(&burst_key);
+                continue;
+            }
+            Ok((
+                memnos_core::control::WakeDecision::PauseThread {
+                    thread_key: ptk,
+                    hops,
+                    should_notify_owner,
+                },
+                _event_id,
+            )) => {
+                println!("[memnos-wake] paused thread {} for @{} in {}", ptk, name, ns);
+                if should_notify_owner && !lead_channel.is_empty() && principal_id > 0 {
+                    let notice = memnos_core::control::PublishOpts {
+                        intent: "status".to_string(),
+                        metadata: json!({ "no_wake": true, "wake_pause": true, "thread_key": ptk }),
+                        ..Default::default()
+                    };
+                    let _ = Control::channel_publish(
+                        pool,
+                        &ns,
+                        &lead_channel,
+                        &name,
+                        principal_id,
+                        &format!(
+                            "[memnos] Paused automatic agent-to-agent wakes on this thread after {} hops in {}m (no reply needed — owner input requested before continuing).",
+                            hops, policy.thread_window_mins
+                        ),
+                        &notice,
+                    )
+                    .await;
+                }
+                cooldowns.insert(dedupe_key, now_scan);
+                pending_bursts.remove(&burst_key);
+                continue;
+            }
+            Err(e) => {
+                eprintln!(
+                    "[memnos-wake] atomic wake reserve failed closed for @{} in {}: {:?}",
+                    name, ns, e
+                );
+                continue;
+            }
+        }
+
+        pending_targets.push(PendingWakeTarget {
+            ns,
+            name,
+            harness,
+            cwd,
+            meta,
+            pid,
+            msg_ids: all_ids,
+            sender: lead_sender,
+            channel: lead_channel,
+            thread_key,
+            dedupe_key,
+            burst_key,
+        });
     }
 
     if pending_targets.is_empty() {
@@ -1874,21 +2059,21 @@ async fn run_wake_sweep(
 
     let backend_owned = backend.to_string();
     let delivered = tokio::task::spawn_blocking(move || {
-        let mut fired: Vec<String> = Vec::new();
+        let mut fired: Vec<PendingWakeTarget> = Vec::new();
         if backend_owned == "orca" {
             let Some(orca_bin) = find_orca_bin() else {
                 return fired;
             };
             let terms = fetch_orca_terminals(&orca_bin);
-            for (ns, name, harness, cwd, meta, pid, lead_id, key) in pending_targets {
-                let cwd_cnt = cwd_counts.get(&cwd).copied().unwrap_or(0);
+            for t in pending_targets {
+                let cwd_cnt = cwd_counts.get(&t.cwd).copied().unwrap_or(0);
                 if let Some(term) = match_orca_handle(
                     &terms,
-                    &name,
-                    &harness,
-                    &cwd,
-                    &meta,
-                    pid,
+                    &t.name,
+                    &t.harness,
+                    &t.cwd,
+                    &t.meta,
+                    t.pid,
                     &claimed_handles,
                     &claimed_panes,
                     cwd_cnt,
@@ -1899,34 +2084,28 @@ async fn run_wake_sweep(
                             .or_else(|| term.get("id"))
                             .and_then(|v| v.as_str())
                         {
-                            let doorbell = format!(
-                                "New Memnos message (#{}) for @{} in {} — poll and process via memnos MCP.",
-                                lead_id, name, ns
-                            );
+                            let doorbell = format_wake_doorbell(&t.msg_ids, &t.name, &t.ns);
                             if send_orca_doorbell(&orca_bin, handle, &doorbell) {
                                 println!(
-                                    "[memnos-wake] rang Orca doorbell ({}) for @{} in {} (#{})",
-                                    handle, name, ns, lead_id
+                                    "[memnos-wake] rang Orca doorbell ({}) for @{} in {} ({:?})",
+                                    handle, t.name, t.ns, t.msg_ids
                                 );
-                                fired.push(key);
+                                fired.push(t);
                             }
                         }
                     }
                 }
             }
         } else if backend_owned == "tmux" {
-            for (ns, name, _, _, meta, _, lead_id, key) in pending_targets {
-                if let Some(pane) = meta.get("tmux_pane").and_then(|v| v.as_str()) {
-                    let doorbell = format!(
-                        "New Memnos message (#{}) for @{} in {} — poll and process via memnos MCP.",
-                        lead_id, name, ns
-                    );
+            for t in pending_targets {
+                if let Some(pane) = t.meta.get("tmux_pane").and_then(|v| v.as_str()) {
+                    let doorbell = format_wake_doorbell(&t.msg_ids, &t.name, &t.ns);
                     if send_tmux_doorbell_if_idle(pane, &doorbell) {
                         println!(
-                            "[memnos-wake] rang tmux doorbell ({}) for @{} in {} (#{})",
-                            pane, name, ns, lead_id
+                            "[memnos-wake] rang tmux doorbell ({}) for @{} in {} ({:?})",
+                            pane, t.name, t.ns, t.msg_ids
                         );
-                        fired.push(key);
+                        fired.push(t);
                     }
                 }
             }
@@ -1937,8 +2116,9 @@ async fn run_wake_sweep(
     .unwrap_or_default();
 
     let now = std::time::Instant::now();
-    for k in delivered {
-        cooldowns.insert(k, now);
+    for t in delivered {
+        cooldowns.insert(t.dedupe_key, now);
+        pending_bursts.remove(&t.burst_key);
     }
 }
 
@@ -3148,6 +3328,10 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             memnos_core::db::spawn_channel_listener(pg_dsn, notify.clone());
             let mut cooldowns: std::collections::HashMap<String, std::time::Instant> =
                 std::collections::HashMap::new();
+            let mut pending_bursts: std::collections::HashMap<
+                String,
+                (std::time::Instant, std::time::Instant, String),
+            > = std::collections::HashMap::new();
             let local_mid = machine_id();
 
             loop {
@@ -3157,19 +3341,21 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                     namespace.as_deref(),
                     &local_mid,
                     &mut cooldowns,
+                    &mut pending_bursts,
                 )
                 .await;
 
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                let wait_secs = if pending_bursts.is_empty() { 5 } else { 1 };
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break Ok(()),
                     _ = notified => {
                         // Brief settle delay so sender finishes publishing companion inbox/channel items
                         tokio::time::sleep(Duration::from_millis(800)).await;
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
                 }
             }
         }
@@ -5109,10 +5295,21 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
         Commands::Stats => {
             let pool = build_pool(&dsn(&cfg), 4)?;
             Control::init(&pool).await.map_err(|e| e.to_string())?;
-            let stats = Control::stats(&pool, 24)
+            let ops = Control::stats(&pool, 24)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&stats).unwrap());
+            let wakes = Control::wake_stats(&pool, 24)
+                .await
+                .unwrap_or_else(|_| json!({}));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "window_hours": 24,
+                    "ops": ops,
+                    "wakes": wakes,
+                }))
+                .unwrap()
+            );
             Ok(())
         }
         Commands::Health {

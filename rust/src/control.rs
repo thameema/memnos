@@ -564,6 +564,23 @@ CREATE TABLE IF NOT EXISTS memnos_control.agent_inbox (
 );
 CREATE INDEX IF NOT EXISTS agent_inbox_ns_to_status_idx
     ON memnos_control.agent_inbox(namespace, to_session, status, id);
+CREATE TABLE IF NOT EXISTS memnos_control.wake_events (
+    id             BIGSERIAL PRIMARY KEY,
+    ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    namespace      TEXT NOT NULL,
+    target_session TEXT NOT NULL,
+    sender_session TEXT NOT NULL DEFAULT '',
+    thread_key     TEXT NOT NULL DEFAULT '',
+    channel        TEXT NOT NULL DEFAULT '',
+    message_ids    BIGINT[] NOT NULL DEFAULT '{}',
+    source         TEXT NOT NULL DEFAULT 'daemon',
+    outcome        TEXT NOT NULL,
+    reason         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS wake_events_target_ts_idx
+    ON memnos_control.wake_events(namespace, target_session, outcome, ts DESC);
+CREATE INDEX IF NOT EXISTS wake_events_thread_ts_idx
+    ON memnos_control.wake_events(namespace, thread_key, outcome, ts DESC);
 CREATE TABLE IF NOT EXISTS memnos_control.channel_subscriptions(
     id             bigserial PRIMARY KEY,
     namespace      text NOT NULL,
@@ -2099,6 +2116,314 @@ impl Control {
             )
             .await?;
         Ok(rows_json(&rows))
+    }
+
+    /// Derive a deterministic 64-bit advisory lock key scoped to `(kind, namespace, scope)` so
+    /// concurrent wake checks serialize per `(namespace, target_session)` and `(namespace, thread_key)`
+    /// without ever taking a global lock.
+    fn wake_lock_key(kind: &str, namespace: &str, scope: &str) -> i64 {
+        let mut h = Sha256::new();
+        h.update(b"memnos_wake_lock_v1:");
+        h.update(kind.as_bytes());
+        h.update(b":");
+        h.update(namespace.as_bytes());
+        h.update(b":");
+        h.update(scope.as_bytes());
+        let d = h.finalize();
+        i64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+    }
+
+    async fn eval_wake_budget_on(
+        c: &impl deadpool_postgres::GenericClient,
+        namespace: &str,
+        target_session: &str,
+        thread_key: &str,
+        policy: &WakePolicy,
+    ) -> CResult<WakeDecision> {
+        // 1. Per-session daily wake budget (0 = unlimited)
+        if policy.daily_budget > 0 {
+            let daily_cnt: i64 = c
+                .query_one(
+                    "SELECT count(*)::bigint FROM memnos_control.wake_events
+                     WHERE namespace=$1 AND target_session=$2 AND outcome='fired'
+                       AND ts > now() - interval '24 hours'",
+                    params![namespace, target_session],
+                )
+                .await?
+                .get(0);
+            if daily_cnt >= policy.daily_budget as i64 {
+                return Ok(WakeDecision::Suppress {
+                    outcome: "suppressed_daily_budget".to_string(),
+                    reason: format!(
+                        "daily wake budget reached ({}/{}) for @{}",
+                        daily_cnt, policy.daily_budget, target_session
+                    ),
+                });
+            }
+        }
+
+        // 2. Per-session cooldown + hourly rate limit
+        if policy.cooldown_secs > 0 {
+            let cooldown_f = policy.cooldown_secs as f64;
+            let recent_cnt: i64 = c
+                .query_one(
+                    "SELECT count(*)::bigint FROM memnos_control.wake_events
+                     WHERE namespace=$1 AND target_session=$2 AND outcome='fired'
+                       AND ts > now() - ($3::float8 * interval '1 second')",
+                    params![namespace, target_session, cooldown_f],
+                )
+                .await?
+                .get(0);
+            if recent_cnt > 0 {
+                return Ok(WakeDecision::Suppress {
+                    outcome: "suppressed_rate_limit".to_string(),
+                    reason: format!(
+                        "per-session wake cooldown ({}s) active for @{}",
+                        policy.cooldown_secs, target_session
+                    ),
+                });
+            }
+        }
+        if policy.hourly_cap > 0 {
+            let hourly_cnt: i64 = c
+                .query_one(
+                    "SELECT count(*)::bigint FROM memnos_control.wake_events
+                     WHERE namespace=$1 AND target_session=$2 AND outcome='fired'
+                       AND ts > now() - interval '1 hour'",
+                    params![namespace, target_session],
+                )
+                .await?
+                .get(0);
+            if hourly_cnt >= policy.hourly_cap as i64 {
+                return Ok(WakeDecision::Suppress {
+                    outcome: "suppressed_rate_limit".to_string(),
+                    reason: format!(
+                        "hourly wake cap reached ({}/{}) for @{}",
+                        hourly_cnt, policy.hourly_cap, target_session
+                    ),
+                });
+            }
+        }
+
+        // 3. Per-thread agent-to-agent hop limit (within rolling window)
+        if policy.max_thread_hops > 0 && !thread_key.trim().is_empty() {
+            let win_mins = policy.thread_window_mins.max(1) as f64;
+            let hops: i64 = c
+                .query_one(
+                    "SELECT count(*)::bigint FROM memnos_control.wake_events
+                     WHERE namespace=$1 AND thread_key=$2 AND outcome='fired'
+                       AND ts > now() - ($3::float8 * interval '1 minute')",
+                    params![namespace, thread_key, win_mins],
+                )
+                .await?
+                .get(0);
+            if hops >= policy.max_thread_hops as i64 {
+                let already_paused: i64 = c
+                    .query_one(
+                        "SELECT count(*)::bigint FROM memnos_control.wake_events
+                         WHERE namespace=$1 AND thread_key=$2 AND outcome='suppressed_hop_limit'
+                           AND ts > now() - ($3::float8 * interval '1 minute')",
+                        params![namespace, thread_key, win_mins],
+                    )
+                    .await?
+                    .get(0);
+                return Ok(WakeDecision::PauseThread {
+                    thread_key: thread_key.to_string(),
+                    hops: hops as usize,
+                    should_notify_owner: already_paused == 0,
+                });
+            }
+        }
+
+        Ok(WakeDecision::Fire)
+    }
+
+    /// Atomically check wake policy limits AND insert the `wake_events` row in ONE transaction
+    /// guarded by sorted `pg_advisory_xact_lock` keys scoped to `(namespace, target_session)` and
+    /// `(namespace, thread_key)`. Prevents concurrent `wake-daemon` and `Stop` hook races from
+    /// double-waking or exceeding cooldown/hop/daily caps. Fails closed on any DB error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_reserve_wake_event(
+        pool: &Pool,
+        namespace: &str,
+        target_session: &str,
+        sender_session: &str,
+        thread_key: &str,
+        channel: &str,
+        message_ids: &[i64],
+        source: &str,
+        policy: &WakePolicy,
+    ) -> CResult<(WakeDecision, i64)> {
+        let mut locks = vec![Self::wake_lock_key("sess", namespace, target_session)];
+        if !thread_key.trim().is_empty() {
+            locks.push(Self::wake_lock_key("thread", namespace, thread_key));
+        }
+        locks.sort_unstable();
+        locks.dedup();
+        let ids_vec: Vec<i64> = message_ids.to_vec();
+
+        let mut c = conn(pool).await?;
+        let tx = c.transaction().await?;
+        for lk in &locks {
+            tx.execute("SELECT pg_advisory_xact_lock($1)", params![lk])
+                .await?;
+        }
+        let decision =
+            Self::eval_wake_budget_on(&tx, namespace, target_session, thread_key, policy).await?;
+        let (outcome, reason) = match &decision {
+            WakeDecision::Fire => ("fired".to_string(), String::new()),
+            WakeDecision::Suppress { outcome, reason } => (outcome.clone(), reason.clone()),
+            WakeDecision::PauseThread {
+                thread_key: ptk,
+                hops,
+                ..
+            } => (
+                "suppressed_hop_limit".to_string(),
+                format!(
+                    "thread {} reached {} agent-to-agent wake hops in {}m; paused for owner review",
+                    ptk, hops, policy.thread_window_mins
+                ),
+            ),
+        };
+        let row = tx
+            .query_one(
+                "INSERT INTO memnos_control.wake_events(
+                    namespace, target_session, sender_session, thread_key, channel,
+                    message_ids, source, outcome, reason
+                 ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                 RETURNING id",
+                params![
+                    namespace,
+                    target_session,
+                    sender_session,
+                    thread_key,
+                    channel,
+                    ids_vec,
+                    source,
+                    outcome,
+                    reason
+                ],
+            )
+            .await?;
+        let event_id: i64 = row.get(0);
+        tx.commit().await?;
+        Ok((decision, event_id))
+    }
+
+    /// Read-only budget check (use `try_reserve_wake_event` on live wake paths so check+insert
+    /// are atomic under concurrency).
+    pub async fn check_wake_budget(
+        pool: &Pool,
+        namespace: &str,
+        target_session: &str,
+        thread_key: &str,
+        policy: &WakePolicy,
+    ) -> CResult<WakeDecision> {
+        let c = conn(pool).await?;
+        Self::eval_wake_budget_on(&c, namespace, target_session, thread_key, policy).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_wake_event(
+        pool: &Pool,
+        namespace: &str,
+        target_session: &str,
+        sender_session: &str,
+        thread_key: &str,
+        channel: &str,
+        message_ids: &[i64],
+        source: &str,
+        outcome: &str,
+        reason: &str,
+    ) -> CResult<()> {
+        let c = conn(pool).await?;
+        let ids_vec: Vec<i64> = message_ids.to_vec();
+        c.execute(
+            "INSERT INTO memnos_control.wake_events(
+                namespace, target_session, sender_session, thread_key, channel,
+                message_ids, source, outcome, reason
+             ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            params![
+                namespace,
+                target_session,
+                sender_session,
+                thread_key,
+                channel,
+                ids_vec,
+                source,
+                outcome,
+                reason
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Wake telemetry for `memnos stats` and `/admin/api/stats`: fired/suppressed counts,
+    /// paused threads, per-session breakdown, and active policy limits.
+    pub async fn wake_stats(pool: &Pool, hours: i32) -> CResult<Value> {
+        let c = conn(pool).await?;
+        let by_outcome = c
+            .query(
+                "SELECT outcome, count(*)::bigint AS count
+                 FROM memnos_control.wake_events
+                 WHERE ts > now() - ($1::int * interval '1 hour')
+                 GROUP BY outcome ORDER BY count DESC",
+                params![hours],
+            )
+            .await?;
+        let mut fired: i64 = 0;
+        let mut suppressed_total: i64 = 0;
+        let mut outcomes = serde_json::Map::new();
+        for r in &by_outcome {
+            let k: String = r.get("outcome");
+            let n: i64 = r.get("count");
+            if k == "fired" {
+                fired = n;
+            } else {
+                suppressed_total += n;
+            }
+            outcomes.insert(k, json!(n));
+        }
+        let by_session = c
+            .query(
+                "SELECT namespace, target_session,
+                        count(*) FILTER (WHERE outcome='fired')::bigint AS fired,
+                        count(*) FILTER (WHERE outcome <> 'fired')::bigint AS suppressed
+                 FROM memnos_control.wake_events
+                 WHERE ts > now() - ($1::int * interval '1 hour')
+                 GROUP BY namespace, target_session
+                 ORDER BY fired DESC, suppressed DESC LIMIT 20",
+                params![hours],
+            )
+            .await?;
+        let paused_threads: i64 = c
+            .query_one(
+                "SELECT count(DISTINCT (namespace, thread_key))::bigint
+                 FROM memnos_control.wake_events
+                 WHERE outcome='suppressed_hop_limit'
+                   AND ts > now() - ($1::int * interval '1 hour')",
+                params![hours],
+            )
+            .await?
+            .get(0);
+        let pol = WakePolicy::from_env();
+        Ok(json!({
+            "window_hours": hours,
+            "fired": fired,
+            "suppressed": suppressed_total,
+            "paused_threads": paused_threads,
+            "by_outcome": Value::Object(outcomes),
+            "by_session": rows_json(&by_session),
+            "policy": {
+                "max_thread_hops": pol.max_thread_hops,
+                "thread_window_mins": pol.thread_window_mins,
+                "cooldown_secs": pol.cooldown_secs,
+                "hourly_cap": pol.hourly_cap,
+                "daily_budget": pol.daily_budget,
+                "debounce_secs": pol.debounce_secs,
+            }
+        }))
     }
 
     pub async fn recent_errors(pool: &Pool, hours: i32, limit: i64) -> CResult<Vec<Value>> {
@@ -7676,6 +8001,119 @@ impl Control {
 }
 
 // ================================================================ tests (pure logic; DB paths need a live Postgres)
+/// Configurable guardrails for agent-to-agent wakes (`wake-daemon` and Stop-hook continuation).
+#[derive(Clone, Debug)]
+pub struct WakePolicy {
+    pub max_thread_hops: usize,
+    pub thread_window_mins: i64,
+    pub cooldown_secs: i64,
+    pub hourly_cap: usize,
+    pub daily_budget: usize,
+    pub debounce_secs: u64,
+}
+
+impl Default for WakePolicy {
+    fn default() -> Self {
+        Self {
+            max_thread_hops: 4,
+            thread_window_mins: 30,
+            cooldown_secs: 30,
+            hourly_cap: 10,
+            daily_budget: 30,
+            debounce_secs: 5,
+        }
+    }
+}
+
+impl WakePolicy {
+    pub fn from_env() -> Self {
+        let def = Self::default();
+        let env_usize = |k: &str, d: usize| -> usize {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(d)
+        };
+        let env_i64 = |k: &str, d: i64| -> i64 {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(d)
+        };
+        Self {
+            max_thread_hops: env_usize("MEMNOS_WAKE_MAX_HOPS", def.max_thread_hops),
+            thread_window_mins: env_i64("MEMNOS_WAKE_THREAD_WINDOW_MINS", def.thread_window_mins).max(1),
+            cooldown_secs: env_i64("MEMNOS_WAKE_COOLDOWN_SECS", def.cooldown_secs).max(0),
+            hourly_cap: env_usize("MEMNOS_WAKE_HOURLY_CAP", def.hourly_cap),
+            daily_budget: env_usize("MEMNOS_DAILY_WAKE_BUDGET", def.daily_budget),
+            debounce_secs: env_usize("MEMNOS_WAKE_DEBOUNCE_SECS", def.debounce_secs as usize) as u64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeDecision {
+    Fire,
+    Suppress {
+        outcome: String,
+        reason: String,
+    },
+    PauseThread {
+        thread_key: String,
+        hops: usize,
+        should_notify_owner: bool,
+    },
+}
+
+/// Only actionable intents may wake an idle peer agent. Non-actionable intents (`ack`, `done`,
+/// `status`, `answer`, `info`, `message`) remain readable via normal poll/inbox without burning a
+/// full context wake turn.
+pub fn is_actionable_wake_intent(intent: &str) -> bool {
+    matches!(
+        intent.trim().to_ascii_lowercase().as_str(),
+        "task" | "review_request" | "question" | "critique" | "handoff"
+    )
+}
+
+/// Suppress a wake when the sender explicitly opted out (`metadata.no_wake` /
+/// `metadata.no_reply_needed`) or wrote an explicit closing phrase in the message body.
+pub fn is_wake_suppressed(metadata: &Value, content: &str) -> bool {
+    if metadata.get("no_wake").and_then(|v| v.as_bool()) == Some(true)
+        || metadata.get("no_reply_needed").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return true;
+    }
+    let low = content.to_ascii_lowercase();
+    low.contains("no reply needed")
+        || low.contains("no response needed")
+        || low.contains("no action needed")
+        || low.contains("no ack needed")
+        || low.contains("no acknowledgement needed")
+        || low.contains("no acknowledgment needed")
+}
+
+/// Canonical bidirectional thread key so alternating agent-to-agent replies (A -> B -> A -> B)
+/// share ONE hop counter regardless of whether `reply_to` changes on each hop.
+pub fn wake_thread_key(
+    channel: &str,
+    sender: &str,
+    target: &str,
+    explicit_thread_key: &str,
+) -> String {
+    let etk = explicit_thread_key.trim();
+    if !etk.is_empty() {
+        return format!("tk:{}", etk);
+    }
+    let mut a = sender.trim().trim_start_matches('@').to_ascii_lowercase();
+    let mut b = target.trim().trim_start_matches('@').to_ascii_lowercase();
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let ch = channel.trim().to_ascii_lowercase();
+    let scope = if ch.is_empty() { "dm" } else { ch.as_str() };
+    format!("pair:{}:{}<->{}", scope, a, b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8697,5 +9135,195 @@ mod tests {
         assert_eq!(agy["metadata"]["orca_terminal_id"], "term_agy_1");
 
         Control::delete_namespace(&pool, &ns, false).await.unwrap();
+    }
+
+    #[test]
+    fn wake_policy_intent_suppression_and_thread_key() {
+        for ok_intent in ["task", "review_request", "question", "critique", "handoff", "TASK"] {
+            assert!(is_actionable_wake_intent(ok_intent), "{ok_intent} should wake");
+        }
+        for quiet in ["ack", "done", "status", "answer", "info", "message", ""] {
+            assert!(!is_actionable_wake_intent(quiet), "{quiet} must NOT wake");
+        }
+        assert!(is_wake_suppressed(&json!({"no_wake": true}), "please check"));
+        assert!(is_wake_suppressed(&json!({"no_reply_needed": true}), "please check"));
+        assert!(is_wake_suppressed(&json!({}), "All green. No reply needed."));
+        assert!(is_wake_suppressed(&json!({}), "FYI only — no action needed."));
+        assert!(!is_wake_suppressed(&json!({}), "Please review PR #251."));
+
+        // Bidirectional pair key must match in both directions of an A<->B ping-pong
+        let k1 = wake_thread_key("#payments-sync", "agy-webapp", "claude-webapp", "");
+        let k2 = wake_thread_key("#payments-sync", "claude-webapp", "agy-webapp", "");
+        assert_eq!(k1, k2);
+        assert_eq!(
+            wake_thread_key("#payments-sync", "agy-webapp", "claude-webapp", "pr-99"),
+            "tk:pr-99"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_wake_budget_hop_limit_and_stats() {
+        let dsn = std::env::var("MEMNOS_TEST_DSN").expect("MEMNOS_TEST_DSN required");
+        let pool = crate::db::build_pool(&dsn, 4).unwrap();
+        Control::init(&pool).await.unwrap();
+        let ns = format!("proj:wake-test-{}", std::process::id());
+        let tk = wake_thread_key("#payments-sync", "agy-webapp", "claude-webapp", "");
+
+        // 1. Hop limit: 4 hops allowed, 5th pauses thread with should_notify_owner=true ONCE, 6th=false
+        let hop_pol = WakePolicy {
+            max_thread_hops: 4,
+            thread_window_mins: 30,
+            cooldown_secs: 0,
+            hourly_cap: 100,
+            daily_budget: 100,
+            debounce_secs: 0,
+        };
+        for i in 1..=4 {
+            let d = Control::check_wake_budget(&pool, &ns, "claude-webapp", &tk, &hop_pol)
+                .await
+                .unwrap();
+            assert_eq!(d, WakeDecision::Fire, "hop {i} must fire");
+            Control::record_wake_event(
+                &pool, &ns, "claude-webapp", "agy-webapp", &tk, "#payments-sync", &[i], "daemon", "fired", "",
+            )
+            .await
+            .unwrap();
+        }
+        let d5 = Control::check_wake_budget(&pool, &ns, "claude-webapp", &tk, &hop_pol)
+            .await
+            .unwrap();
+        assert_eq!(
+            d5,
+            WakeDecision::PauseThread {
+                thread_key: tk.clone(),
+                hops: 4,
+                should_notify_owner: true
+            }
+        );
+        Control::record_wake_event(
+            &pool, &ns, "claude-webapp", "agy-webapp", &tk, "#payments-sync", &[5], "daemon",
+            "suppressed_hop_limit", "hop limit reached",
+        )
+        .await
+        .unwrap();
+        let d6 = Control::check_wake_budget(&pool, &ns, "claude-webapp", &tk, &hop_pol)
+            .await
+            .unwrap();
+        assert_eq!(
+            d6,
+            WakeDecision::PauseThread {
+                thread_key: tk.clone(),
+                hops: 4,
+                should_notify_owner: false
+            },
+            "second pause hit must not spam owner notification again"
+        );
+
+        // 2. Daily budget enforcement on a separate thread
+        let daily_pol = WakePolicy {
+            max_thread_hops: 100,
+            thread_window_mins: 30,
+            cooldown_secs: 0,
+            hourly_cap: 100,
+            daily_budget: 4,
+            debounce_secs: 0,
+        };
+        let d_daily = Control::check_wake_budget(&pool, &ns, "claude-webapp", "tk:other", &daily_pol)
+            .await
+            .unwrap();
+        assert!(
+            matches!(d_daily, WakeDecision::Suppress { ref outcome, .. } if outcome == "suppressed_daily_budget"),
+            "expected daily budget suppression, got {d_daily:?}"
+        );
+
+        // 3. Cooldown enforcement
+        let cd_pol = WakePolicy {
+            max_thread_hops: 100,
+            thread_window_mins: 30,
+            cooldown_secs: 60,
+            hourly_cap: 100,
+            daily_budget: 100,
+            debounce_secs: 0,
+        };
+        let d_cd = Control::check_wake_budget(&pool, &ns, "claude-webapp", "tk:other", &cd_pol)
+            .await
+            .unwrap();
+        assert!(
+            matches!(d_cd, WakeDecision::Suppress { ref outcome, .. } if outcome == "suppressed_rate_limit"),
+            "expected cooldown suppression, got {d_cd:?}"
+        );
+
+        // 4. wake_stats surfaces fired, suppressed, and paused_threads
+        let st = Control::wake_stats(&pool, 24).await.unwrap();
+        assert!(st["fired"].as_i64().unwrap_or(0) >= 4);
+        assert!(st["suppressed"].as_i64().unwrap_or(0) >= 1);
+        assert!(st["paused_threads"].as_i64().unwrap_or(0) >= 1);
+
+        // 5. Atomic concurrency test: 50 concurrent senders racing on try_reserve_wake_event
+        //    must NEVER exceed hop cap (4) or produce double wakes.
+        let conc_tk = "ch:#payments-sync:conc";
+        let conc_pol = WakePolicy {
+            max_thread_hops: 4,
+            thread_window_mins: 30,
+            cooldown_secs: 0,
+            hourly_cap: 100,
+            daily_budget: 100,
+            debounce_secs: 0,
+        };
+        let mut handles = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let p = pool.clone();
+            let ns_c = ns.clone();
+            let pol_c = conc_pol.clone();
+            handles.push(tokio::spawn(async move {
+                Control::try_reserve_wake_event(
+                    &p,
+                    &ns_c,
+                    "agy-concurrent",
+                    &format!("sender-{}", i),
+                    conc_tk,
+                    "#payments-sync",
+                    &[1000 + i as i64],
+                    "test_concurrent",
+                    &pol_c,
+                )
+                .await
+            }));
+        }
+        let mut fired_cnt = 0usize;
+        let mut paused_cnt = 0usize;
+        let mut owner_notices = 0usize;
+        for h in handles {
+            let (dec, eid) = h.await.unwrap().expect("atomic reserve must succeed");
+            assert!(eid > 0);
+            match dec {
+                WakeDecision::Fire => fired_cnt += 1,
+                WakeDecision::PauseThread {
+                    should_notify_owner,
+                    ..
+                } => {
+                    paused_cnt += 1;
+                    if should_notify_owner {
+                        owner_notices += 1;
+                    }
+                }
+                WakeDecision::Suppress { .. } => {}
+            }
+        }
+        assert_eq!(
+            fired_cnt, 4,
+            "50 concurrent senders must produce exactly 4 fired wakes, got {fired_cnt}"
+        );
+        assert_eq!(paused_cnt, 46, "remaining 46 senders must hit PauseThread");
+        assert_eq!(
+            owner_notices, 1,
+            "owner pause notice must fire exactly once under concurrency"
+        );
+
+        let c = pool.get().await.unwrap();
+        let _ = c
+            .execute("DELETE FROM memnos_control.wake_events WHERE namespace=$1", &[&ns])
+            .await;
     }
 }
