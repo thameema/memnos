@@ -305,6 +305,7 @@ fn build_wake_url(
     path: &str,
     machine_id: &str,
     session: Option<&str>,
+    namespace: Option<&str>,
     cursor: Option<i64>,
     timeout_secs: Option<u64>,
 ) -> Result<String, String> {
@@ -315,6 +316,9 @@ fn build_wake_url(
         qp.append_pair("machine_id", machine_id);
         if let Some(s) = session.map(str::trim).filter(|s| !s.is_empty()) {
             qp.append_pair("session", s.trim_start_matches('@'));
+        }
+        if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("namespace", ns);
         }
         if let Some(c) = cursor {
             if c > 0 {
@@ -598,6 +602,7 @@ async fn run_sse_session(
         "/wake/stream",
         &cfg.machine_id,
         cfg.session.as_deref(),
+        cfg.namespace.as_deref(),
         None,
         None,
     ) {
@@ -734,6 +739,7 @@ async fn run_poll_cycle(
         "/wake/poll",
         &cfg.machine_id,
         cfg.session.as_deref(),
+        cfg.namespace.as_deref(),
         Some(cursor_state.safe_persisted_cursor()),
         Some(cfg.poll_timeout_secs),
     )?;
