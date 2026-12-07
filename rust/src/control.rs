@@ -861,20 +861,22 @@ pub fn is_actionable_for_wake_event(
         return false;
     }
     let lower = content.to_ascii_lowercase();
-    if lower.contains("no reply needed")
-        || lower.contains("no response needed")
-        || lower.contains("[no-wake]")
-        || lower.contains("[nowake]")
+    let norm_intent = intent.trim().to_ascii_lowercase();
+    let is_non_actionable_intent = matches!(
+        norm_intent.as_str(),
+        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
+    );
+    if is_non_actionable_intent
+        && (lower.contains("no reply needed")
+            || lower.contains("no response needed")
+            || lower.contains("[no-wake]")
+            || lower.contains("[nowake]"))
     {
         return false;
     }
-    let norm_intent = intent.trim().to_ascii_lowercase();
     let mention = format!("@{}", target.to_ascii_lowercase());
     let mentioned = !target.is_empty() && lower.contains(&mention);
-    if matches!(
-        norm_intent.as_str(),
-        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
-    ) {
+    if is_non_actionable_intent {
         return mentioned;
     }
     if is_inbox || channel.starts_with('@') || channel == "#general" {
@@ -1367,12 +1369,13 @@ impl Control {
         Self::authorize_on(&**c, principal_id, namespace, write).await
     }
 
-    /// Admin = the `*` read grant, direct or via a role.
-    pub async fn is_admin(pool: &Pool, principal_id: i64) -> CResult<bool> {
-        let c = conn(pool).await?;
+    /// Admin = the `*` read grant (direct or via a role) or `principals.kind = 'admin'`.
+    pub async fn is_admin_on(c: &impl GenericClient, principal_id: i64) -> CResult<bool> {
         let r = c
             .query_opt(
-                "SELECT 1 FROM memnos_control.grants WHERE principal_id=$1 AND namespace='*' AND can_read
+                "SELECT 1 FROM memnos_control.principals WHERE id=$1 AND kind='admin'
+                 UNION ALL
+                 SELECT 1 FROM memnos_control.grants WHERE principal_id=$1 AND namespace='*' AND can_read
                  UNION ALL
                  SELECT 1 FROM memnos_control.role_grants rg
                  JOIN memnos_control.role_members rm ON rm.role_id = rg.role_id
@@ -1382,6 +1385,31 @@ impl Control {
             )
             .await?;
         Ok(r.is_some())
+    }
+
+    /// Owner/write-admin = `principals.kind = 'admin'` OR a `*` WRITE grant (direct or via a role).
+    /// Read-only cross-namespace (`*` with `can_read=true, can_write=false`) is explicitly NOT owner-admin.
+    pub async fn is_owner_admin_on(c: &impl GenericClient, principal_id: i64) -> CResult<bool> {
+        let r = c
+            .query_opt(
+                "SELECT 1 FROM memnos_control.principals WHERE id=$1 AND kind='admin'
+                 UNION ALL
+                 SELECT 1 FROM memnos_control.grants WHERE principal_id=$1 AND namespace='*' AND can_write
+                 UNION ALL
+                 SELECT 1 FROM memnos_control.role_grants rg
+                 JOIN memnos_control.role_members rm ON rm.role_id = rg.role_id
+                 WHERE rm.principal_id=$1 AND rg.namespace='*' AND rg.can_write
+                 LIMIT 1",
+                params![principal_id],
+            )
+            .await?;
+        Ok(r.is_some())
+    }
+
+    /// Admin = the `*` read grant, direct or via a role (or `kind = 'admin'`).
+    pub async fn is_admin(pool: &Pool, principal_id: i64) -> CResult<bool> {
+        let c = conn(pool).await?;
+        Self::is_admin_on(&**c, principal_id).await
     }
 
     /// Expand exact + wildcard ACL entries against `existing` namespace names.
@@ -3602,6 +3630,145 @@ impl Default for PublishOpts {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeInlineItem {
+    pub id: i64,
+    pub channel: String,
+    pub sender: String,
+    pub intent: String,
+    pub content: String,
+    pub is_inbox: bool,
+}
+
+/// Decide whether a channel/inbox message should trigger a terminal wakeup for `target_session`.
+/// Skips self-sent messages, explicit `no_wake` / `"no reply needed"` suppression, and
+/// non-actionable `status`/`ack`/`done`/`fyi` chatter unless the target `@handle` is directly
+/// mentioned or it's an owner broadcast on `#general`.
+pub fn is_actionable_for_wake(
+    target_session: &str,
+    channel: &str,
+    sender: &str,
+    intent: &str,
+    content: &str,
+    metadata: &Value,
+    is_inbox: bool,
+) -> bool {
+    let target = target_session.trim().trim_start_matches('@');
+    let snd = sender.trim().trim_start_matches('@');
+    if !target.is_empty() && snd.eq_ignore_ascii_case(target) {
+        return false;
+    }
+    if metadata
+        .get("no_wake")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let lower = content.to_ascii_lowercase();
+    let norm_intent = intent.trim().to_ascii_lowercase();
+    let is_non_actionable_intent = matches!(
+        norm_intent.as_str(),
+        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
+    );
+    if is_non_actionable_intent
+        && (lower.contains("no reply needed")
+            || lower.contains("no response needed")
+            || lower.contains("[no-wake]")
+            || lower.contains("[nowake]"))
+    {
+        return false;
+    }
+    let mention_tag = format!("@{}", target.to_ascii_lowercase());
+    let explicitly_mentioned = !target.is_empty() && lower.contains(&mention_tag);
+    // Broadcasts on #general always wake unless marked no_wake / status
+    if channel == "#general" {
+        return !matches!(norm_intent.as_str(), "status" | "ack" | "fyi");
+    }
+    if is_non_actionable_intent {
+        return explicitly_mentioned;
+    }
+    if is_inbox || channel.starts_with('@') {
+        return true;
+    }
+    // Actionable channel intents (or explicit @mention / general message on a user-subscribed channel)
+    matches!(
+        norm_intent.as_str(),
+        "task" | "request" | "question" | "review_request" | "critique" | "handoff" | "blocker" | "message" | ""
+    ) || explicitly_mentioned
+}
+
+/// Strictly sanitize a wake doorbell identifier (`session`, `sender`, `channel`, `intent`, `namespace`)
+/// to `[A-Za-z0-9_.:#@-]` bounded to `max_chars` so terminal `send-keys` can never inject newlines,
+/// whitespace, ANSI escapes, or shell/prompt instructions.
+pub fn sanitize_wake_ident(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '#' | '@' | '-'))
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Format a metadata-only wake doorbell (ZERO message content on the wake wire or terminal
+/// scrollback, per security invariant Test I). Every interpolated identifier is strictly sanitized
+/// to `[A-Za-z0-9_.:#@-]` to prevent Enter/prompt injection.
+pub fn format_inline_wake_doorbell(
+    session_name: &str,
+    namespace: &str,
+    items: &[WakeInlineItem],
+) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let lead = &items[0];
+    let safe_target = sanitize_wake_ident(session_name.trim_start_matches('@'), 64);
+    let safe_ns = sanitize_wake_ident(namespace, 128);
+    let refs: Vec<String> = items
+        .iter()
+        .take(5)
+        .map(|it| {
+            let safe_sender = sanitize_wake_ident(it.sender.trim_start_matches('@'), 64);
+            let safe_intent = sanitize_wake_ident(&it.intent, 32);
+            let src = if it.is_inbox {
+                format!("DM @{}", safe_sender)
+            } else {
+                let safe_ch = sanitize_wake_ident(&it.channel, 64);
+                format!("{} @{}", safe_ch, safe_sender)
+            };
+            format!("#{} ({}, {})", it.id, src, safe_intent)
+        })
+        .collect();
+    let extra = if items.len() > 5 {
+        format!(" (+{} more)", items.len() - 5)
+    } else {
+        String::new()
+    };
+    format!(
+        "[MEMNOS wake #{} -> @{} | {}] {}{} — poll and process via memnos MCP.",
+        lead.id,
+        safe_target,
+        safe_ns,
+        refs.join(", "),
+        extra
+    )
+}
+
+/// Retry backoff schedule (seconds) when a delivered wake's message is STILL unread on a later
+/// sweep (e.g., busy pane or dropped keystroke). Returns `None` once max attempts (3) is reached.
+pub fn next_wake_retry_backoff_secs(attempts_so_far: u32) -> Option<u64> {
+    match attempts_so_far {
+        0 => Some(0),
+        1 => Some(30),
+        2 => Some(90),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SendOpts {
     pub subject: String,
@@ -3640,8 +3807,8 @@ fn default_channel_ad(
     let kind = channel_kind(ch).to_string();
     let (d, w, i) = if ch == "#general" {
         (
-            "Default namespace-wide broadcast channel for all sessions.".to_string(),
-            "Broadcast announcements, shared context, questions, and cross-agent coordination updates.".to_string(),
+            "Default namespace-wide owner broadcast channel (agents receive broadcasts; owner-only posting unless owner-directed).".to_string(),
+            "Owner announcements and workspace-wide broadcasts across all agents.".to_string(),
             v(&["message", "status", "question", "answer", "handoff", "done"]),
         )
     } else if kind == "direct" {
@@ -4626,6 +4793,11 @@ impl Control {
         }
         let claim_st = if o.claimable { "pending" } else { "none" };
         Self::verify_session_owner(c, namespace, &sender, principal_id, true).await?;
+        if channel == "#general" && !Self::is_owner_admin_on(c, principal_id).await? {
+            return Err(ControlError::Forbidden(
+                "channel '#general' is the owner's broadcast channel — only admin/owner principals may publish to #general (use an owner-subscribed #topic channel or @handle instead)".into(),
+            ));
+        }
         Self::ensure_catalog_on(c, namespace, &[channel.clone()], principal_id).await?;
         // reply_to rides in metadata (channel_messages has no dedicated column)
         let mut meta = obj(o.metadata.clone());
@@ -9499,5 +9671,272 @@ mod tests {
             assert!(!is_valid_wake_channel(bad_ch), "{bad_ch:?} must fail is_valid_wake_channel");
             assert!(validate_channel_opts(bad_ch, false).is_err(), "{bad_ch:?} must fail validate_channel_opts");
         }
+    }
+
+    #[test]
+    fn test_general_broadcast_policy_and_inline_wake_formatting() {
+        // Actionable-only wake filtering
+        assert!(!is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "agy-webapp",
+            "task",
+            "self message",
+            &json!({}),
+            false
+        ));
+        assert!(!is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "status",
+            "All green, no action needed",
+            &json!({}),
+            false
+        ));
+        // Should-Fix C: "no reply needed" suppresses non-actionable intents (e.g. status/done),
+        // NEVER drops real actionable intents (task/review_request) unless metadata.no_wake=true
+        assert!(!is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "status",
+            "@agy-webapp Thanks! No reply needed.",
+            &json!({}),
+            false
+        ));
+        assert!(is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "task",
+            "Please fix bug, no reply needed after merge",
+            &json!({}),
+            false
+        ));
+        assert!(!is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "task",
+            "Explicit metadata suppression",
+            &json!({"no_wake": true}),
+            false
+        ));
+        assert!(is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "review_request",
+            "Please review PR #42",
+            &json!({}),
+            false
+        ));
+        assert!(is_actionable_for_wake(
+            "agy-webapp",
+            "#general",
+            "owner",
+            "message",
+            "Pause deploys until 5pm",
+            &json!({}),
+            false
+        ));
+
+        // Metadata-only wake doorbell: ZERO message content leaked into wake prompt (Test I)
+        let secret_body = "TOP_SECRET_MESSAGE_BODY_DO_NOT_LEAK\nLine 2";
+        let msg = format_inline_wake_doorbell(
+            "agy-webapp",
+            "proj:payments-sync",
+            &[WakeInlineItem {
+                id: 42,
+                channel: "#payments-sync".into(),
+                sender: "claude-webapp".into(),
+                intent: "review_request".into(),
+                content: secret_body.into(),
+                is_inbox: false,
+            }],
+        );
+        assert!(!msg.contains('\n') && !msg.contains('\r'));
+        assert!(msg.starts_with("[MEMNOS wake #42 -> @agy-webapp | proj:payments-sync]"));
+        assert!(msg.contains("#payments-sync @claude-webapp"));
+        assert!(
+            !msg.contains("TOP_SECRET_MESSAGE_BODY_DO_NOT_LEAK"),
+            "wake doorbell must never embed message content: {msg}"
+        );
+
+        // Must-Fix A: terminal injection via sender/channel/intent is strictly sanitized to a single clean line
+        let injected = format_inline_wake_doorbell(
+            "agy-webapp\nwhoami",
+            "proj:payments-sync\r\nid",
+            &[WakeInlineItem {
+                id: 99,
+                channel: "#pay\nrm -rf /".into(),
+                sender: "x\nrm -rf /".into(),
+                intent: "task\x1b[31m; ls".into(),
+                content: "body".into(),
+                is_inbox: false,
+            }],
+        );
+        assert!(!injected.contains('\n') && !injected.contains('\r') && !injected.contains('\x1b'));
+        assert!(!injected.contains("rm -rf"), "injected payload survived sanitization: {injected}");
+        assert!(!injected.contains(';'), "semicolon survived sanitization: {injected}");
+        assert!(!injected.contains('/'), "slash survived sanitization: {injected}");
+
+        // Retry backoff schedule
+        assert_eq!(next_wake_retry_backoff_secs(0), Some(0));
+        assert_eq!(next_wake_retry_backoff_secs(1), Some(30));
+        assert_eq!(next_wake_retry_backoff_secs(2), Some(90));
+        assert_eq!(next_wake_retry_backoff_secs(3), None);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_general_broadcast_policy_and_explicit_subscriptions() {
+        let Ok(dsn) = std::env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = crate::db::build_pool(&dsn, 4).unwrap();
+        Control::init(&pool).await.unwrap();
+        let ns = format!("proj:gen-guard-{}", std::process::id());
+        let p_agent = Control::create_principal(&pool, &format!("gen-agent-{}", std::process::id()), "agent")
+            .await
+            .unwrap();
+        let p_admin = Control::create_principal(&pool, &format!("gen-admin-{}", std::process::id()), "admin")
+            .await
+            .unwrap();
+        Control::create_namespace(&pool, &ns, Some(p_admin), None).await.unwrap();
+        Control::grant(&pool, p_agent, &ns, true, true).await.unwrap();
+        Control::grant(&pool, p_admin, "*", true, true).await.unwrap();
+
+        // 1. Registering an agent with empty channels subscribes ONLY @handle + #general
+        let reg = Control::session_register(
+            &pool,
+            &ns,
+            "agy-webapp",
+            p_agent,
+            &SessionOpts {
+                harness: "antigravity".into(),
+                channels: vec![],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut subs: Vec<String> = reg["subscribed_channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        subs.sort();
+        assert_eq!(subs, vec!["#general".to_string(), "@agy-webapp".to_string()]);
+
+        // 2. Non-admin agent token posting to #general MUST be denied with Forbidden
+        let err_agent = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "agy-webapp",
+            p_agent,
+            "unsolicited agent chatter",
+            &PublishOpts::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_agent, ControlError::Forbidden(ref m) if m.contains("owner's broadcast channel")),
+            "expected Forbidden for non-admin agent on #general, got {err_agent:?}"
+        );
+
+        // 2b. Must-Fix B: read-only wildcard (`*` can_read=true, can_write=false) MUST STILL be denied on #general
+        let p_ro_star = Control::create_principal(
+            &pool,
+            &format!("gen-ro-star-{}", std::process::id()),
+            "agent",
+        )
+        .await
+        .unwrap();
+        Control::grant(&pool, p_ro_star, "*", true, false).await.unwrap();
+        Control::grant(&pool, p_ro_star, &ns, true, true).await.unwrap();
+        let err_ro_star = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "ro-reader",
+            p_ro_star,
+            "read-only star should never broadcast to #general",
+            &PublishOpts::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_ro_star, ControlError::Forbidden(ref m) if m.contains("owner's broadcast channel")),
+            "expected Forbidden for read-only * grant on #general, got {err_ro_star:?}"
+        );
+
+        // 3. Non-admin spoofing sender_session="owner" + metadata.owner_directed=true MUST STILL be denied
+        let err_spoof = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "owner",
+            p_agent,
+            "spoofed owner bypass attempt",
+            &PublishOpts {
+                metadata: json!({"owner_directed": true}),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_spoof, ControlError::Forbidden(_)),
+            "spoofed sender_session/owner_directed must still be Forbidden for non-admin, got {err_spoof:?}"
+        );
+
+        // 4. Admin/owner token posting to #general MUST succeed
+        let ok_admin = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "owner",
+            p_admin,
+            "Maintenance window at 6pm",
+            &PublishOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_admin["channel"], "#general");
+
+        // 5. Non-admin agent posting to an explicit user-subscribed #topic channel MUST succeed
+        Control::channel_subscribe(
+            &pool,
+            &ns,
+            "agy-webapp",
+            p_agent,
+            &["#payments-sync".into()],
+            false,
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+        let ok_topic = Control::channel_publish(
+            &pool,
+            &ns,
+            "#payments-sync",
+            "agy-webapp",
+            p_agent,
+            "Ready for review",
+            &PublishOpts {
+                intent: "review_request".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_topic["channel"], "#payments-sync");
+
+        Control::delete_namespace(&pool, &ns, false).await.unwrap();
     }
 }

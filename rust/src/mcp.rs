@@ -439,7 +439,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "session_register",
-            "Register this agent session under a human-readable name (auto-subscribes @name and #general).",
+            "Register this agent session under a human-readable @handle (subscribes @name and the read-only #general owner broadcast channel; never auto-subscribe other #channels unless the owner asks).",
             json!({
                 "name": {"type": "string"},
                 "role": {"type": "string"},
@@ -479,7 +479,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "channel_publish",
-            "Publish a message or claimable task to a channel (#topic, @session, status:<session>).",
+            "Publish a message or claimable task to an owner-assigned #topic channel, @session, or status:<session>. `#general` is the owner's broadcast channel (admin/owner tokens only).",
             json!({
                 "channel": {"type": "string"},
                 "content": {"type": "string"},
@@ -863,9 +863,17 @@ pub fn dispatch_tool_call(ctx: &McpContext, name: &str, args: &Value) -> Result<
         }
         "channel_publish" => {
             let sname = ctx.resolve_sess(args.get("sender_session").and_then(|v| v.as_str()));
+            let channel = args
+                .get("channel")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if channel.is_empty() {
+                return Ok("(memnos channel_publish: channel is required — specify an owner-subscribed #topic or @handle)".to_string());
+            }
             let mut body = json!({
                 "namespace": ns,
-                "channel": args.get("channel").and_then(|v| v.as_str()).unwrap_or("#general"),
+                "channel": channel,
                 "content": args.get("content").and_then(|v| v.as_str()).unwrap_or(""),
                 "intent": args.get("intent").and_then(|v| v.as_str()).unwrap_or("message"),
                 "sender_session": sname,
