@@ -215,6 +215,7 @@ enum Commands {
     },
     /// bridge idle local CLI sessions so they wake on a memnos message
     WakeDaemon {
+        /// wake delivery backend: orca, tmux, headless, or noop
         #[arg(long)]
         backend: Option<String>,
         #[arg(long)]
@@ -228,6 +229,27 @@ enum Commands {
         /// override MEMNOS_TOKEN (defaults to MEMNOS_TOKEN / config token)
         #[arg(long)]
         token: Option<String>,
+        /// headless backend: default CLI harness (claude-code, antigravity, codex, gemini, cursor)
+        #[arg(long)]
+        harness: Option<String>,
+        /// headless backend: fallback working directory when session has no local cwd
+        #[arg(long)]
+        cwd: Option<String>,
+        /// headless backend: optional model override forwarded to the CLI harness
+        #[arg(long)]
+        model: Option<String>,
+        /// headless backend: maximum simultaneous headless runs (1..=16, default 2)
+        #[arg(long, default_value_t = 2)]
+        max_concurrent: usize,
+        /// headless backend: per-turn watchdog timeout in seconds (default 900)
+        #[arg(long, default_value_t = 900)]
+        headless_timeout_secs: u64,
+        /// headless backend: allow pay-per-token API key env vars (default strips API keys for subscription-only use)
+        #[arg(long, default_value_t = false)]
+        allow_api_billing: bool,
+        /// headless backend: pass unattended permission-bypass flags to the CLI harness (opt-in)
+        #[arg(long, default_value_t = false)]
+        skip_permissions: bool,
         /// legacy direct Postgres LISTEN/NOTIFY mode (opt-in; default uses HTTP/SSE /wake/stream)
         #[arg(long, default_value_t = false)]
         direct_pg: bool,
@@ -3127,6 +3149,13 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             session,
             url,
             token,
+            harness,
+            cwd,
+            model,
+            max_concurrent,
+            headless_timeout_secs,
+            allow_api_billing,
+            skip_permissions,
             direct_pg,
         } => {
             let chosen_backend = match backend
@@ -3136,6 +3165,7 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             {
                 Some("orca") => "orca",
                 Some("tmux") => "tmux",
+                Some("headless") => "headless",
                 Some("noop") => "noop",
                 Some("") | None => {
                     if find_orca_bin().is_some() {
@@ -3154,11 +3184,17 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                 }
                 Some(other) => {
                     return Err(format!(
-                        "unsupported wake-daemon backend '{}' (expected 'orca', 'tmux', or 'noop')",
+                        "unsupported wake-daemon backend '{}' (expected 'orca', 'tmux', 'headless', or 'noop')",
                         other
                     ));
                 }
             };
+            if direct_pg && chosen_backend == "headless" {
+                return Err(
+                    "--backend headless requires HTTP/SSE mode (do not combine with --direct-pg)"
+                        .to_string(),
+                );
+            }
             let local_mid = machine_id();
 
             if !direct_pg {
@@ -3190,6 +3226,49 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                             Arc::new(memnos_core::wake_client::OrcaWakeBackend::new(bin))
                         }
                         "tmux" => Arc::new(memnos_core::wake_client::TmuxWakeBackend),
+                        "headless" => {
+                            let norm_harness = if let Some(ref raw_h) = harness {
+                                let k = memnos_core::spawner::normalize_harness_key(raw_h);
+                                if k.is_empty() {
+                                    return Err(format!(
+                                        "unsupported --harness '{}' (expected claude-code, antigravity, codex, gemini, or cursor)",
+                                        raw_h
+                                    ));
+                                }
+                                Some(k.to_string())
+                            } else {
+                                None
+                            };
+                            let resolved_cwd = if let Some(ref raw_cwd) = cwd {
+                                let p = PathBuf::from(raw_cwd.trim());
+                                if !p.is_dir() {
+                                    return Err(format!(
+                                        "--cwd '{}' does not exist or is not a directory",
+                                        raw_cwd
+                                    ));
+                                }
+                                Some(p)
+                            } else {
+                                None
+                            };
+                            let mut hcfg = memnos_core::wake_client::HeadlessWakeConfig::new(
+                                target_url.clone(),
+                                auth_tok.clone(),
+                            );
+                            hcfg.default_harness = norm_harness;
+                            hcfg.default_cwd = resolved_cwd;
+                            hcfg.model = model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            hcfg.max_concurrent = max_concurrent.clamp(1, 16);
+                            hcfg.timeout = Duration::from_secs(headless_timeout_secs.max(10));
+                            hcfg.subscription_only = !allow_api_billing;
+                            hcfg.skip_permissions = skip_permissions;
+                            hcfg.log_dir = Some(config_dir().join("logs").join("headless"));
+                            Arc::new(memnos_core::wake_client::HeadlessWakeBackend::new(hcfg))
+                        }
                         _ => {
                             println!(
                                 "[memnos-wake] note: neither 'orca' nor 'tmux' terminal multiplexer detected; wake events will ack 'no_terminal'"

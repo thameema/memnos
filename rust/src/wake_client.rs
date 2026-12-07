@@ -4,7 +4,7 @@
 //! `127.0.0.1` and remote `https://` / Tailscale servers) with Bearer auth,
 //! `Last-Event-ID` cursor resume, 45s heartbeat watchdog, jittered exponential backoff,
 //! automatic `/wake/poll` fallback for SSE-incompatible proxies, pluggable local
-//! `WakeBackend` delivery (`orca`, `tmux`, `noop`), and mandatory `POST /wake/ack`.
+//! `WakeBackend` delivery (`orca`, `tmux`, `headless`, `noop`), and mandatory `POST /wake/ack`.
 
 use futures_util::StreamExt;
 use rand::Rng;
@@ -1447,6 +1447,557 @@ impl WakeBackend for TmuxWakeBackend {
     }
 }
 
+/// Configuration for the headless CLI wake backend (`--backend headless`).
+/// `Debug` always redacts `token`.
+#[derive(Clone)]
+pub struct HeadlessWakeConfig {
+    pub base_url: String,
+    pub token: String,
+    /// Optional default harness key (`claude-code`, `antigravity`, `codex`, `gemini`, `cursor`).
+    pub default_harness: Option<String>,
+    /// Optional fallback working directory when a session has no local `cwd`.
+    pub default_cwd: Option<PathBuf>,
+    /// Optional model override forwarded to the harness CLI.
+    pub model: Option<String>,
+    /// Maximum simultaneous headless child processes spawned by this daemon (`1..=16`).
+    pub max_concurrent: usize,
+    /// Per-turn watchdog timeout; hung children are terminated cleanly.
+    pub timeout: Duration,
+    /// Strip pay-per-token API key env vars by default so flat subscriptions are used.
+    pub subscription_only: bool,
+    /// Explicit opt-in for unattended permission-bypass flags (`false` by default).
+    pub skip_permissions: bool,
+    /// Directory for per-session redacted headless run logs (`None` disables file logging).
+    pub log_dir: Option<PathBuf>,
+    /// Optional explicit executable path override (primarily for deterministic testing).
+    pub harness_bin_override: Option<PathBuf>,
+}
+
+impl fmt::Debug for HeadlessWakeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeadlessWakeConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .field("default_harness", &self.default_harness)
+            .field("default_cwd", &self.default_cwd)
+            .field("model", &self.model)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("timeout", &self.timeout)
+            .field("subscription_only", &self.subscription_only)
+            .field("skip_permissions", &self.skip_permissions)
+            .field("log_dir", &self.log_dir)
+            .field("harness_bin_override", &self.harness_bin_override)
+            .finish()
+    }
+}
+
+impl HeadlessWakeConfig {
+    pub fn new(base_url: String, token: String) -> Self {
+        Self {
+            base_url,
+            token,
+            default_harness: None,
+            default_cwd: None,
+            model: None,
+            max_concurrent: 2,
+            timeout: Duration::from_secs(900),
+            subscription_only: true,
+            skip_permissions: false,
+            log_dir: None,
+            harness_bin_override: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct HeadlessRuntimeState {
+    active: HashSet<String>,
+    cli_session_ids: HashMap<String, String>,
+}
+
+struct ActiveSlotGuard {
+    state: Arc<std::sync::Mutex<HeadlessRuntimeState>>,
+    key: String,
+}
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.active.remove(&self.key);
+        }
+    }
+}
+
+/// Build the non-TTY argv list and stdin mode for a supported headless harness CLI.
+/// Strictly passes only the validated metadata-only doorbell (zero shell interpolation).
+pub fn build_headless_harness_args(
+    harness_key: &str,
+    doorbell: &str,
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    skip_permissions: bool,
+) -> (Vec<String>, bool) {
+    let model_trim = model.map(str::trim).filter(|s| !s.is_empty());
+    let resume_clean = resume_session_id.and_then(crate::spawner::sanitize_session_id);
+    let mut args = Vec::new();
+    let mut pipe_stdin = false;
+    match harness_key {
+        "claude-code" => {
+            pipe_stdin = true;
+            args.extend([
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--settings".to_string(),
+                r#"{"hooks":{}}"#.to_string(),
+            ]);
+            if let Some(sid) = resume_clean {
+                args.push("--resume".to_string());
+                args.push(sid);
+            }
+            if skip_permissions {
+                args.push("--dangerously-skip-permissions".to_string());
+            }
+            if let Some(m) = model_trim {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+        }
+        "antigravity" => {
+            args.push("--output-format=stream-json".to_string());
+            if let Some(sid) = resume_clean {
+                args.push(format!("--conversation={}", sid));
+            }
+            if skip_permissions {
+                args.push("--dangerously-skip-permissions".to_string());
+            }
+            if let Some(m) = model_trim {
+                args.push(format!("--model={}", m));
+            }
+            args.push(format!("--print={}", doorbell));
+        }
+        "codex" => {
+            pipe_stdin = true;
+            args.push("exec".to_string());
+            args.push("--json".to_string());
+            if skip_permissions {
+                args.push("--full-auto".to_string());
+            }
+            if let Some(m) = model_trim {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("-".to_string());
+        }
+        "gemini" => {
+            args.push("--output-format".to_string());
+            args.push("stream-json".to_string());
+            if skip_permissions {
+                args.push("--yolo".to_string());
+            }
+            if let Some(m) = model_trim {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("-p".to_string());
+            args.push(doorbell.to_string());
+        }
+        "cursor" => {
+            args.push("--output-format".to_string());
+            args.push("stream-json".to_string());
+            if let Some(m) = model_trim {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("-p".to_string());
+            args.push(doorbell.to_string());
+        }
+        _ => {
+            pipe_stdin = true;
+        }
+    }
+    (args, pipe_stdin)
+}
+
+/// Extract a sanitized `session_id` / `conversation_id` from a stream-json output line.
+pub fn extract_headless_session_id(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    for key in ["session_id", "conversation_id", "thread_id"] {
+        if let Some(raw) = parsed.get(key).and_then(|v| v.as_str()) {
+            if let Some(clean) = crate::spawner::sanitize_session_id(raw) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn terminate_pid_tree(pid: u32) {
+    #[cfg(unix)]
+    if pid > 1 {
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    if pid > 1 {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn terminate_std_child_tree(child: &mut std::process::Child) {
+    terminate_pid_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Headless CLI wake backend (`--backend headless`).
+///
+/// Spawns or resumes a local non-TTY AI harness (`claude -p`, `agy --print=...`,
+/// `codex exec`, `gemini -p`, `cursor-agent -p`) whenever a remote or local wake
+/// event arrives for a session belonging to this machine—requiring zero open
+/// terminal windows (no Orca or tmux needed).
+pub struct HeadlessWakeBackend {
+    pub cfg: HeadlessWakeConfig,
+    state: Arc<std::sync::Mutex<HeadlessRuntimeState>>,
+}
+
+impl HeadlessWakeBackend {
+    pub fn new(mut cfg: HeadlessWakeConfig) -> Self {
+        cfg.max_concurrent = cfg.max_concurrent.clamp(1, 16);
+        if cfg.timeout.is_zero() {
+            cfg.timeout = Duration::from_secs(60);
+        }
+        Self {
+            cfg,
+            state: Arc::new(std::sync::Mutex::new(HeadlessRuntimeState::default())),
+        }
+    }
+
+    /// Number of currently running headless worker processes managed by this backend.
+    pub fn active_count(&self) -> usize {
+        self.state.lock().map(|s| s.active.len()).unwrap_or(0)
+    }
+
+    /// Last captured CLI session/conversation ID for `(namespace, session)`, if any.
+    pub fn captured_cli_session_id(&self, namespace: &str, session: &str) -> Option<String> {
+        let key = format!("{}::{}", namespace, session.trim().trim_start_matches('@'));
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.cli_session_ids.get(&key).cloned())
+    }
+
+    fn resolve_harness(&self, session_val: &Value) -> Result<(String, PathBuf), String> {
+        let requested_raw = self
+            .cfg
+            .default_harness
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                session_val
+                    .get("harness")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
+
+        if let Some(ref override_bin) = self.cfg.harness_bin_override {
+            let key = requested_raw
+                .map(crate::spawner::normalize_harness_key)
+                .filter(|k| !k.is_empty())
+                .unwrap_or("claude-code");
+            return Ok((key.to_string(), override_bin.clone()));
+        }
+
+        let installed = crate::spawner::discover_harnesses();
+        if let Some(raw) = requested_raw {
+            let key = crate::spawner::normalize_harness_key(raw);
+            if !key.is_empty() {
+                if let Some(spec) = installed.iter().find(|h| h.key == key && h.installed) {
+                    if let Some(ref p) = spec.resolved_path {
+                        return Ok((spec.key.clone(), p.clone()));
+                    }
+                }
+                return Err(format!("headless harness '{}' is not installed on this host", key));
+            }
+        }
+        if let Some(spec) = installed.into_iter().find(|h| h.installed && h.resolved_path.is_some()) {
+            return Ok((spec.key, spec.resolved_path.unwrap()));
+        }
+        Err("no_headless_harness_installed".to_string())
+    }
+
+    fn resolve_cwd(&self, session_val: &Value) -> Result<PathBuf, String> {
+        if let Some(raw) = session_val
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = PathBuf::from(raw);
+            if p.is_dir() {
+                return Ok(p);
+            }
+        }
+        if let Some(ref fallback) = self.cfg.default_cwd {
+            if fallback.is_dir() {
+                return Ok(fallback.clone());
+            }
+        }
+        Err("missing_local_cwd".to_string())
+    }
+}
+
+impl WakeBackend for HeadlessWakeBackend {
+    fn name(&self) -> &'static str {
+        "headless"
+    }
+
+    fn ring(
+        &self,
+        event: &WakeWireEvent,
+        doorbell: &str,
+        sessions: &[Value],
+        local_machine_id: &str,
+    ) -> WakeDeliveryOutcome {
+        let target = event.session.trim().trim_start_matches('@');
+        let Some(sess) = sessions.iter().find(|s| {
+            let mid = s.get("machine_id").and_then(|v| v.as_str()).unwrap_or("");
+            let mid_ok = mid.is_empty() || mid == local_machine_id;
+            let name = s
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_start_matches('@');
+            mid_ok && name == target
+        }) else {
+            return WakeDeliveryOutcome::NoTerminal;
+        };
+
+        let (harness_key, bin_path) = match self.resolve_harness(sess) {
+            Ok(pair) => pair,
+            Err(e) => return WakeDeliveryOutcome::Error(e),
+        };
+        let cwd = match self.resolve_cwd(sess) {
+            Ok(p) => p,
+            Err(e) => return WakeDeliveryOutcome::Error(e),
+        };
+
+        let slot_key = format!("{}::{}", event.namespace, target);
+        let resume_id = {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return WakeDeliveryOutcome::Error("headless_state_poisoned".to_string()),
+            };
+            if st.active.contains(&slot_key) || st.active.len() >= self.cfg.max_concurrent {
+                return WakeDeliveryOutcome::Busy;
+            }
+            st.active.insert(slot_key.clone());
+            st.cli_session_ids.get(&slot_key).cloned().or_else(|| {
+                sess.get("metadata")
+                    .and_then(|m| m.get("cli_session_id"))
+                    .and_then(|v| v.as_str())
+                    .and_then(crate::spawner::sanitize_session_id)
+            })
+        };
+
+        let guard = ActiveSlotGuard {
+            state: Arc::clone(&self.state),
+            key: slot_key.clone(),
+        };
+
+        let (args, pipe_stdin) = build_headless_harness_args(
+            &harness_key,
+            doorbell,
+            resume_id.as_deref(),
+            self.cfg.model.as_deref(),
+            self.cfg.skip_permissions,
+        );
+
+        let mut cmd = Command::new(&bin_path);
+        cmd.current_dir(&cwd)
+            .args(&args)
+            .stdin(if pipe_stdin { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        for k in crate::spawner::SAFE_OS_ENV_ALLOWLIST {
+            if let Some(val) = std::env::var_os(k) {
+                cmd.env(k, val);
+            }
+        }
+        if !self.cfg.subscription_only {
+            for k in crate::spawner::API_KEY_ENV_VARS {
+                if let Some(val) = std::env::var_os(k) {
+                    cmd.env(k, val);
+                }
+            }
+        }
+        cmd.env("TERM", "dumb")
+            .env("NO_COLOR", "1")
+            .env("MEMNOS_HEADLESS", "1")
+            .env("MEMNOS_SESSION", target)
+            .env("MEMNOS_NS", &event.namespace)
+            .env("MEMNOS_URL", &self.cfg.base_url);
+        if !self.cfg.token.is_empty() {
+            cmd.env("MEMNOS_TOKEN", &self.cfg.token);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                drop(guard);
+                return WakeDeliveryOutcome::Error(format!(
+                    "headless_spawn_failed: {}",
+                    sanitize_wake_log(&e.to_string(), &self.cfg.token)
+                ));
+            }
+        };
+
+        if pipe_stdin {
+            if let Some(mut stdin_pipe) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin_pipe.write_all(doorbell.as_bytes());
+                let _ = stdin_pipe.write_all(b"\n");
+                let _ = stdin_pipe.flush();
+            }
+        }
+
+        let state_ref = Arc::clone(&self.state);
+        let timeout = self.cfg.timeout;
+        let token_for_redact = self.cfg.token.clone();
+        let log_path = self.cfg.log_dir.as_ref().map(|dir| {
+            let safe_name: String = target
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            dir.join(format!("{}.log", safe_name))
+        });
+
+        let child_pid = child.id();
+        let spawn_reaper = std::thread::Builder::new()
+            .name(format!("memnos-headless-{}", target))
+            .spawn(move || {
+                let _slot_guard = guard;
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+
+                let log_file: Option<Arc<std::sync::Mutex<std::fs::File>>> =
+                    log_path.and_then(|p| {
+                        if let Some(parent) = p.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&p)
+                            .ok()
+                            .map(|f| Arc::new(std::sync::Mutex::new(f)))
+                    });
+
+                let drain_stdout = stdout.map(|out| {
+                    let st_c = Arc::clone(&state_ref);
+                    let key_c = slot_key.clone();
+                    let tok_c = token_for_redact.clone();
+                    let lf_c = log_file.clone();
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader, Write};
+                        let reader = BufReader::new(out);
+                        for line_res in reader.lines() {
+                            let Ok(line) = line_res else { break };
+                            if let Some(sid) = extract_headless_session_id(&line) {
+                                if let Ok(mut st) = st_c.lock() {
+                                    st.cli_session_ids.insert(key_c.clone(), sid);
+                                }
+                            }
+                            if let Some(ref lf) = lf_c {
+                                if let Ok(mut f) = lf.lock() {
+                                    let clean = sanitize_wake_log(&line, &tok_c);
+                                    let _ = writeln!(f, "{}", clean);
+                                }
+                            }
+                        }
+                    })
+                });
+
+                let drain_stderr = stderr.map(|err| {
+                    let tok_c = token_for_redact.clone();
+                    let lf_c = log_file.clone();
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader, Write};
+                        let reader = BufReader::new(err);
+                        for line_res in reader.lines() {
+                            let Ok(line) = line_res else { break };
+                            if let Some(ref lf) = lf_c {
+                                if let Ok(mut f) = lf.lock() {
+                                    let clean = sanitize_wake_log(&line, &tok_c);
+                                    let _ = writeln!(f, "[stderr] {}", clean);
+                                }
+                            }
+                        }
+                    })
+                });
+
+                let deadline = Instant::now() + timeout;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                terminate_std_child_tree(&mut child);
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => {
+                            terminate_std_child_tree(&mut child);
+                            break;
+                        }
+                    }
+                }
+                if let Some(h) = drain_stdout {
+                    let _ = h.join();
+                }
+                if let Some(h) = drain_stderr {
+                    let _ = h.join();
+                }
+            });
+
+        if let Err(e) = spawn_reaper {
+            terminate_pid_tree(child_pid);
+            return WakeDeliveryOutcome::Error(format!("headless_reaper_failed: {}", e));
+        }
+
+        WakeDeliveryOutcome::Rang
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1586,5 +2137,323 @@ mod tests {
         assert!(!line.contains("should-not-appear"));
         assert!(!line.contains("supersecret"));
         assert!(!line.contains("alice"));
+    }
+
+    #[test]
+    fn headless_harness_args_respect_skip_permissions_resume_and_sanitization() {
+        let doorbell = "New Memnos message (#12 on #payments-sync) for @worker-1 in proj:acme — poll and process via memnos MCP.";
+
+        // Claude Code: safe default omits --dangerously-skip-permissions, pipes stdin, accepts valid resume ID
+        let (args, pipe) =
+            build_headless_harness_args("claude-code", doorbell, Some("sess_abc-123"), Some("sonnet"), false);
+        assert!(pipe);
+        assert!(args.contains(&"--resume".to_string()));
+        assert!(args.contains(&"sess_abc-123".to_string()));
+        assert!(args.contains(&"--model".to_string()));
+        assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
+
+        // Unsafe resume IDs are rejected (flag injection / shell metachars)
+        let (args_bad, _) =
+            build_headless_harness_args("claude-code", doorbell, Some("--evil;rm"), None, true);
+        assert!(!args_bad.contains(&"--resume".to_string()));
+        assert!(args_bad.contains(&"--dangerously-skip-permissions".to_string()));
+
+        // Antigravity passes --print=<doorbell> and --conversation=<id> without stdin piping
+        let (agy_args, agy_pipe) =
+            build_headless_harness_args("antigravity", doorbell, Some("conv-42"), None, false);
+        assert!(!agy_pipe);
+        assert!(agy_args.contains(&"--conversation=conv-42".to_string()));
+        assert!(agy_args.contains(&format!("--print={}", doorbell)));
+        assert!(!agy_args.contains(&"--dangerously-skip-permissions".to_string()));
+
+        // Codex pipes stdin and only adds --full-auto when skip_permissions=true
+        let (codex_safe, codex_pipe) =
+            build_headless_harness_args("codex", doorbell, None, None, false);
+        assert!(codex_pipe);
+        assert!(!codex_safe.contains(&"--full-auto".to_string()));
+        let (codex_auto, _) = build_headless_harness_args("codex", doorbell, None, None, true);
+        assert!(codex_auto.contains(&"--full-auto".to_string()));
+
+        // Gemini only adds --yolo when skip_permissions=true
+        let (gem_safe, gem_pipe) =
+            build_headless_harness_args("gemini", doorbell, None, None, false);
+        assert!(!gem_pipe);
+        assert!(!gem_safe.contains(&"--yolo".to_string()));
+        assert!(gem_safe.contains(&doorbell.to_string()));
+    }
+
+    #[test]
+    fn headless_config_debug_redacts_token_and_extract_session_id_validates() {
+        let secret = "memnos_live_headless_secret_4242";
+        let cfg = HeadlessWakeConfig::new("http://100.64.0.2:8900".into(), secret.into());
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains(secret), "HeadlessWakeConfig Debug leaked token!");
+        assert!(dbg.contains("<redacted>"));
+
+        assert_eq!(
+            extract_headless_session_id(r#"{"type":"init","session_id":"conv_99-a"}"#),
+            Some("conv_99-a".to_string())
+        );
+        assert_eq!(
+            extract_headless_session_id(r#"{"conversation_id":"agy-thread-7"}"#),
+            Some("agy-thread-7".to_string())
+        );
+        assert_eq!(extract_headless_session_id("plain text"), None);
+        assert_eq!(
+            extract_headless_session_id(r#"{"session_id":"--flag-injection"}"#),
+            None
+        );
+        assert_eq!(
+            extract_headless_session_id(r#"{"session_id":"bad id; rm -rf /"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn headless_backend_machine_scoping_and_missing_cwd_fail_closed() {
+        let mut cfg = HeadlessWakeConfig::new("http://100.64.0.2:8900".into(), "tok".into());
+        cfg.harness_bin_override = Some(PathBuf::from("/bin/true"));
+        let backend = HeadlessWakeBackend::new(cfg);
+
+        let ev = WakeWireEvent {
+            event_id: 1,
+            session: "worker-1".into(),
+            namespace: "proj:acme".into(),
+            channel: "#payments-sync".into(),
+            ref_id: 10,
+            reason: "mention".into(),
+        };
+        let doorbell = format_wake_doorbell(&ev);
+
+        // Session registered on a different host -> NoTerminal (never spawns locally)
+        let other_host_sessions = vec![json!({
+            "name": "worker-1",
+            "machine_id": "remote-box-2",
+            "harness": "claude-code",
+            "cwd": "/tmp"
+        })];
+        assert_eq!(
+            backend.ring(&ev, &doorbell, &other_host_sessions, "laptop-1"),
+            WakeDeliveryOutcome::NoTerminal
+        );
+
+        // Matching host but nonexistent cwd and no default_cwd -> fails closed
+        let missing_cwd_sessions = vec![json!({
+            "name": "worker-1",
+            "machine_id": "laptop-1",
+            "harness": "claude-code",
+            "cwd": "/nonexistent-memnos-test-dir-999999"
+        })];
+        assert_eq!(
+            backend.ring(&ev, &doorbell, &missing_cwd_sessions, "laptop-1"),
+            WakeDeliveryOutcome::Error("missing_local_cwd".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_backend_real_spawn_env_isolation_busy_concurrency_resume_and_redacted_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("memnos-headless-test-{}", uniq));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let capture_file = tmp_dir.join("capture.txt");
+        let log_dir = tmp_dir.join("logs");
+        let script_path = tmp_dir.join("fake-claude.sh");
+
+        let script = format!(
+            "#!/bin/sh\n\
+             STDIN_DATA=$(cat)\n\
+             {{\n\
+               echo \"ARGS=$*\"\n\
+               echo \"STDIN=$STDIN_DATA\"\n\
+               echo \"MEMNOS_URL=$MEMNOS_URL\"\n\
+               echo \"MEMNOS_SESSION=$MEMNOS_SESSION\"\n\
+               echo \"MEMNOS_NS=$MEMNOS_NS\"\n\
+               echo \"MEMNOS_HEADLESS=$MEMNOS_HEADLESS\"\n\
+               echo \"API_KEY=${{ANTHROPIC_API_KEY:-STRIPPED}}\"\n\
+             }} >> \"{}\"\n\
+             echo '{{\"session_id\":\"conv-wake-77\"}}'\n\
+             echo \"debug-leak-$MEMNOS_TOKEN\"\n\
+             sleep 0.35\n",
+            capture_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        // Set a pay-per-token API key in parent env to prove subscription_only strips it
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-must-be-stripped-test");
+
+        let secret_tok = "memnos_live_headless_tok_98765";
+        let mut cfg = HeadlessWakeConfig::new("http://100.64.0.2:8900".into(), secret_tok.into());
+        cfg.default_harness = Some("claude-code".into());
+        cfg.default_cwd = Some(tmp_dir.clone());
+        cfg.max_concurrent = 1;
+        cfg.timeout = Duration::from_secs(5);
+        cfg.subscription_only = true;
+        cfg.skip_permissions = false;
+        cfg.log_dir = Some(log_dir.clone());
+        cfg.harness_bin_override = Some(script_path.clone());
+
+        let backend = HeadlessWakeBackend::new(cfg);
+
+        let sessions = vec![
+            json!({
+                "name": "worker-1",
+                "machine_id": "laptop-1",
+                "harness": "claude-code",
+                "cwd": tmp_dir.to_string_lossy()
+            }),
+            json!({
+                "name": "worker-2",
+                "machine_id": "laptop-1",
+                "harness": "claude-code",
+                "cwd": tmp_dir.to_string_lossy()
+            }),
+        ];
+
+        let ev1 = WakeWireEvent {
+            event_id: 10,
+            session: "worker-1".into(),
+            namespace: "proj:acme".into(),
+            channel: "#payments-sync".into(),
+            ref_id: 101,
+            reason: "mention".into(),
+        };
+        let ev2 = WakeWireEvent {
+            event_id: 11,
+            session: "worker-2".into(),
+            namespace: "proj:acme".into(),
+            channel: "#payments-sync".into(),
+            ref_id: 102,
+            reason: "mention".into(),
+        };
+        let doorbell1 = format_wake_doorbell(&ev1);
+        let doorbell2 = format_wake_doorbell(&ev2);
+
+        // 1. First wake spawns successfully
+        assert_eq!(
+            backend.ring(&ev1, &doorbell1, &sessions, "laptop-1"),
+            WakeDeliveryOutcome::Rang
+        );
+        assert_eq!(backend.active_count(), 1);
+
+        // 2. Concurrent wake for same session -> Busy
+        assert_eq!(
+            backend.ring(&ev1, &doorbell1, &sessions, "laptop-1"),
+            WakeDeliveryOutcome::Busy
+        );
+
+        // 3. Concurrent wake for second session when max_concurrent=1 -> Busy
+        assert_eq!(
+            backend.ring(&ev2, &doorbell2, &sessions, "laptop-1"),
+            WakeDeliveryOutcome::Busy
+        );
+
+        // 4. Wait for child to finish and slot to release
+        let wait_start = Instant::now();
+        while backend.active_count() > 0 && wait_start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(backend.active_count(), 0, "headless slot was not released after exit");
+        assert_eq!(
+            backend.captured_cli_session_id("proj:acme", "worker-1"),
+            Some("conv-wake-77".to_string())
+        );
+
+        // 5. Second wake for worker-1 automatically resumes conv-wake-77
+        let ev3 = WakeWireEvent {
+            event_id: 12,
+            session: "worker-1".into(),
+            namespace: "proj:acme".into(),
+            channel: "#payments-sync".into(),
+            ref_id: 103,
+            reason: "mention".into(),
+        };
+        assert_eq!(
+            backend.ring(&ev3, &format_wake_doorbell(&ev3), &sessions, "laptop-1"),
+            WakeDeliveryOutcome::Rang
+        );
+        let wait_start2 = Instant::now();
+        while backend.active_count() > 0 && wait_start2.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(backend.active_count(), 0);
+
+        let captured = std::fs::read_to_string(&capture_file).unwrap();
+        assert!(captured.contains("API_KEY=STRIPPED"), "subscription_only failed to strip ANTHROPIC_API_KEY: {}", captured);
+        assert!(captured.contains("MEMNOS_URL=http://100.64.0.2:8900"));
+        assert!(captured.contains("MEMNOS_SESSION=worker-1"));
+        assert!(captured.contains("MEMNOS_NS=proj:acme"));
+        assert!(captured.contains("MEMNOS_HEADLESS=1"));
+        assert!(captured.contains(&format!("STDIN={}", doorbell1)));
+        assert!(captured.contains("--resume conv-wake-77"), "second run did not resume captured session_id: {}", captured);
+        assert!(!captured.contains("--dangerously-skip-permissions"));
+
+        // 6. Log file exists and redacted bearer token
+        let log_contents = std::fs::read_to_string(log_dir.join("worker-1.log")).unwrap();
+        assert!(!log_contents.contains(secret_tok), "headless log leaked bearer token!");
+        assert!(log_contents.contains("debug-leak-<redacted>"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_backend_watchdog_kills_hung_child_and_releases_slot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("memnos-headless-timeout-{}", uniq));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script_path = tmp_dir.join("hung-agent.sh");
+        std::fs::write(&script_path, "#!/bin/sh\nsleep 15\n").unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let mut cfg = HeadlessWakeConfig::new("http://100.64.0.2:8900".into(), "tok".into());
+        cfg.default_harness = Some("claude-code".into());
+        cfg.default_cwd = Some(tmp_dir.clone());
+        cfg.timeout = Duration::from_millis(250);
+        cfg.harness_bin_override = Some(script_path);
+
+        let backend = HeadlessWakeBackend::new(cfg);
+        let sessions = vec![json!({
+            "name": "worker-hung",
+            "machine_id": "laptop-1",
+            "harness": "claude-code",
+            "cwd": tmp_dir.to_string_lossy()
+        })];
+        let ev = WakeWireEvent {
+            event_id: 99,
+            session: "worker-hung".into(),
+            namespace: "proj:acme".into(),
+            channel: "#payments-sync".into(),
+            ref_id: 200,
+            reason: "mention".into(),
+        };
+
+        assert_eq!(
+            backend.ring(&ev, &format_wake_doorbell(&ev), &sessions, "laptop-1"),
+            WakeDeliveryOutcome::Rang
+        );
+        let start = Instant::now();
+        while backend.active_count() > 0 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(backend.active_count(), 0, "watchdog failed to reap hung headless child");
+        assert!(start.elapsed() < Duration::from_secs(2), "watchdog took too long to kill hung child");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

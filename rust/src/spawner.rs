@@ -176,7 +176,7 @@ pub fn normalize_harness_key(raw: &str) -> &'static str {
     }
 }
 
-fn sanitize_session_id(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_session_id(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() || t.len() > 128 || t.starts_with('-') {
         return None;
