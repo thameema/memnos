@@ -127,6 +127,12 @@ struct GatewayState {
 fn resolve_bind_host(raw: Option<&str>) -> String {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .unwrap_or(s)
+        })
+        .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1")
         .to_string()
 }
@@ -727,7 +733,7 @@ pub async fn run_gateway(public_port: u16) -> Result<(), String> {
     );
     if !is_loopback_bind_host(&bind_host) {
         eprintln!(
-            "[memnos-gateway] WARNING: bound to non-loopback {} over plain HTTP — bearer tokens cross the network unencrypted unless protected by Tailscale/WireGuard or a TLS reverse proxy.",
+            "[memnos-gateway] WARNING: bound to non-loopback {} over plain HTTP — bearer tokens (including /__gateway__/* control routes, gated by constant-time control_token check) cross the network unencrypted unless protected by Tailscale/WireGuard or a TLS reverse proxy.",
             bind_host
         );
     }
@@ -914,6 +920,7 @@ mod tests {
         assert_eq!(resolve_bind_host(Some("   ")), "127.0.0.1");
         assert_eq!(resolve_bind_host(Some("0.0.0.0")), "0.0.0.0");
         assert_eq!(resolve_bind_host(Some(" 100.64.0.10 ")), "100.64.0.10");
+        assert_eq!(resolve_bind_host(Some("[::1]")), "::1");
         assert!(is_loopback_bind_host("127.0.0.1"));
         assert!(is_loopback_bind_host("localhost"));
         assert!(is_loopback_bind_host("::1"));
