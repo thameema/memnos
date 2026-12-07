@@ -861,20 +861,22 @@ pub fn is_actionable_for_wake_event(
         return false;
     }
     let lower = content.to_ascii_lowercase();
-    if lower.contains("no reply needed")
-        || lower.contains("no response needed")
-        || lower.contains("[no-wake]")
-        || lower.contains("[nowake]")
+    let norm_intent = intent.trim().to_ascii_lowercase();
+    let is_non_actionable_intent = matches!(
+        norm_intent.as_str(),
+        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
+    );
+    if is_non_actionable_intent
+        && (lower.contains("no reply needed")
+            || lower.contains("no response needed")
+            || lower.contains("[no-wake]")
+            || lower.contains("[nowake]"))
     {
         return false;
     }
-    let norm_intent = intent.trim().to_ascii_lowercase();
     let mention = format!("@{}", target.to_ascii_lowercase());
     let mentioned = !target.is_empty() && lower.contains(&mention);
-    if matches!(
-        norm_intent.as_str(),
-        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
-    ) {
+    if is_non_actionable_intent {
         return mentioned;
     }
     if is_inbox || channel.starts_with('@') || channel == "#general" {
@@ -1378,6 +1380,25 @@ impl Control {
                  SELECT 1 FROM memnos_control.role_grants rg
                  JOIN memnos_control.role_members rm ON rm.role_id = rg.role_id
                  WHERE rm.principal_id=$1 AND rg.namespace='*' AND rg.can_read
+                 LIMIT 1",
+                params![principal_id],
+            )
+            .await?;
+        Ok(r.is_some())
+    }
+
+    /// Owner/write-admin = `principals.kind = 'admin'` OR a `*` WRITE grant (direct or via a role).
+    /// Read-only cross-namespace (`*` with `can_read=true, can_write=false`) is explicitly NOT owner-admin.
+    pub async fn is_owner_admin_on(c: &impl GenericClient, principal_id: i64) -> CResult<bool> {
+        let r = c
+            .query_opt(
+                "SELECT 1 FROM memnos_control.principals WHERE id=$1 AND kind='admin'
+                 UNION ALL
+                 SELECT 1 FROM memnos_control.grants WHERE principal_id=$1 AND namespace='*' AND can_write
+                 UNION ALL
+                 SELECT 1 FROM memnos_control.role_grants rg
+                 JOIN memnos_control.role_members rm ON rm.role_id = rg.role_id
+                 WHERE rm.principal_id=$1 AND rg.namespace='*' AND rg.can_write
                  LIMIT 1",
                 params![principal_id],
             )
@@ -3645,24 +3666,26 @@ pub fn is_actionable_for_wake(
         return false;
     }
     let lower = content.to_ascii_lowercase();
-    if lower.contains("no reply needed")
-        || lower.contains("no response needed")
-        || lower.contains("[no-wake]")
-        || lower.contains("[nowake]")
+    let norm_intent = intent.trim().to_ascii_lowercase();
+    let is_non_actionable_intent = matches!(
+        norm_intent.as_str(),
+        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
+    );
+    if is_non_actionable_intent
+        && (lower.contains("no reply needed")
+            || lower.contains("no response needed")
+            || lower.contains("[no-wake]")
+            || lower.contains("[nowake]"))
     {
         return false;
     }
-    let norm_intent = intent.trim().to_ascii_lowercase();
     let mention_tag = format!("@{}", target.to_ascii_lowercase());
     let explicitly_mentioned = !target.is_empty() && lower.contains(&mention_tag);
     // Broadcasts on #general always wake unless marked no_wake / status
     if channel == "#general" {
         return !matches!(norm_intent.as_str(), "status" | "ack" | "fyi");
     }
-    if matches!(
-        norm_intent.as_str(),
-        "status" | "ack" | "done" | "fyi" | "heartbeat" | "note"
-    ) {
+    if is_non_actionable_intent {
         return explicitly_mentioned;
     }
     if is_inbox || channel.starts_with('@') {
@@ -3675,35 +3698,25 @@ pub fn is_actionable_for_wake(
     ) || explicitly_mentioned
 }
 
-/// Sanitize arbitrary message content into a single safe line for terminal doorbell delivery
-/// (strips control chars / newlines so terminal `send-keys` never injects unintended Enters).
-pub fn sanitize_wake_snippet(raw: &str, max_chars: usize) -> String {
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars + 16));
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if ch.is_control() || ch.is_whitespace() {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-        } else {
-            cleaned.push(ch);
-            prev_space = false;
-        }
+/// Strictly sanitize a wake doorbell identifier (`session`, `sender`, `channel`, `intent`, `namespace`)
+/// to `[A-Za-z0-9_.:#@-]` bounded to `max_chars` so terminal `send-keys` can never inject newlines,
+/// whitespace, ANSI escapes, or shell/prompt instructions.
+pub fn sanitize_wake_ident(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '#' | '@' | '-'))
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
     }
-    let trimmed = cleaned.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = trimmed.chars().take(keep).collect();
-    out.push('…');
-    out
 }
 
 /// Format a metadata-only wake doorbell (ZERO message content on the wake wire or terminal
-/// scrollback, per security invariant Test I). The agent reads full message content via its
-/// normal PreInvocation `<memnos:inbox>` injection / MCP poll.
+/// scrollback, per security invariant Test I). Every interpolated identifier is strictly sanitized
+/// to `[A-Za-z0-9_.:#@-]` to prevent Enter/prompt injection.
 pub fn format_inline_wake_doorbell(
     session_name: &str,
     namespace: &str,
@@ -3713,16 +3726,21 @@ pub fn format_inline_wake_doorbell(
         return String::new();
     }
     let lead = &items[0];
+    let safe_target = sanitize_wake_ident(session_name.trim_start_matches('@'), 64);
+    let safe_ns = sanitize_wake_ident(namespace, 128);
     let refs: Vec<String> = items
         .iter()
         .take(5)
         .map(|it| {
+            let safe_sender = sanitize_wake_ident(it.sender.trim_start_matches('@'), 64);
+            let safe_intent = sanitize_wake_ident(&it.intent, 32);
             let src = if it.is_inbox {
-                format!("DM @{}", it.sender.trim_start_matches('@'))
+                format!("DM @{}", safe_sender)
             } else {
-                format!("{} @{}", it.channel, it.sender.trim_start_matches('@'))
+                let safe_ch = sanitize_wake_ident(&it.channel, 64);
+                format!("{} @{}", safe_ch, safe_sender)
             };
-            format!("#{} ({}, {})", it.id, src, it.intent)
+            format!("#{} ({}, {})", it.id, src, safe_intent)
         })
         .collect();
     let extra = if items.len() > 5 {
@@ -3733,8 +3751,8 @@ pub fn format_inline_wake_doorbell(
     format!(
         "[MEMNOS wake #{} -> @{} | {}] {}{} — poll and process via memnos MCP.",
         lead.id,
-        session_name.trim_start_matches('@'),
-        namespace,
+        safe_target,
+        safe_ns,
         refs.join(", "),
         extra
     )
@@ -4775,7 +4793,7 @@ impl Control {
         }
         let claim_st = if o.claimable { "pending" } else { "none" };
         Self::verify_session_owner(c, namespace, &sender, principal_id, true).await?;
-        if channel == "#general" && !Self::is_admin_on(c, principal_id).await? {
+        if channel == "#general" && !Self::is_owner_admin_on(c, principal_id).await? {
             return Err(ControlError::Forbidden(
                 "channel '#general' is the owner's broadcast channel — only admin/owner principals may publish to #general (use an owner-subscribed #topic channel or @handle instead)".into(),
             ));
@@ -9676,13 +9694,33 @@ mod tests {
             &json!({}),
             false
         ));
+        // Should-Fix C: "no reply needed" suppresses non-actionable intents (e.g. status/done),
+        // NEVER drops real actionable intents (task/review_request) unless metadata.no_wake=true
         assert!(!is_actionable_for_wake(
             "agy-webapp",
             "#payments-sync",
             "claude-webapp",
-            "message",
-            "Thanks! No reply needed.",
+            "status",
+            "@agy-webapp Thanks! No reply needed.",
             &json!({}),
+            false
+        ));
+        assert!(is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "task",
+            "Please fix bug, no reply needed after merge",
+            &json!({}),
+            false
+        ));
+        assert!(!is_actionable_for_wake(
+            "agy-webapp",
+            "#payments-sync",
+            "claude-webapp",
+            "task",
+            "Explicit metadata suppression",
+            &json!({"no_wake": true}),
             false
         ));
         assert!(is_actionable_for_wake(
@@ -9725,6 +9763,24 @@ mod tests {
             !msg.contains("TOP_SECRET_MESSAGE_BODY_DO_NOT_LEAK"),
             "wake doorbell must never embed message content: {msg}"
         );
+
+        // Must-Fix A: terminal injection via sender/channel/intent is strictly sanitized to a single clean line
+        let injected = format_inline_wake_doorbell(
+            "agy-webapp\nwhoami",
+            "proj:payments-sync\r\nid",
+            &[WakeInlineItem {
+                id: 99,
+                channel: "#pay\nrm -rf /".into(),
+                sender: "x\nrm -rf /".into(),
+                intent: "task\x1b[31m; ls".into(),
+                content: "body".into(),
+                is_inbox: false,
+            }],
+        );
+        assert!(!injected.contains('\n') && !injected.contains('\r') && !injected.contains('\x1b'));
+        assert!(!injected.contains("rm -rf"), "injected payload survived sanitization: {injected}");
+        assert!(!injected.contains(';'), "semicolon survived sanitization: {injected}");
+        assert!(!injected.contains('/'), "slash survived sanitization: {injected}");
 
         // Retry backoff schedule
         assert_eq!(next_wake_retry_backoff_secs(0), Some(0));
@@ -9790,6 +9846,32 @@ mod tests {
         assert!(
             matches!(err_agent, ControlError::Forbidden(ref m) if m.contains("owner's broadcast channel")),
             "expected Forbidden for non-admin agent on #general, got {err_agent:?}"
+        );
+
+        // 2b. Must-Fix B: read-only wildcard (`*` can_read=true, can_write=false) MUST STILL be denied on #general
+        let p_ro_star = Control::create_principal(
+            &pool,
+            &format!("gen-ro-star-{}", std::process::id()),
+            "agent",
+        )
+        .await
+        .unwrap();
+        Control::grant(&pool, p_ro_star, "*", true, false).await.unwrap();
+        Control::grant(&pool, p_ro_star, &ns, true, true).await.unwrap();
+        let err_ro_star = Control::channel_publish(
+            &pool,
+            &ns,
+            "#general",
+            "ro-reader",
+            p_ro_star,
+            "read-only star should never broadcast to #general",
+            &PublishOpts::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_ro_star, ControlError::Forbidden(ref m) if m.contains("owner's broadcast channel")),
+            "expected Forbidden for read-only * grant on #general, got {err_ro_star:?}"
         );
 
         // 3. Non-admin spoofing sender_session="owner" + metadata.owner_directed=true MUST STILL be denied

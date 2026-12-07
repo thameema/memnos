@@ -1814,13 +1814,16 @@ async fn run_wake_sweep(
     for r in &rows {
         let cwd_s: String = r.try_get("cwd").unwrap_or_default();
         let mid_s: String = r.try_get("machine_id").unwrap_or_default();
-        if !mid_s.is_empty() && mid_s != local_mid {
+        let same_host = !mid_s.is_empty() && mid_s == local_mid;
+        if !mid_s.is_empty() && !same_host {
             continue;
         }
         let pid_r: Option<i64> = r.try_get("pid").ok().flatten();
-        if let Some(p) = pid_r {
-            if p > 1 && p <= u32::MAX as i64 && !is_local_pid_alive(p as u32) {
-                continue;
+        if same_host {
+            if let Some(p) = pid_r {
+                if p > 1 && p <= u32::MAX as i64 && !is_local_pid_alive(p as u32) {
+                    continue;
+                }
             }
         }
         if !cwd_s.is_empty() {
@@ -1869,18 +1872,23 @@ async fn run_wake_sweep(
         let pid: Option<i64> = r.try_get("pid").ok().flatten();
         let ttl_lapsed: bool = r.try_get("ttl_lapsed").unwrap_or(false);
 
-        if !mid.is_empty() && mid != local_mid {
+        let same_host = !mid.is_empty() && mid == local_mid;
+        if !mid.is_empty() && !same_host {
             continue;
         }
-        let pid_alive = match pid {
-            Some(p) if p > 1 && p <= u32::MAX as i64 => is_local_pid_alive(p as u32),
-            _ => false,
+        let pid_alive = if same_host {
+            match pid {
+                Some(p) if p > 1 && p <= u32::MAX as i64 => is_local_pid_alive(p as u32),
+                _ => false,
+            }
+        } else {
+            false
         };
-        if pid.is_some() && !pid_alive {
+        if same_host && pid.is_some() && !pid_alive {
             continue;
         }
         if ttl_lapsed {
-            if !pid_alive {
+            if !same_host || !pid_alive {
                 continue;
             }
             // Refresh TTL so a live idle terminal waiting >30m never silently stops receiving wakes
