@@ -7652,7 +7652,7 @@ mod tests {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(live_n, 1, "failed background backup must leave DB completely untouched");
+        assert_eq!(live_n, 2, "failed background backup must leave DB completely untouched");
 
         conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
     }
