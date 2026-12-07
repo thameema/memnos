@@ -2543,6 +2543,7 @@ mod tests {
 
         let script = format!(
             "#!/bin/sh\n\
+             PATH=/usr/bin:/bin\n\
              STDIN_DATA=$(cat)\n\
              {{\n\
                echo \"ARGS=$*\"\n\
@@ -2716,7 +2717,7 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!("memnos-headless-timeout-{}", uniq));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let script_path = tmp_dir.join("hung-agent.sh");
-        std::fs::write(&script_path, "#!/bin/sh\nsleep 15\n").unwrap();
+        std::fs::write(&script_path, "#!/bin/sh\nPATH=/usr/bin:/bin\nsleep 15\n").unwrap();
         let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms).unwrap();
