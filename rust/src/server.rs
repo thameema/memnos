@@ -127,6 +127,37 @@ pub fn is_within_optimize_window(window: Option<&str>, hour: u32, minute: u32) -
     }
 }
 
+pub const OPTIMIZER_ADVISORY_LOCK_ID: i64 = 763_666_704;
+
+/// Acquire the global optimizer advisory lock on a **dedicated, non-pooled** PostgreSQL connection.
+/// Because the connection is never returned to a pool, dropping the returned `Client` (on normal
+/// completion, error, cancellation, or panic) closes the PG session and automatically releases the
+/// advisory lock—preventing stuck locks on pooled connections while serializing CLI `--execute`
+/// against background server passes.
+pub async fn acquire_optimizer_advisory_lock(
+    pg_dsn: &str,
+) -> Result<Option<tokio_postgres::Client>, String> {
+    let (client, connection) = tokio_postgres::connect(pg_dsn, tokio_postgres::NoTls)
+        .await
+        .map_err(|e| format!("optimizer lock connect failed: {}", e))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let locked: bool = client
+        .query_one(
+            "SELECT pg_try_advisory_lock($1)",
+            &[&OPTIMIZER_ADVISORY_LOCK_ID],
+        )
+        .await
+        .map_err(|e| format!("optimizer advisory lock query failed: {}", e))?
+        .get(0);
+    if locked {
+        Ok(Some(client))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Run a single background optimizer cycle with mandatory verified-backup enforcement (PR #255 Finding 3):
 /// - When `opts.dry_run == true`, runs read-only dry-run analysis.
 /// - When `opts.dry_run == false`, first runs a read-only dry-run pre-check; if any candidates exist,
@@ -4023,6 +4054,9 @@ async fn api_post_handler(
         }
     }
 
+    if !matches!(path, "/health" | "/status") {
+        st.touch_activity();
+    }
     let result: Result<(StatusCode, Value), Response> = match path {
         "/remember" | "/memory/write" => {
             st.touch_activity();
@@ -5974,8 +6008,8 @@ pub async fn run_server_opts(
             let interval_secs: u64 = env::var("MEMNOS_OPTIMIZE_INTERVAL_SECS")
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(3600)
-                .clamp(60, 86_400);
+                .unwrap_or(86_400)
+                .clamp(60, 86_400 * 7);
             let batch_limit: usize = env::var("MEMNOS_OPTIMIZE_BATCH")
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
@@ -5991,17 +6025,26 @@ pub async fn run_server_opts(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let opt_store = store.clone();
-            let opt_pool = pool.clone();
             let opt_dsn = pg_dsn.clone();
             let opt_ready = embed_configured.clone();
             let opt_activity = last_activity_epoch_secs.clone();
+            let mut opt_shutdown = shutdown_rx.clone();
 
             tokio::spawn(async move {
                 use chrono::Timelike;
-                const OPTIMIZER_ADVISORY_LOCK_ID: i64 = 763_666_704;
                 let mut last_run = Instant::now() - Duration::from_secs(interval_secs);
                 loop {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    tokio::select! {
+                        _ = opt_shutdown.changed() => {
+                            if *opt_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    if *opt_shutdown.borrow() {
+                        break;
+                    }
                     if !opt_ready.load(Ordering::Acquire) {
                         continue;
                     }
@@ -6017,17 +6060,9 @@ pub async fn run_server_opts(
                     if now_ep.saturating_sub(last_ep) < idle_secs {
                         continue;
                     }
-                    let Ok(lock_conn) = opt_pool.get().await else {
+                    let Ok(Some(_lock_conn)) = acquire_optimizer_advisory_lock(&opt_dsn).await else {
                         continue;
                     };
-                    let locked: bool = lock_conn
-                        .query_one("SELECT pg_try_advisory_lock($1)", &[&OPTIMIZER_ADVISORY_LOCK_ID])
-                        .await
-                        .map(|r| r.get(0))
-                        .unwrap_or(false);
-                    if !locked {
-                        continue;
-                    }
                     let opts = crate::store::OptimizeOpts {
                         dry_run,
                         batch_limit,
@@ -6054,10 +6089,9 @@ pub async fn run_server_opts(
                         },
                     )
                     .await;
-                    let _ = lock_conn
-                        .execute("SELECT pg_advisory_unlock($1)", &[&OPTIMIZER_ADVISORY_LOCK_ID])
-                        .await;
-                    drop(lock_conn);
+                    // `_lock_conn` is a dedicated non-pooled PG connection; dropping it closes the
+                    // session and releases the advisory lock cleanly on every exit path.
+                    drop(_lock_conn);
                     last_run = Instant::now();
                     match res {
                         Ok(report) => {

@@ -5955,7 +5955,13 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             let store = BrainStore::new(pool.clone(), None, embedder, extractor)?;
 
             let mut pre_backup_path: Option<String> = None;
-            if execute {
+            let _opt_lock = if execute {
+                let lock = memnos_core::server::acquire_optimizer_advisory_lock(&pg_dsn)
+                    .await?
+                    .ok_or_else(|| {
+                        "another memnos optimize pass is already running (advisory lock held); try again later"
+                            .to_string()
+                    })?;
                 if !as_json {
                     println!("[memnos] taking verified PostgreSQL backup before optimize (keep=1)...");
                 }
@@ -5970,7 +5976,10 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                 if !as_json {
                     println!("[memnos] ✓ backup verified: {}", bpath.display());
                 }
-            }
+                Some(lock)
+            } else {
+                None
+            };
 
             let opts = memnos_core::store::OptimizeOpts {
                 dry_run: !execute,

@@ -5356,7 +5356,7 @@ impl BrainStore {
                               AND expired_at IS NULL
                               AND valid_to IS NULL
                               AND constraint_retired_at IS NULL
-                              AND COALESCE(memory_type, '') <> 'constraint'
+                              AND COALESCE(memory_type, '') NOT IN ('constraint', 'decision', 'fix', 'incident', 'preference')
                          )
                          SELECT keep_id, id AS dup_id, source_turn_ids
                          FROM ranked
@@ -5424,7 +5424,7 @@ impl BrainStore {
                             FROM {s}.semantic
                             WHERE namespace = $1
                               AND kind = 'fact'
-                              AND COALESCE(memory_type, '') <> 'constraint'
+                              AND COALESCE(memory_type, '') NOT IN ('constraint', 'decision', 'fix', 'incident', 'preference')
                               AND constraint_retired_at IS NULL
                               AND valid_to IS NULL
                               AND expired_at IS NULL
@@ -5640,6 +5640,7 @@ impl BrainStore {
                 for dr in dead_rows {
                     dead_map.insert(dr.get::<_, String>("relname"), dr.get::<_, i64>("dead"));
                 }
+                let _ = c.batch_execute("SET statement_timeout = '30s';").await;
                 for tbl in ["semantic", "entities", "mentions", "edges", "episodic"] {
                     if is_interrupted() {
                         yielded = true;
@@ -5656,6 +5657,7 @@ impl BrainStore {
                     };
                     let _ = c.batch_execute(&sql).await;
                 }
+                let _ = c.batch_execute("RESET statement_timeout;").await;
             }
         }
 

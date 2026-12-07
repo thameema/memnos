@@ -398,8 +398,11 @@ pub fn is_wake_doorbell_noise(statement: &str) -> bool {
     if lower.contains("poll and process via memnos mcp") {
         return true;
     }
-    if lower.contains("new memnos message")
-        && (lower.contains("poll") || lower.contains("memnos mcp") || lower.contains('#'))
+    if lower.starts_with("[memnos wake #") {
+        return true;
+    }
+    if lower.contains("new memnos message (#")
+        && (lower.contains("for @") || lower.contains("poll") || lower.contains("memnos mcp"))
     {
         return true;
     }
@@ -729,6 +732,9 @@ mod tests {
         ));
         assert!(!is_wake_doorbell_noise(
             "AcmeApp deployed v0.2.6 to staging after PR #42 merged."
+        ));
+        assert!(!is_wake_doorbell_noise(
+            "Bug #212: new memnos message not delivered"
         ));
 
         // Assistant dropped predicate is chatter even with an identifier
