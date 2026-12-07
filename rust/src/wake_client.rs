@@ -263,13 +263,34 @@ impl SseParser {
 }
 
 /// Format the one-line status log emitted when the SSE stream receives `event: ready`.
+/// Strips any URL userinfo (`user:pass@`), query string, and fragment before logging.
 pub fn format_sse_connected_log(
     base_url: &str,
     machine_id: &str,
     cursor: i64,
     server_max_event_id: i64,
 ) -> String {
-    let clean_url = base_url.split('?').next().unwrap_or(base_url);
+    let no_query = base_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(base_url);
+    let clean_url = if let Some(scheme_pos) = no_query.find("://") {
+        let after_scheme = &no_query[scheme_pos + 3..];
+        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            format!(
+                "{}{}{}",
+                &no_query[..scheme_pos + 3],
+                &authority[at_pos + 1..],
+                &after_scheme[authority_end..]
+            )
+        } else {
+            no_query.to_string()
+        }
+    } else {
+        no_query.to_string()
+    };
     format!(
         "[memnos-wake] connected SSE stream to {} (machine_id={}, cursor={}, server_max_event_id={})",
         clean_url, machine_id, cursor, server_max_event_id
@@ -1553,7 +1574,7 @@ mod tests {
     #[test]
     fn sse_connected_log_includes_cursor_and_strips_query() {
         let line = format_sse_connected_log(
-            "http://100.64.0.2:8900?token=should-not-appear",
+            "http://alice:supersecret@100.64.0.2:8900?token=should-not-appear",
             "laptop-1",
             42,
             50,
@@ -1563,5 +1584,7 @@ mod tests {
             "[memnos-wake] connected SSE stream to http://100.64.0.2:8900 (machine_id=laptop-1, cursor=42, server_max_event_id=50)"
         );
         assert!(!line.contains("should-not-appear"));
+        assert!(!line.contains("supersecret"));
+        assert!(!line.contains("alice"));
     }
 }
