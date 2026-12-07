@@ -184,26 +184,34 @@ where
         .optimize_namespace(ns_filter, &pre_opts, activity_guard)
         .await?;
     let t = &pre["totals"];
-    let candidates = t["wake_noise"].as_u64().unwrap_or(0)
-        + t["assistant_chatter"].as_u64().unwrap_or(0)
+    let wake_noise = t["wake_noise"].as_u64().unwrap_or(0);
+    let destructive_beyond_wake = t["assistant_chatter"].as_u64().unwrap_or(0)
         + t["exact_duplicates"].as_u64().unwrap_or(0)
         + t["near_duplicates"].as_u64().unwrap_or(0)
-        + t["cold_embeddings"].as_u64().unwrap_or(0);
+        + t["cold_embeddings"].as_u64().unwrap_or(0)
+        + t["invalid_entities"].as_u64().unwrap_or(0);
+    let candidates = wake_noise + destructive_beyond_wake;
     if candidates == 0 || pre["yielded"].as_bool().unwrap_or(false) {
         return Ok(pre);
     }
 
-    let backup_path = take_backup().await.map_err(|e| {
-        format!(
-            "background optimizer aborted before destructive pass (verified backup failed): {}",
-            e
-        )
-    })?;
+    // Only run a full verified pg_dump when destructive changes beyond wake-noise exist
+    // (avoiding multi-GB dumps for pure wake-doorbell soft-expirations).
+    let backup_path = if destructive_beyond_wake > 0 {
+        Some(take_backup().await.map_err(|e| {
+            format!(
+                "background optimizer aborted before destructive pass (verified backup failed): {}",
+                e
+            )
+        })?)
+    } else {
+        None
+    };
     let mut report = store.optimize_namespace(ns_filter, opts, activity_guard).await?;
-    if let Some(obj) = report.as_object_mut() {
+    if let (Some(obj), Some(bp)) = (report.as_object_mut(), backup_path) {
         obj.insert(
             "pre_backup".into(),
-            json!(backup_path.to_string_lossy().to_string()),
+            json!(bp.to_string_lossy().to_string()),
         );
     }
     Ok(report)
@@ -7605,7 +7613,9 @@ mod tests {
         c.execute(
             &format!(
                 "INSERT INTO {schema}.semantic(namespace, kind, statement, subject_entity, predicate, object, source_speaker, created_at, salience, restatements, embedding)
-                 VALUES($1, 'fact', 'New Memnos message (#99) for @agy-webapp — poll and process via memnos MCP.', 'agy-webapp', '', '', 'assistant', now() - interval '2 days', 0.5, 0, $2::text::vector(384))"
+                 VALUES
+                   ($1, 'fact', 'AcmeApp uses Postgres 16.', 'AcmeApp', 'uses', 'Postgres 16', 'user', now() - interval '2 days', 0.5, 0, $2::text::vector(384)),
+                   ($1, 'fact', 'AcmeApp uses Postgres 16.', 'AcmeApp', 'uses', 'Postgres 16', 'user', now() - interval '1 day', 0.5, 0, $2::text::vector(384))"
             ),
             &[&ns, &v_lit_str],
         )

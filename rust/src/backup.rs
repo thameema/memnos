@@ -139,6 +139,19 @@ pub fn copy_private_file(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 pub fn prune_old_backups(backups_dir: &Path, keep: usize, protect_path: Option<&Path>) -> usize {
+    prune_old_backups_with_prefix(backups_dir, keep, protect_path, None)
+}
+
+/// Prune verified `.dump` backups keeping the `keep` newest dumps. When `label_prefix` is
+/// `Some(prefix)` (e.g. `"memnos-pre-auto-optimize-"`), only files starting with that prefix
+/// are eligible for pruning so background auto-optimize runs NEVER delete an operator's
+/// manual or pre-upgrade restore point.
+pub fn prune_old_backups_with_prefix(
+    backups_dir: &Path,
+    keep: usize,
+    protect_path: Option<&Path>,
+    label_prefix: Option<&str>,
+) -> usize {
     if keep == 0 {
         return 0;
     }
@@ -147,6 +160,7 @@ pub fn prune_old_backups(backups_dir: &Path, keep: usize, protect_path: Option<&
     };
     let protect_canon = protect_path.and_then(|p| fs::canonicalize(p).ok());
     let mut valid_dumps: Vec<(bool, std::time::SystemTime, String, PathBuf)> = Vec::new();
+    let mut all_existing_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut removed = 0usize;
 
     for entry in entries.flatten() {
@@ -158,6 +172,14 @@ pub fn prune_old_backups(backups_dir: &Path, keep: usize, protect_path: Option<&
             .to_string();
         if !name.ends_with(".dump") {
             continue;
+        }
+        if let Some(prefix) = label_prefix {
+            if !name.starts_with(prefix) {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    all_existing_stems.insert(stem.to_string());
+                }
+                continue;
+            }
         }
         let is_protected = protect_path.map(|pp| pp == p).unwrap_or(false)
             || (protect_canon.is_some() && fs::canonicalize(&p).ok() == protect_canon);
@@ -201,13 +223,18 @@ pub fn prune_old_backups(backups_dir: &Path, keep: usize, protect_path: Option<&
     }
 
     // Also remove any orphaned `memnos-*.config.json` snapshots whose `.dump` was already deleted
+    // (scoped to `label_prefix` when specified so unrelated backups' config snapshots stay intact)
     if let Ok(entries2) = fs::read_dir(backups_dir) {
         for entry in entries2.flatten() {
             let p = entry.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.starts_with("memnos-") && name.ends_with(".config.json") {
+            let matches_scope = match label_prefix {
+                Some(prefix) => name.starts_with(prefix),
+                None => name.starts_with("memnos-"),
+            };
+            if matches_scope && name.ends_with(".config.json") {
                 let stem = name.trim_end_matches(".config.json");
-                if !kept_stems.contains(stem) {
+                if !kept_stems.contains(stem) && !all_existing_stems.contains(stem) {
                     let _ = fs::remove_file(&p);
                 }
             }
@@ -362,7 +389,17 @@ pub fn take_verified_db_backup_sync_with_bins(
     }
 
     if custom_out.is_none() {
-        let pruned = prune_old_backups(backups_dir, keep.max(1), Some(&target_path));
+        let scoped_prefix = if reason == "pre-auto-optimize" {
+            Some("memnos-pre-auto-optimize-")
+        } else {
+            None
+        };
+        let pruned = prune_old_backups_with_prefix(
+            backups_dir,
+            keep.max(1),
+            Some(&target_path),
+            scoped_prefix,
+        );
         if pruned > 0 {
             eprintln!(
                 "[memnos] pruned {} older database backup(s) (keeping latest {} verified dump).",
@@ -510,6 +547,52 @@ mod tests {
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("dump"))
             .collect();
         assert_eq!(dumps_left.len(), 1, "failed new dump must be cleaned up leaving only the previous verified dump");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_optimize_prune_preserves_manual_and_pre_upgrade_backups() {
+        let tmp = std::env::temp_dir().join(format!(
+            "memnos-auto-prune-scope-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let manual_dump = tmp.join("memnos-manual-20261206T222837Z.dump");
+        let manual_cfg = tmp.join("memnos-manual-20261206T222837Z.config.json");
+        let upgrade_dump = tmp.join("memnos-pre-upgrade-20261206T230000Z.dump");
+        let old_auto_dump = tmp.join("memnos-pre-auto-optimize-20261206T231000Z.dump");
+        let old_auto_cfg = tmp.join("memnos-pre-auto-optimize-20261206T231000Z.config.json");
+        let new_auto_dump = tmp.join("memnos-pre-auto-optimize-20261207T020000Z.dump");
+        let new_auto_cfg = tmp.join("memnos-pre-auto-optimize-20261207T020000Z.config.json");
+
+        for p in [
+            &manual_dump,
+            &manual_cfg,
+            &upgrade_dump,
+            &old_auto_dump,
+            &old_auto_cfg,
+            &new_auto_dump,
+            &new_auto_cfg,
+        ] {
+            fs::write(p, b"PGDMP-valid").unwrap();
+        }
+
+        let removed = prune_old_backups_with_prefix(
+            &tmp,
+            1,
+            Some(&new_auto_dump),
+            Some("memnos-pre-auto-optimize-"),
+        );
+        assert_eq!(removed, 1);
+        assert!(manual_dump.is_file(), "manual backup must NEVER be pruned by auto-optimize");
+        assert!(manual_cfg.is_file(), "manual config snapshot must NEVER be pruned by auto-optimize");
+        assert!(upgrade_dump.is_file(), "pre-upgrade backup must NEVER be pruned by auto-optimize");
+        assert!(!old_auto_dump.exists(), "older pre-auto-optimize dump should be pruned");
+        assert!(!old_auto_cfg.exists(), "older pre-auto-optimize config should be pruned");
+        assert!(new_auto_dump.is_file(), "newest pre-auto-optimize dump must be kept");
 
         let _ = fs::remove_dir_all(&tmp);
     }
