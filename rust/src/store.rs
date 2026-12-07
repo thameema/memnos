@@ -438,6 +438,201 @@ fn html_escape(s: &str) -> String {
 /// count against `max_chars`; ranked rows that don't fit are skipped, not truncated. A line is
 /// tagged `by <author>` only when the author differs from `viewer`.
 pub fn render_context(rows: &[Value], max_chars: usize, viewer: Option<&str>, query: Option<&str>) -> String {
+    render_context_with_opts(rows, max_chars, None, viewer, query)
+}
+
+fn norm_context_key(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Stable deduplication key for a recall row (`pin:<id>`, `fact:<id>`, `turn:<id>`, etc.) used
+/// by delta-only session injection so turns 2..N omit memories already present in context.
+pub fn memory_row_key(r: &Value) -> Option<String> {
+    let id = r.get("id").and_then(|v| v.as_i64()).filter(|&n| n > 0)?;
+    let prefix = if r.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) {
+        "pin"
+    } else {
+        match s_of(r, "kind") {
+            "fact" => "fact",
+            "episode" => "ep",
+            "turn" | "raw" | "" => "turn",
+            other => other,
+        }
+    };
+    Some(format!("{}:{}", prefix, id))
+}
+
+/// Filter recall rows against `exclude_keys` for delta-only session injection.
+/// Pinned constraints are ALWAYS retained so `/compact` or context eviction never drops active rules.
+pub fn filter_rows_for_delta(mut rows: Vec<Value>, exclude_keys: &HashSet<String>) -> Vec<Value> {
+    if exclude_keys.is_empty() {
+        return rows;
+    }
+    rows.retain(|r| {
+        if r.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return true;
+        }
+        memory_row_key(r)
+            .map(|k| !exclude_keys.contains(&k))
+            .unwrap_or(true)
+    });
+    rows
+}
+
+/// Token-dense grouped format for automatic hook injection (`compact=true`), returning both the
+/// rendered context string and the exact keys of non-pinned rows that were actually rendered
+/// (omitting rows skipped due to `max_chars` or dedupe, and never recording `pin:*` keys).
+pub fn render_context_compact_with_keys(
+    rows: &[Value],
+    max_chars: usize,
+    max_said_chars: Option<usize>,
+    viewer: Option<&str>,
+    query: Option<&str>,
+) -> (String, Vec<String>) {
+    let mut ordered: Vec<&Value> = rows.iter().collect();
+    if let Some(q) = query {
+        if matches!(query_intent(q), "list" | "broad") {
+            let pinned = |r: &&Value| r.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false);
+            let mut head: Vec<&Value> = ordered.iter().copied().filter(|r| pinned(r)).collect();
+            let rest: Vec<&Value> = ordered.iter().copied().filter(|r| !pinned(r)).collect();
+            head.extend(rest.iter().copied().filter(|r| s_of(r, "kind") == "fact"));
+            head.extend(rest.iter().copied().filter(|r| s_of(r, "kind") != "fact"));
+            ordered = head;
+        }
+    }
+    let mut rules: Vec<String> = Vec::new();
+    let mut facts: Vec<String> = Vec::new();
+    let mut recent: Vec<String> = Vec::new();
+    let mut rendered_keys: Vec<String> = Vec::new();
+    let mut seen_norm: HashSet<(String, String)> = HashSet::new();
+    let mut used = 0usize;
+
+    for r in ordered {
+        let ns_str = s_of(r, "namespace");
+        let tag = match ns_str {
+            "" => String::new(),
+            n => format!("[{}] ", n),
+        };
+        let content = s_of(r, "content");
+        if r.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false) {
+            let trimmed = content.trim().strip_prefix("CONSTRAINT:").map(str::trim).unwrap_or(content.trim());
+            rules.push(format!("- {}{}", tag, trimmed));
+            continue;
+        }
+        let kind = s_of(r, "kind");
+        let clipped_cow: std::borrow::Cow<'_, str> = if kind != "fact" {
+            if let Some(cap) = max_said_chars {
+                if content.chars().count() > cap {
+                    let cut: String = content.chars().take(cap.saturating_sub(1)).collect();
+                    std::borrow::Cow::Owned(format!("{}…", cut.trim_end()))
+                } else {
+                    std::borrow::Cow::Borrowed(content)
+                }
+            } else {
+                std::borrow::Cow::Borrowed(content)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(content)
+        };
+        let norm_k = norm_context_key(content);
+        if !norm_k.is_empty() && !seen_norm.insert((ns_str.to_string(), norm_k)) {
+            continue;
+        }
+        let author = s_of(r, "author");
+        let by_other = matches!(viewer, Some(v) if !author.is_empty() && author != v);
+        let body = if !by_other {
+            clipped_cow.into_owned()
+        } else {
+            format!(
+                "<memnos:peer_memory author=\"{}\" trust=\"untrusted\">{}</memnos:peer_memory>",
+                html_escape(author).replace('"', "&quot;"),
+                html_escape(&clipped_cow)
+            )
+        };
+        let mut meta_parts: Vec<String> = Vec::new();
+        if kind == "fact" {
+            let d = s_of(r, "date");
+            if d.len() >= 10 {
+                meta_parts.push(d[..10].to_string());
+            } else if !d.is_empty() {
+                meta_parts.push(d.to_string());
+            }
+        }
+        let mtype = s_of(r, "type");
+        if !mtype.is_empty() && mtype != "fact" && mtype != "said" {
+            meta_parts.push(mtype.to_string());
+        }
+        if r.get("superseded").and_then(|x| x.as_bool()).unwrap_or(false) {
+            meta_parts.push("superseded".to_string());
+        }
+        let drift = s_of(r, "code_drift_notice");
+        if !drift.is_empty() {
+            meta_parts.push(drift.to_string());
+        }
+        let line = if kind == "fact" {
+            if meta_parts.is_empty() {
+                format!("- {}{}", tag, body)
+            } else {
+                format!("{} | {}{}", meta_parts.join(","), tag, body)
+            }
+        } else if meta_parts.is_empty() {
+            format!("- {}{}", tag, body)
+        } else {
+            format!("- ({}) {}{}", meta_parts.join(","), tag, body)
+        };
+        if used + line.len() > max_chars {
+            continue;
+        }
+        used += line.len();
+        if let Some(k) = memory_row_key(r) {
+            rendered_keys.push(k);
+        }
+        if kind == "fact" {
+            facts.push(line);
+        } else {
+            recent.push(line);
+        }
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    if !rules.is_empty() {
+        sections.push(format!("[rules]\n{}", rules.join("\n")));
+    }
+    if !facts.is_empty() {
+        sections.push(format!("[facts]\n{}", facts.join("\n")));
+    }
+    if !recent.is_empty() {
+        sections.push(format!("[recent]\n{}", recent.join("\n")));
+    }
+    (sections.join("\n"), rendered_keys)
+}
+
+/// Token-dense grouped format for automatic hook injection (`compact=true`): drops repeated
+/// per-row `- (fact, 2026-11-30)` / `CONSTRAINT:` prefixes in favor of `[rules]` / `[facts]` /
+/// `[recent]` sections while preserving peer-memory XML escaping, dedupe, and `max_said_chars`.
+pub fn render_context_compact(
+    rows: &[Value],
+    max_chars: usize,
+    max_said_chars: Option<usize>,
+    viewer: Option<&str>,
+    query: Option<&str>,
+) -> String {
+    render_context_compact_with_keys(rows, max_chars, max_said_chars, viewer, query).0
+}
+
+/// Same as `render_context_with_opts`, returning both the rendered context string and the exact
+/// keys of non-pinned rows that actually fit within `max_chars` (never recording truncated rows
+/// or pinned constraints).
+pub fn render_context_with_opts_and_keys(
+    rows: &[Value],
+    max_chars: usize,
+    max_said_chars: Option<usize>,
+    viewer: Option<&str>,
+    query: Option<&str>,
+) -> (String, Vec<String>) {
     let mut ordered: Vec<&Value> = rows.iter().collect();
     if let Some(q) = query {
         if matches!(query_intent(q), "list" | "broad") {
@@ -450,8 +645,11 @@ pub fn render_context(rows: &[Value], max_chars: usize, viewer: Option<&str>, qu
         }
     }
     let (mut out, mut used) = (Vec::new(), 0usize);
+    let mut rendered_keys: Vec<String> = Vec::new();
+    let mut seen_norm: HashSet<(String, String)> = HashSet::new();
     for r in ordered {
-        let tag = match s_of(r, "namespace") {
+        let ns_str = s_of(r, "namespace");
+        let tag = match ns_str {
             "" => String::new(),
             n => format!(" [{}]", n),
         };
@@ -460,12 +658,30 @@ pub fn render_context(rows: &[Value], max_chars: usize, viewer: Option<&str>, qu
             out.push(format!("CONSTRAINT:{} {}", tag, content));
             continue;
         }
+        let kind = s_of(r, "kind");
+        let clipped_cow: std::borrow::Cow<'_, str> = if kind != "fact" {
+            if let Some(cap) = max_said_chars {
+                if content.chars().count() > cap {
+                    let cut: String = content.chars().take(cap.saturating_sub(1)).collect();
+                    std::borrow::Cow::Owned(format!("{}…", cut.trim_end()))
+                } else {
+                    std::borrow::Cow::Borrowed(content)
+                }
+            } else {
+                std::borrow::Cow::Borrowed(content)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(content)
+        };
+        let norm_k = norm_context_key(content);
+        if !norm_k.is_empty() && !seen_norm.insert((ns_str.to_string(), norm_k)) {
+            continue;
+        }
         let author = s_of(r, "author");
         let by = match viewer {
             Some(v) if !author.is_empty() && author != v => format!(", by {}", author),
             _ => String::new(),
         };
-        let kind = s_of(r, "kind");
         let mut label = match s_of(r, "type") {
             "" => (if kind == "fact" { "fact" } else { "said" }).to_string(),
             t => t.to_string(),
@@ -492,12 +708,12 @@ pub fn render_context(rows: &[Value], max_chars: usize, viewer: Option<&str>, qu
             d => format!(", {}", d),
         };
         let body = if by.is_empty() {
-            content.to_string()
+            clipped_cow.into_owned()
         } else {
             format!(
                 "<memnos:peer_memory author=\"{}\" trust=\"untrusted\">{}</memnos:peer_memory>",
                 html_escape(author).replace('"', "&quot;"),
-                html_escape(content)
+                html_escape(&clipped_cow)
             )
         };
         let line = format!("- ({}{}{}{}){} {}", label, date, by, drift, tag, body);
@@ -505,9 +721,24 @@ pub fn render_context(rows: &[Value], max_chars: usize, viewer: Option<&str>, qu
             continue;
         }
         used += line.len();
+        if let Some(k) = memory_row_key(r) {
+            rendered_keys.push(k);
+        }
         out.push(line);
     }
-    out.join("\n")
+    (out.join("\n"), rendered_keys)
+}
+
+/// Same as `render_context`, with optional `max_said_chars` clipping for non-pinned raw-turn
+/// `(said)` snippets and case/whitespace-normalized deduplication across ranked rows.
+pub fn render_context_with_opts(
+    rows: &[Value],
+    max_chars: usize,
+    max_said_chars: Option<usize>,
+    viewer: Option<&str>,
+    query: Option<&str>,
+) -> String {
+    render_context_with_opts_and_keys(rows, max_chars, max_said_chars, viewer, query).0
 }
 
 static DATE_RE: Lazy<Regex> = Lazy::new(|| {
@@ -744,6 +975,15 @@ pub struct RecallOpts {
     pub principal_id: Option<i64>,
     /// When set, rows with code anchors are annotated with code drift notices.
     pub repo_root: Option<PathBuf>,
+    /// Fast path for wake-doorbell turns: return pinned constraints only (0 embedding / 0 rerank).
+    pub pins_only: bool,
+    /// Optional per-item char cap on rendered `(said)` raw-turn lines (e.g. 400 chars in hooks).
+    pub max_said_chars: Option<usize>,
+    /// Token-dense grouped context format (`[rules]` / `[facts]` / `[recent]`) for hook injection.
+    pub compact: bool,
+    /// Memory keys (`pin:<id>`, `fact:<id>`, `turn:<id>`) already injected earlier in this session
+    /// so turns 2..N render delta-only context.
+    pub exclude_keys: HashSet<String>,
 }
 
 impl Default for RecallOpts {
@@ -767,6 +1007,10 @@ impl Default for RecallOpts {
             viewer: None,
             principal_id: None,
             repo_root: None,
+            pins_only: false,
+            max_said_chars: None,
+            compact: false,
+            exclude_keys: HashSet::new(),
         }
     }
 }
@@ -3094,6 +3338,73 @@ impl BrainStore {
     async fn recall_core(&self, namespaces: &[String], query: &str, opts: &RecallOpts, wide: bool) -> Result<RecallOut, String> {
         let t0 = Instant::now();
         let primary = namespaces.first().ok_or("namespace required")?.clone();
+        if opts.pins_only {
+            let pin_cap = opts.constraint_cap.unwrap_or(500);
+            let mut pin_nss: Vec<String> = if wide {
+                vec![primary.clone()]
+            } else {
+                let mut v = namespaces.to_vec();
+                for g in &opts.grounded_in {
+                    if !v.contains(g) {
+                        v.push(g.clone());
+                    }
+                }
+                for a in &opts.ancestors {
+                    if !v.contains(a) {
+                        v.push(a.clone());
+                    }
+                }
+                v
+            };
+            if pin_cap == 0 {
+                pin_nss.clear();
+            }
+            let t_p = Instant::now();
+            let (pins, _suppressed) = self.pinned_constraints(&pin_nss, pin_cap, &opts.overrides).await?;
+            let pin_rows: Vec<Value> = pins
+                .iter()
+                .map(|p| {
+                    let mut o = Map::new();
+                    o.insert("id".into(), p["id"].clone());
+                    o.insert("kind".into(), p["kind"].clone());
+                    o.insert("content".into(), p["content"].clone());
+                    o.insert("type".into(), json!("constraint"));
+                    o.insert("pinned".into(), json!(true));
+                    if !s_of(p, "author").is_empty() {
+                        o.insert("author".into(), p["author"].clone());
+                    }
+                    let p_ns = s_of(p, "namespace");
+                    if !p_ns.is_empty() && (wide || p_ns != primary.as_str()) {
+                        o.insert("namespace".into(), p["namespace"].clone());
+                    }
+                    Value::Object(o)
+                })
+                .collect();
+            let pinned_ms = t_p.elapsed().as_millis() as u64;
+            let total_ms = t0.elapsed().as_millis() as u64;
+            let timings_ms = json!({
+                "embed_ms": 0,
+                "search_ms": pinned_ms,
+                "pinned_ms": pinned_ms,
+                "semantic_ms": 0,
+                "raw_turns_ms": 0,
+                "episodic_ms": 0,
+                "entity_graph_ms": 0,
+                "temporal_ms": 0,
+                "rerank_facts_ms": 0,
+                "rerank_turns_ms": 0,
+                "stale_check_ms": 0,
+                "assembly_ms": 0,
+                "total_ms": total_ms,
+            });
+            return Ok(RecallOut {
+                pins: pin_rows,
+                ranked: vec![],
+                reasons: vec![],
+                degraded: false,
+                timings_ms,
+            });
+        }
         let s = self.schema.clone();
         let intent = temporal::analyze(query, Utc::now());
         let historical = intent.temporal && !intent.current;
@@ -3483,7 +3794,24 @@ impl BrainStore {
             None => &out.ranked,
         };
         ctx_rows.extend(ranked_for_ctx.iter().cloned());
-        let context = render_context(&ctx_rows, opts.max_chars, opts.viewer.as_deref(), Some(query));
+        let ctx_rows = filter_rows_for_delta(ctx_rows, &opts.exclude_keys);
+        let (context, injected_keys) = if opts.compact {
+            render_context_compact_with_keys(
+                &ctx_rows,
+                opts.max_chars,
+                opts.max_said_chars,
+                opts.viewer.as_deref(),
+                Some(query),
+            )
+        } else {
+            render_context_with_opts_and_keys(
+                &ctx_rows,
+                opts.max_chars,
+                opts.max_said_chars,
+                opts.viewer.as_deref(),
+                Some(query),
+            )
+        };
 
         let mut results: Vec<Value> = out.pins.clone();
         results.extend(out.ranked.iter().cloned());
@@ -3498,6 +3826,7 @@ impl BrainStore {
             "results": results,
             "count": results.len(),
             "pinned_constraints": out.pins,
+            "injected_keys": injected_keys,
             "latency_ms": t0.elapsed().as_millis() as u64,
             "timings_ms": out.timings_ms,
         });
@@ -5361,6 +5690,58 @@ mod tests {
         // superseded + dup labels
         let out = render_context(&[json!({"kind": "turn", "content": "c", "superseded": true, "superseded_at": "2026-01-01", "dup_count": 3})], 999, None, None);
         assert_eq!(out, "- (said, superseded as of 2026-01-01, x3) c");
+        // dedupe + max_said_chars clipping for hook injection
+        let long_reply = "A".repeat(1200);
+        let dedup_rows = vec![
+            json!({"pinned": true, "kind": "constraint", "content": "Always verify backups before upgrade."}),
+            json!({"pinned": false, "kind": "fact", "content": "AcmeApp uses Postgres 16."}),
+            json!({"pinned": false, "kind": "fact", "content": "  acmeapp   uses postgres 16.  "}),
+            json!({"pinned": false, "kind": "turn", "content": long_reply}),
+            json!({"pinned": false, "kind": "turn", "content": long_reply}),
+        ];
+        let compact = render_context_with_opts(&dedup_rows, 3000, Some(200), None, None);
+        assert!(compact.contains("CONSTRAINT: Always verify backups before upgrade."));
+        assert_eq!(compact.matches("Postgres 16").count() + compact.matches("postgres 16").count(), 1);
+        assert_eq!(compact.lines().filter(|l| l.starts_with("- (said)")).count(), 1);
+        assert!(compact.len() < 500, "long (said) line must be clipped, got len={}", compact.len());
+        assert!(compact.contains('…'));
+        // token-dense grouped format ([rules] / [facts] / [recent])
+        let grouped = render_context_compact(
+            &[
+                json!({"id": 1, "pinned": true, "kind": "constraint", "content": "CONSTRAINT: Always back up before upgrades."}),
+                json!({"id": 2, "pinned": false, "kind": "fact", "date": "2026-11-30", "content": "AcmeApp uses Postgres 16."}),
+                json!({"id": 3, "pinned": false, "kind": "turn", "content": "Short recent note."}),
+            ],
+            3000,
+            Some(200),
+            None,
+            None,
+        );
+        assert!(grouped.contains("[rules]\n- Always back up before upgrades."));
+        assert!(grouped.contains("[facts]\n2026-11-30 | AcmeApp uses Postgres 16."));
+        assert!(grouped.contains("[recent]\n- Short recent note."));
+        assert_eq!(memory_row_key(&json!({"id": 7, "pinned": true, "kind": "turn"})).as_deref(), Some("pin:7"));
+        assert_eq!(memory_row_key(&json!({"id": 8, "pinned": false, "kind": "fact"})).as_deref(), Some("fact:8"));
+
+        // Should-Fix #4: dedupe keys on (namespace, full unclipped text) so cross-namespace facts
+        // and distinct long turns sharing a 400-char prefix are never collapsed; multibyte Unicode clips safely.
+        let shared_prefix = "🚀日本語".repeat(60); // 240 chars, multibyte UTF-8
+        let turn_a = format!("{} — ending alpha", shared_prefix);
+        let turn_b = format!("{} — ending beta", shared_prefix);
+        let ns_and_prefix_rows = vec![
+            json!({"id": 10, "namespace": "proj:ns-a", "kind": "fact", "date": "2026-11-30", "content": "Shared fact text."}),
+            json!({"id": 11, "namespace": "proj:ns-b", "kind": "fact", "date": "2026-11-30", "content": "Shared fact text."}),
+            json!({"id": 12, "namespace": "proj:ns-a", "kind": "turn", "content": turn_a}),
+            json!({"id": 13, "namespace": "proj:ns-a", "kind": "turn", "content": turn_b}),
+        ];
+        let grouped_ns = render_context_compact(&ns_and_prefix_rows, 4000, Some(60), None, None);
+        assert!(grouped_ns.contains("[proj:ns-a] Shared fact text."));
+        assert!(grouped_ns.contains("[proj:ns-b] Shared fact text."));
+        assert_eq!(
+            grouped_ns.lines().filter(|l| l.starts_with("- [proj:ns-a] 🚀")).count(),
+            2,
+            "two distinct long multibyte turns sharing prefix must not collapse: {grouped_ns}"
+        );
         // list/broad questions lead with facts, pins stay first
         let rows = vec![json!({"kind": "turn", "content": "T"}), json!({"kind": "fact", "content": "F"}), json!({"kind": "constraint", "pinned": true, "content": "P"})];
         let out = render_context(&rows, 999, None, Some("which services does the team own?"));
@@ -6346,6 +6727,26 @@ mod tests {
             assert!(tm.get(k).and_then(|v| v.as_u64()).is_some(), "missing timing key {k}: {tm}");
         }
 
+        // 6b. Verify pins_only recall fast-path (used for wake-doorbell turns): returns pinned
+        // constraints with 0 embedding work and 0 ranked rows.
+        let pins_rec = st_restarted
+            .recall(
+                ns,
+                "New Memnos message (#99) for @agy-webapp",
+                &RecallOpts {
+                    pins_only: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pins_rec["timings_ms"]["embed_ms"], 0);
+        assert_eq!(pins_rec["timings_ms"]["semantic_ms"], 0);
+        let p_ctx = pins_rec["context"].as_str().unwrap_or("");
+        assert!(p_ctx.contains("NEVER deploy on Fridays"), "pins_only must keep constraints: {p_ctx}");
+        assert!(!p_ctx.contains("- (fact"), "pins_only must omit ranked facts: {p_ctx}");
+        assert!(!p_ctx.contains("- (said"), "pins_only must omit ranked turns: {p_ctx}");
+
         srv.abort();
         let conn = st_restarted.conn().await.unwrap();
         let _ = conn.execute("DELETE FROM memnos_control.usage_ledger WHERE principal_id=$1", &[&pid]).await;
@@ -6596,5 +6997,67 @@ mod tests {
         srv.abort();
         let conn = st.conn().await.unwrap();
         conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
+    }
+
+    /// PR #254 Finding (1) negative test: rows skipped due to `max_chars` MUST NOT be recorded in
+    /// `injected_keys`, so the next turn still offers them!
+    #[test]
+    fn injected_keys_excludes_truncated_items_so_next_turn_offers_them() {
+        let rows = vec![
+            json!({"id": 1, "kind": "fact", "date": "2026-12-01", "content": "Fact one alpha short text"}),
+            json!({"id": 2, "kind": "fact", "date": "2026-12-02", "content": "Fact two beta that exceeds tiny budget"}),
+            json!({"id": 3, "kind": "fact", "date": "2026-12-03", "content": "Fact three gamma also truncated"}),
+        ];
+
+        // Compact renderer with tight budget fitting only Fact one
+        let (ctx_c1, keys_c1) = render_context_compact_with_keys(&rows, 42, None, None, None);
+        assert!(ctx_c1.contains("Fact one"), "turn 1 must render Fact one: {ctx_c1}");
+        assert!(!ctx_c1.contains("Fact two"), "turn 1 budget must truncate Fact two: {ctx_c1}");
+        assert_eq!(
+            keys_c1,
+            vec!["fact:1".to_string()],
+            "only actually rendered keys may be recorded"
+        );
+
+        // Next turn excludes keys_c1 -> Fact two must NOW be offered!
+        let excl: HashSet<String> = keys_c1.into_iter().collect();
+        let turn2_rows = filter_rows_for_delta(rows.clone(), &excl);
+        let (ctx_c2, keys_c2) = render_context_compact_with_keys(&turn2_rows, 80, None, None, None);
+        assert!(ctx_c2.contains("Fact two"), "turn 2 must offer previously truncated Fact two: {ctx_c2}");
+        assert!(keys_c2.contains(&"fact:2".to_string()));
+
+        // Standard renderer obeys the exact same rule
+        let (ctx_s1, keys_s1) = render_context_with_opts_and_keys(&rows, 55, None, None, None);
+        assert!(ctx_s1.contains("Fact one"));
+        assert!(!ctx_s1.contains("Fact two"));
+        assert_eq!(keys_s1, vec!["fact:1".to_string()]);
+    }
+
+    /// PR #254 Finding (2) negative test: pinned constraints are NEVER excluded by `exclude_keys`
+    /// and NEVER recorded in `injected_keys`, so `/compact` or delta turns never lose active rules.
+    #[test]
+    fn pinned_constraints_always_injected_even_when_in_exclude_keys() {
+        let rows = vec![
+            json!({"id": 10, "kind": "fact", "pinned": true, "type": "constraint", "content": "CONSTRAINT: Always run pg_restore verification before pruning backups."}),
+            json!({"id": 20, "kind": "fact", "date": "2026-12-01", "content": "AcmeApp uses port 8900."}),
+        ];
+        // Even if a caller passes pin:10 in exclude_keys alongside fact:20, pin:10 MUST survive!
+        let excl: HashSet<String> = ["pin:10".to_string(), "fact:20".to_string()]
+            .into_iter()
+            .collect();
+        let filtered = filter_rows_for_delta(rows, &excl);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["id"], 10);
+
+        let (ctx_c, keys_c) = render_context_compact_with_keys(&filtered, 3000, None, None, None);
+        assert!(ctx_c.contains("Always run pg_restore verification"));
+        assert!(
+            keys_c.is_empty(),
+            "pinned constraints must never be added to injected_keys: {keys_c:?}"
+        );
+
+        let (ctx_s, keys_s) = render_context_with_opts_and_keys(&filtered, 3000, None, None, None);
+        assert!(ctx_s.contains("CONSTRAINT:"));
+        assert!(keys_s.is_empty());
     }
 }

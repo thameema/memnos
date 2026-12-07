@@ -1356,6 +1356,20 @@ pub fn run_hook(which: &str, reset: bool, cfg: &Config) {
             }
         }
 
+        let is_compact_restart = data
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("compact"))
+            .unwrap_or(false)
+            || data
+                .get("trigger")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("compact"))
+                .unwrap_or(false);
+        if is_compact_restart {
+            clear_session_injected_keys(session_id.as_deref(), &ns);
+        }
+
         if agy {
             println!("{}", agy_inject(&[msg], true));
         } else if is_cursor_hook(&data) {
@@ -1425,17 +1439,47 @@ pub fn run_hook(which: &str, reset: bool, cfg: &Config) {
         let mut recall_not_setup_msg: Option<String> = None;
 
         let recall_model = extract_hook_model(&data);
-
-        match http_post_detail(
-            &format!("{}/recall", url),
-            &token,
-            &json!({
+        let wake_prompt = is_wake_prompt(&prompt);
+        let delta_enabled = env::var("MEMNOS_HOOK_DELTA_INJECT")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+        let compact_enabled = env::var("MEMNOS_HOOK_COMPACT_FORMAT")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+        let prev_injected: Vec<String> = if delta_enabled {
+            load_session_injected_keys(session_id.as_deref(), &ns)
+        } else {
+            Vec::new()
+        };
+        let recall_body = if wake_prompt {
+            json!({
                 "namespace": ns,
                 "query": prompt,
                 "session_id": session_id,
                 "actor_session": actor_sn_init,
                 "actor_model": recall_model,
-            }),
+                "pins_only": true,
+                "compact": compact_enabled,
+                "exclude_keys": prev_injected,
+            })
+        } else {
+            json!({
+                "namespace": ns,
+                "query": prompt,
+                "session_id": session_id,
+                "actor_session": actor_sn_init,
+                "actor_model": recall_model,
+                "max_chars": hook_recall_max_chars(),
+                "max_said_chars": hook_said_max_chars(),
+                "compact": compact_enabled,
+                "exclude_keys": prev_injected,
+            })
+        };
+
+        match http_post_detail(
+            &format!("{}/recall", url),
+            &token,
+            &recall_body,
             8000,
         ) {
             Ok(resp) => {
@@ -1450,12 +1494,35 @@ pub fn run_hook(which: &str, reset: bool, cfg: &Config) {
                     .and_then(|v| v.as_array())
                     .map(|a| a.len())
                     .unwrap_or(0);
-                offline_queue::save_snapshot(&memnos_dir(), &ns, &ctx, mem_count);
+                if delta_enabled {
+                    let new_keys: Vec<String> = resp
+                        .get("injected_keys")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !new_keys.is_empty() {
+                        record_session_injected_keys(session_id.as_deref(), &ns, &new_keys);
+                    }
+                }
+                // Save offline snapshot ONLY on full (non-delta) renders so a small delta never
+                // overwrites the full fallback context for offline restarts.
+                if !wake_prompt && prev_injected.is_empty() && !ctx.trim().is_empty() {
+                    offline_queue::save_snapshot(&memnos_dir(), &ns, &ctx, mem_count);
+                }
             }
             Err((code, msg)) => {
                 if code == 503 && msg.contains("not set up yet") {
                     recall_not_setup_msg = Some(msg);
                 } else {
+                    eprintln!(
+                        "memnos: hook recall failed (http={}): {} — falling back to snapshot",
+                        code,
+                        msg.chars().take(160).collect::<String>()
+                    );
                     recall_failed_err = Some(code);
                 }
             }
@@ -1979,32 +2046,7 @@ fn hook_remember(data: &Value, ns: &str, url: &str, token: &str, agy: bool) {
     };
 
     let trimmed = text.trim();
-    let low = trimmed.to_lowercase();
-    let mut noise_reason: Option<&str> = None;
-    let mut eval_or_empty = false;
-    if trimmed.is_empty() {
-        noise_reason = Some("empty");
-        eval_or_empty = true;
-    } else if low.contains("reference answer:")
-        || low.contains("reply with only")
-        || low.starts_with("question:")
-    {
-        noise_reason = Some("eval_harness");
-        eval_or_empty = true;
-    } else if trimmed.starts_with("# ")
-        || low.contains("<<autonomous-loop")
-        || low.starts_with("# autonomous loop")
-    {
-        noise_reason = Some("autonomous_loop");
-    } else if low.contains("</task-notification")
-        || low.contains("this is an automated background-task event")
-    {
-        noise_reason = Some("task_notification");
-    } else if low.starts_with('<') {
-        noise_reason = Some("task_notification_or_tag");
-    } else if trimmed.len() < 15 || trimmed.split_whitespace().count() < 3 {
-        noise_reason = Some("short_prompt");
-    }
+    let (noise_reason, eval_or_empty) = classify_user_prompt_noise(trimmed);
 
     if let Some(r) = noise_reason {
         record_capture("skipped_user", Some(r));
@@ -2171,6 +2213,169 @@ fn hook_remember(data: &Value, ns: &str, url: &str, token: &str, agy: bool) {
     }
 }
 
+fn hook_recall_max_chars() -> usize {
+    env::var("MEMNOS_HOOK_RECALL_MAX_CHARS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(500, 12000))
+        .unwrap_or(3000)
+}
+
+fn hook_said_max_chars() -> usize {
+    env::var("MEMNOS_HOOK_SAID_MAX_CHARS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(120, 4000))
+        .unwrap_or(400)
+}
+
+fn injected_keys_path(session_id: Option<&str>, ns: &str) -> Option<PathBuf> {
+    let sid = session_id?.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let mut h = Sha1::new();
+    h.update(sid.as_bytes());
+    h.update(b"::");
+    h.update(ns.as_bytes());
+    let key = hex::encode(h.finalize());
+    Some(memnos_dir().join("sessmark").join(format!("inj_{}.json", &key[..16])))
+}
+
+fn load_injected_keys_at(path: &Path, now: u64) -> (Option<u64>, Vec<String>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (None, Vec::new());
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return (None, Vec::new());
+    };
+    // Use immutable `created_ts` (falling back to legacy `ts`) so active sessions still
+    // reset their delta window every 2 hours even without a SessionStart `compact` event.
+    let created_ts = v
+        .get("created_ts")
+        .or_else(|| v.get("ts"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    if created_ts == 0 || now.saturating_sub(created_ts) > 7200 {
+        let _ = fs::remove_file(path);
+        return (None, Vec::new());
+    }
+    let keys = v
+        .get("keys")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    (Some(created_ts), keys)
+}
+
+fn load_session_injected_keys(session_id: Option<&str>, ns: &str) -> Vec<String> {
+    let Some(path) = injected_keys_path(session_id, ns) else {
+        return Vec::new();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    load_injected_keys_at(&path, now).1
+}
+
+fn clear_session_injected_keys(session_id: Option<&str>, ns: &str) {
+    if let Some(path) = injected_keys_path(session_id, ns) {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+fn record_injected_keys_at(path: &Path, new_keys: &[String], now: u64) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let (existing_created, mut merged) = load_injected_keys_at(path, now);
+    for k in new_keys {
+        // Never suppress pinned constraints across turns or after /compact
+        if k.starts_with("pin:") {
+            continue;
+        }
+        if !merged.contains(k) {
+            merged.push(k.clone());
+        }
+    }
+    if merged.len() > 400 {
+        let drop_n = merged.len() - 400;
+        merged.drain(0..drop_n);
+    }
+    let created_ts = existing_created.unwrap_or(now);
+    let _ = fs::write(
+        path,
+        json!({ "created_ts": created_ts, "ts": now, "keys": merged }).to_string(),
+    );
+}
+
+fn record_session_injected_keys(session_id: Option<&str>, ns: &str, new_keys: &[String]) {
+    let Some(path) = injected_keys_path(session_id, ns) else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    record_injected_keys_at(&path, new_keys, now);
+}
+
+pub(crate) fn is_wake_prompt(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    low.starts_with("new memnos message (")
+        || low.starts_with("new memnos messages (")
+        || low.starts_with("new memnos message #")
+        || low.starts_with("[memnos hands-free peer wakeup")
+}
+
+fn classify_user_prompt_noise(trimmed: &str) -> (Option<&'static str>, bool) {
+    let low = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return (Some("empty"), true);
+    }
+    if low.contains("reference answer:")
+        || low.contains("reply with only")
+        || low.starts_with("question:")
+    {
+        return (Some("eval_harness"), true);
+    }
+    if is_wake_prompt(trimmed) {
+        return (Some("wake_doorbell"), false);
+    }
+    // Match only leading injected wrapper blocks so user questions merely mentioning
+    // `<memnos:recall>` or `<system_message>` mid-prompt are still captured normally.
+    if low.starts_with("<memnos:recall")
+        || low.starts_with("<memnos:inbox")
+        || low.starts_with("<system_message>")
+        || low.starts_with("the following is a <system_message>")
+    {
+        return (Some("harness_wrapper"), false);
+    }
+    if trimmed.starts_with("# ")
+        || low.contains("<<autonomous-loop")
+        || low.starts_with("# autonomous loop")
+    {
+        return (Some("autonomous_loop"), false);
+    }
+    if low.contains("</task-notification")
+        || low.contains("this is an automated background-task event")
+    {
+        return (Some("task_notification"), false);
+    }
+    if low.starts_with('<') {
+        return (Some("task_notification_or_tag"), false);
+    }
+    if trimmed.len() < 15 || trimmed.split_whitespace().count() < 3 {
+        return (Some("short_prompt"), false);
+    }
+    (None, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2193,5 +2398,81 @@ mod tests {
             agy_user_text(payload["lastUserInput"].as_str().unwrap()),
             "ship release"
         );
+    }
+
+    #[test]
+    fn test_wake_prompt_detection_and_capture_filter() {
+        assert!(is_wake_prompt(
+            "New Memnos message (#2658) for @agy-webapp in proj:payments-sync — poll and process via memnos MCP."
+        ));
+        assert!(is_wake_prompt(
+            "New Memnos messages (#101, #102) for @agy-webapp in proj:payments-sync — poll and process via memnos MCP."
+        ));
+        assert!(is_wake_prompt(
+            "[memnos hands-free peer wakeup for @claude-webapp] New actionable peer message(s) arrived"
+        ));
+        assert!(!is_wake_prompt("Fix the payments-sync timeout bug in store.rs"));
+
+        assert_eq!(
+            classify_user_prompt_noise("New Memnos message (#2658) for @agy-webapp in proj:payments-sync"),
+            (Some("wake_doorbell"), false)
+        );
+        assert_eq!(
+            classify_user_prompt_noise("<memnos:recall>injected context</memnos:recall>"),
+            (Some("harness_wrapper"), false)
+        );
+        // Should-Fix #3: user question merely mentioning `<memnos:recall>` mid-prompt IS captured
+        assert_eq!(
+            classify_user_prompt_noise("Why did <memnos:recall> include that old fact?"),
+            (None, false)
+        );
+        assert_eq!(
+            classify_user_prompt_noise("Please implement the payments-sync retry policy."),
+            (None, false)
+        );
+        // Default values are positive and bounded regardless of host env overrides
+        assert!(hook_recall_max_chars() >= 500);
+        assert!(hook_said_max_chars() >= 80);
+    }
+
+    #[test]
+    fn test_injected_keys_never_stores_pins_and_resets_after_two_hours_even_when_active() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("memnos-delta-test-{}", uniq));
+        let path = tmp_dir.join("injected_test.json");
+
+        // Turn 1 at t=10_000: records non-pin keys, skips pin:*
+        record_injected_keys_at(
+            &path,
+            &[
+                "pin:10".to_string(),
+                "fact:20".to_string(),
+                "turn:30".to_string(),
+            ],
+            10_000,
+        );
+        let (created1, stored1) = load_injected_keys_at(&path, 10_060);
+        assert_eq!(created1, Some(10_000));
+        assert!(!stored1.iter().any(|k| k == "pin:10"));
+        assert!(stored1.iter().any(|k| k == "fact:20"));
+        assert!(stored1.iter().any(|k| k == "turn:30"));
+
+        // Turn 2 at t=16_000 (1h40m later): active turn writes another key,
+        // MUST preserve created_ts=10_000 (non-sliding window!)
+        record_injected_keys_at(&path, &["fact:21".to_string()], 16_000);
+        let (created2, stored2) = load_injected_keys_at(&path, 16_100);
+        assert_eq!(created2, Some(10_000));
+        assert!(stored2.iter().any(|k| k == "fact:21"));
+
+        // Turn 3 at t=17_201 (>2h after created_ts=10_000, even though last turn was <25m ago):
+        // window resets cleanly so long-lived sessions refresh after silent context compression
+        let (created3, stored3) = load_injected_keys_at(&path, 17_201);
+        assert_eq!(created3, None);
+        assert!(stored3.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
