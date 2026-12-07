@@ -182,33 +182,120 @@ def _journal_start(client, cfg: TommyConfig, project_key: Optional[str]) -> None
         pass
 
 
-def _find_latest_claude_transcript() -> Optional[Path]:
+def _claude_project_slugs(cwd: Path) -> list[str]:
+    """Claude Code stores project transcripts under `~/.claude/projects/<slug>/` where every
+    character outside `[A-Za-z0-9-]` is replaced with `-` (e.g. `/Users/alice/.app` ->
+    `-Users-alice--app`). Return both resolved and raw variants (for macOS `/var` vs `/private/var`)."""
+    import re
+    slugs: list[str] = []
+    for cand in (cwd.resolve(), cwd):
+        s = re.sub(r"[^A-Za-z0-9-]", "-", str(cand))
+        if s and s not in slugs:
+            slugs.append(s)
+    return slugs
+
+
+def _find_latest_claude_transcript(
+    cwd: Optional[Path] = None,
+    *,
+    since_ts: Optional[float] = None,
+) -> Optional[Path]:
     """
     Locate the most recently modified Claude Code conversation JSONL.
     Claude Code stores conversations at:
       ~/.claude/projects/<project-dir>/<uuid>.jsonl
     (No 'conversations/' subdirectory — each project dir holds .jsonl files directly.)
+
+    When `cwd` is provided, search ONLY the project directory matching `cwd` (never another
+    project's transcripts). When `since_ts` is provided, ignore transcripts untouched since
+    before the run started.
     """
-    pattern = str(Path.home() / ".claude" / "projects" / "*" / "*.jsonl")
-    files = glob.glob(pattern)
+    base = Path.home() / ".claude" / "projects"
+    files: list[str] = []
+    if cwd is not None:
+        for slug in _claude_project_slugs(Path(cwd)):
+            pattern = str(base / slug / "*.jsonl")
+            files.extend(glob.glob(pattern))
+    else:
+        pattern = str(base / "*" / "*.jsonl")
+        files = glob.glob(pattern)
+    if since_ts is not None:
+        cutoff = since_ts - 1.0
+        files = [f for f in files if os.path.getmtime(f) >= cutoff]
     if not files:
         return None
     return Path(max(files, key=os.path.getmtime))
 
 
-def _find_latest_agy_transcript() -> Optional[Path]:
-    """Most recently modified Antigravity transcript.jsonl (CLI or IDE brain dir)."""
+def _agy_transcript_matches_run(path: Path, cwd: Optional[Path], run_id: Optional[str]) -> bool:
+    """Verify an Antigravity transcript belongs to this workspace or Tommy run before ingesting."""
+    import re
+
+    cwd_candidates: list[str] = []
+    if cwd is not None:
+        for cand in (Path(cwd).resolve(), Path(cwd)):
+            s = str(cand).rstrip("/\\")
+            if s and s not in cwd_candidates:
+                cwd_candidates.append(s)
+    if not run_id and not cwd_candidates:
+        return True
+    try:
+        with open(path, "r", errors="replace") as fh:
+            head = fh.read(131_072)
+    except OSError:
+        return False
+    if run_id and re.search(rf"(?<![A-Za-z0-9_-]){re.escape(run_id)}(?![A-Za-z0-9_-])", head):
+        return True
+    for s in cwd_candidates:
+        # Require a path boundary so `/repos/app` never matches `/repos/app-two`
+        pat = rf"(?<![A-Za-z0-9_./\\-]){re.escape(s)}(?=$|[/\\\"'\s,\}}\)\]])"
+        if re.search(pat, head):
+            return True
+    return False
+
+
+def _find_latest_agy_transcript(
+    cwd: Optional[Path] = None,
+    *,
+    since_ts: Optional[float] = None,
+    run_id: Optional[str] = None,
+) -> Optional[Path]:
+    """Most recently modified Antigravity transcript.jsonl (CLI or IDE brain dir).
+
+    When `cwd` or `run_id` is supplied, only return a transcript whose contents reference that
+    workspace or run_id (and whose mtime is >= `since_ts - 1.0` when `since_ts` is set) so a
+    concurrent Antigravity session in another project is never ingested into this namespace.
+    """
     files = []
     for root in ("antigravity-cli", "antigravity"):
         files += glob.glob(str(Path.home() / ".gemini" / root / "brain" / "*"
                                / ".system_generated" / "logs" / "transcript.jsonl"))
-    return Path(max(files, key=os.path.getmtime)) if files else None
+    if since_ts is not None:
+        cutoff = since_ts - 1.0
+        files = [f for f in files if os.path.getmtime(f) >= cutoff]
+    if not files:
+        return None
+    ordered = sorted((Path(f) for f in files), key=lambda p: os.path.getmtime(p), reverse=True)
+    if cwd is None and run_id is None:
+        return ordered[0]
+    for cand in ordered:
+        if _agy_transcript_matches_run(cand, cwd, run_id):
+            return cand
+    return None
 
 
-def _post_run_capture(client, cfg: TommyConfig, run_id: str, project_key: Optional[str]) -> None:
+def _post_run_capture(
+    client,
+    cfg: TommyConfig,
+    run_id: str,
+    project_key: Optional[str],
+    *,
+    cwd: Optional[Path] = None,
+    since_ts: Optional[float] = None,
+) -> None:
     """
     After the sub-agent exits:
-    1. Ingest the Claude Code conversation transcript
+    1. Ingest the sub-agent's conversation transcript (scoped to this project & run window)
     2. Consolidate recent turns into durable semantic facts
     """
     try:
@@ -217,8 +304,18 @@ def _post_run_capture(client, cfg: TommyConfig, run_id: str, project_key: Option
         pass  # sub_id is threaded through via caller; nothing to do here
 
         # Layer 3: ingest conversation transcript
-        transcript = (_find_latest_agy_transcript() if cfg.harness in ("agy", "antigravity")
-                      else _find_latest_claude_transcript())
+        if cfg.harness in ("agy", "antigravity"):
+            transcript = (
+                _find_latest_agy_transcript(cwd=cwd, since_ts=since_ts, run_id=run_id)
+                if (cwd is not None or since_ts is not None)
+                else _find_latest_agy_transcript()
+            )
+        else:
+            transcript = (
+                _find_latest_claude_transcript(cwd=cwd, since_ts=since_ts)
+                if (cwd is not None or since_ts is not None)
+                else _find_latest_claude_transcript()
+            )
         if transcript:
             text = transcript.read_text(errors="replace")
             client.ingest_file(
@@ -689,6 +786,7 @@ def _launch_harness(
     # the harness actually reading them.
     _scoping_files = generate_scoping_files(ws_path) if _scope_active else None
 
+    run_started_at = time.time()
     try:
         proc = subprocess.Popen(
             cmd, env=env, cwd=str(ws_path),
@@ -757,7 +855,10 @@ def _launch_harness(
 
     # Post-run capture (Layer 3: ingest transcript, Layer 4: consolidate)
     if memnos_client:
-        _post_run_capture(memnos_client, cfg, run_id, project_key)
+        _post_run_capture(
+            memnos_client, cfg, run_id, project_key,
+            cwd=ws_path, since_ts=run_started_at,
+        )
 
     sys.exit(exit_code)
 
