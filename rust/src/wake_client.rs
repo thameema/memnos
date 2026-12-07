@@ -262,6 +262,20 @@ impl SseParser {
     }
 }
 
+/// Format the one-line status log emitted when the SSE stream receives `event: ready`.
+pub fn format_sse_connected_log(
+    base_url: &str,
+    machine_id: &str,
+    cursor: i64,
+    server_max_event_id: i64,
+) -> String {
+    let clean_url = base_url.split('?').next().unwrap_or(base_url);
+    format!(
+        "[memnos-wake] connected SSE stream to {} (machine_id={}, cursor={}, server_max_event_id={})",
+        clean_url, machine_id, cursor, server_max_event_id
+    )
+}
+
 /// Compute exponential backoff with +/-20% jitter clamped to `[min_backoff, max_backoff]`.
 pub fn compute_backoff(attempt: u32, min_backoff: Duration, max_backoff: Duration) -> Duration {
     let shift = attempt.min(6);
@@ -687,6 +701,15 @@ async fn run_sse_session(
                                     cursor_state.reconcile_server_max_id(
                                         max_event_id,
                                         cfg.cursor_file.as_deref(),
+                                    );
+                                    println!(
+                                        "{}",
+                                        format_sse_connected_log(
+                                            &cfg.base_url,
+                                            &cfg.machine_id,
+                                            cursor_state.seen_cursor,
+                                            max_event_id,
+                                        )
                                     );
                                 }
                                 SseFrame::Wake { id, event } => {
@@ -1525,5 +1548,20 @@ mod tests {
             let d = compute_backoff(attempt, min, max);
             assert!(d >= min && d <= max, "backoff {:?} out of bounds for attempt {}", d, attempt);
         }
+    }
+
+    #[test]
+    fn sse_connected_log_includes_cursor_and_strips_query() {
+        let line = format_sse_connected_log(
+            "http://100.64.0.2:8900?token=should-not-appear",
+            "laptop-1",
+            42,
+            50,
+        );
+        assert_eq!(
+            line,
+            "[memnos-wake] connected SSE stream to http://100.64.0.2:8900 (machine_id=laptop-1, cursor=42, server_max_event_id=50)"
+        );
+        assert!(!line.contains("should-not-appear"));
     }
 }
