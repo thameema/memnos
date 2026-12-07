@@ -139,6 +139,19 @@ pub fn copy_private_file(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 pub fn prune_old_backups(backups_dir: &Path, keep: usize, protect_path: Option<&Path>) -> usize {
+    prune_old_backups_with_prefix(backups_dir, keep, protect_path, None)
+}
+
+/// Prune verified `.dump` backups keeping the `keep` newest dumps. When `label_prefix` is
+/// `Some(prefix)` (e.g. `"memnos-pre-auto-optimize-"`), only files starting with that prefix
+/// are eligible for pruning so background auto-optimize runs NEVER delete an operator's
+/// manual or pre-upgrade restore point.
+pub fn prune_old_backups_with_prefix(
+    backups_dir: &Path,
+    keep: usize,
+    protect_path: Option<&Path>,
+    label_prefix: Option<&str>,
+) -> usize {
     if keep == 0 {
         return 0;
     }
@@ -147,6 +160,7 @@ pub fn prune_old_backups(backups_dir: &Path, keep: usize, protect_path: Option<&
     };
     let protect_canon = protect_path.and_then(|p| fs::canonicalize(p).ok());
     let mut valid_dumps: Vec<(bool, std::time::SystemTime, String, PathBuf)> = Vec::new();
+    let mut all_existing_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut removed = 0usize;
 
     for entry in entries.flatten() {
@@ -158,6 +172,14 @@ pub fn prune_old_backups(backups_dir: &Path, keep: usize, protect_path: Option<&
             .to_string();
         if !name.ends_with(".dump") {
             continue;
+        }
+        if let Some(prefix) = label_prefix {
+            if !name.starts_with(prefix) {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    all_existing_stems.insert(stem.to_string());
+                }
+                continue;
+            }
         }
         let is_protected = protect_path.map(|pp| pp == p).unwrap_or(false)
             || (protect_canon.is_some() && fs::canonicalize(&p).ok() == protect_canon);
@@ -201,13 +223,18 @@ pub fn prune_old_backups(backups_dir: &Path, keep: usize, protect_path: Option<&
     }
 
     // Also remove any orphaned `memnos-*.config.json` snapshots whose `.dump` was already deleted
+    // (scoped to `label_prefix` when specified so unrelated backups' config snapshots stay intact)
     if let Ok(entries2) = fs::read_dir(backups_dir) {
         for entry in entries2.flatten() {
             let p = entry.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.starts_with("memnos-") && name.ends_with(".config.json") {
+            let matches_scope = match label_prefix {
+                Some(prefix) => name.starts_with(prefix),
+                None => name.starts_with("memnos-"),
+            };
+            if matches_scope && name.ends_with(".config.json") {
                 let stem = name.trim_end_matches(".config.json");
-                if !kept_stems.contains(stem) {
+                if !kept_stems.contains(stem) && !all_existing_stems.contains(stem) {
                     let _ = fs::remove_file(&p);
                 }
             }
@@ -223,15 +250,34 @@ pub fn take_verified_db_backup_sync(
     custom_out: Option<&str>,
     keep: usize,
 ) -> Result<PathBuf, String> {
-    let parsed_url =
-        url::Url::parse(pg_dsn).map_err(|e| format!("invalid PostgreSQL DSN for backup: {}", e))?;
     let pg_dump_bin =
         find_pg_tool_bin("pg_dump").ok_or_else(|| missing_pg_client_tools_message("pg_dump"))?;
     let pg_restore_bin = find_pg_tool_bin("pg_restore")
         .ok_or_else(|| missing_pg_client_tools_message("pg_restore"))?;
-
     let backups_dir = config_dir().join("backups");
-    fs::create_dir_all(&backups_dir)
+    take_verified_db_backup_sync_with_bins(
+        pg_dsn,
+        reason,
+        custom_out,
+        keep,
+        &backups_dir,
+        &pg_dump_bin,
+        &pg_restore_bin,
+    )
+}
+
+pub fn take_verified_db_backup_sync_with_bins(
+    pg_dsn: &str,
+    reason: &str,
+    custom_out: Option<&str>,
+    keep: usize,
+    backups_dir: &Path,
+    pg_dump_bin: &Path,
+    pg_restore_bin: &Path,
+) -> Result<PathBuf, String> {
+    let parsed_url =
+        url::Url::parse(pg_dsn).map_err(|e| format!("invalid PostgreSQL DSN for backup: {}", e))?;
+    fs::create_dir_all(backups_dir)
         .map_err(|e| format!("create backups dir failed: {}", e))?;
     let now = chrono::Utc::now();
     let base_ts = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -264,7 +310,7 @@ pub fn take_verified_db_backup_sync(
     );
 
     // Pass connection parameters & password via PG* environment variables (never in `ps` argv)
-    let mut cmd = Command::new(&pg_dump_bin);
+    let mut cmd = Command::new(pg_dump_bin);
     cmd.args([
         "-Fc",
         "--no-owner",
@@ -318,7 +364,7 @@ pub fn take_verified_db_backup_sync(
     }
 
     // Verify archive integrity and table-of-contents via `pg_restore --list`
-    let verify_out = Command::new(&pg_restore_bin)
+    let verify_out = Command::new(pg_restore_bin)
         .args(["--list", &target_path.to_string_lossy()])
         .output()
         .map_err(|e| format!("failed running pg_restore --list: {}", e))?;
@@ -343,7 +389,17 @@ pub fn take_verified_db_backup_sync(
     }
 
     if custom_out.is_none() {
-        let pruned = prune_old_backups(&backups_dir, keep.max(1), Some(&target_path));
+        let scoped_prefix = if reason == "pre-auto-optimize" {
+            Some("memnos-pre-auto-optimize-")
+        } else {
+            None
+        };
+        let pruned = prune_old_backups_with_prefix(
+            backups_dir,
+            keep.max(1),
+            Some(&target_path),
+            scoped_prefix,
+        );
         if pruned > 0 {
             eprintln!(
                 "[memnos] pruned {} older database backup(s) (keeping latest {} verified dump).",
@@ -430,6 +486,113 @@ mod tests {
             !orphan_cfg.exists(),
             "orphaned memnos-*.config.json must be cleaned up"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// PR #255 Finding (2) negative test: with `keep=1`, if `pg_restore --list` fails on the new
+    /// backup, the previous verified safety backup MUST remain intact and untouched!
+    #[cfg(unix)]
+    #[test]
+    fn failed_verification_preserves_existing_verified_backup_with_keep_1() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!("memnos-backup-verify-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let backups_dir = tmp.join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+
+        let prev_dump = backups_dir.join("memnos-pre-optimize-20261201T000000Z.dump");
+        let prev_cfg = prev_dump.with_extension("config.json");
+        fs::write(&prev_dump, b"PGDMP-known-good-previous-backup").unwrap();
+        fs::write(&prev_cfg, b"{\"port\":8900}").unwrap();
+
+        let fake_dump = tmp.join("fake_pg_dump.sh");
+        let fake_restore_fail = tmp.join("fake_pg_restore_fail.sh");
+        fs::write(
+            &fake_dump,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-f\" ]; then shift; printf 'CORRUPT' > \"$1\"; exit 0; fi\n  shift\ndone\nexit 1\n",
+        )
+        .unwrap();
+        fs::write(
+            &fake_restore_fail,
+            "#!/bin/sh\necho 'pg_restore: invalid archive header' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_dump, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&fake_restore_fail, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = take_verified_db_backup_sync_with_bins(
+            "postgresql://user@127.0.0.1:5432/memnos",
+            "pre-optimize",
+            None,
+            1,
+            &backups_dir,
+            &fake_dump,
+            &fake_restore_fail,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("pg_restore --list"),
+            "expected pg_restore verification failure, got: {err}"
+        );
+
+        // Previous verified backup + config snapshot MUST still be intact; failed dump must be removed
+        assert!(prev_dump.is_file(), "previous verified dump must NOT be deleted when new backup fails");
+        assert_eq!(fs::read(&prev_dump).unwrap(), b"PGDMP-known-good-previous-backup");
+        assert!(prev_cfg.is_file(), "previous companion config.json must remain intact");
+        let dumps_left: Vec<_> = fs::read_dir(&backups_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("dump"))
+            .collect();
+        assert_eq!(dumps_left.len(), 1, "failed new dump must be cleaned up leaving only the previous verified dump");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_optimize_prune_preserves_manual_and_pre_upgrade_backups() {
+        let tmp = std::env::temp_dir().join(format!(
+            "memnos-auto-prune-scope-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let manual_dump = tmp.join("memnos-manual-20261206T222837Z.dump");
+        let manual_cfg = tmp.join("memnos-manual-20261206T222837Z.config.json");
+        let upgrade_dump = tmp.join("memnos-pre-upgrade-20261206T230000Z.dump");
+        let old_auto_dump = tmp.join("memnos-pre-auto-optimize-20261206T231000Z.dump");
+        let old_auto_cfg = tmp.join("memnos-pre-auto-optimize-20261206T231000Z.config.json");
+        let new_auto_dump = tmp.join("memnos-pre-auto-optimize-20261207T020000Z.dump");
+        let new_auto_cfg = tmp.join("memnos-pre-auto-optimize-20261207T020000Z.config.json");
+
+        for p in [
+            &manual_dump,
+            &manual_cfg,
+            &upgrade_dump,
+            &old_auto_dump,
+            &old_auto_cfg,
+            &new_auto_dump,
+            &new_auto_cfg,
+        ] {
+            fs::write(p, b"PGDMP-valid").unwrap();
+        }
+
+        let removed = prune_old_backups_with_prefix(
+            &tmp,
+            1,
+            Some(&new_auto_dump),
+            Some("memnos-pre-auto-optimize-"),
+        );
+        assert_eq!(removed, 1);
+        assert!(manual_dump.is_file(), "manual backup must NEVER be pruned by auto-optimize");
+        assert!(manual_cfg.is_file(), "manual config snapshot must NEVER be pruned by auto-optimize");
+        assert!(upgrade_dump.is_file(), "pre-upgrade backup must NEVER be pruned by auto-optimize");
+        assert!(!old_auto_dump.exists(), "older pre-auto-optimize dump should be pruned");
+        assert!(!old_auto_cfg.exists(), "older pre-auto-optimize config should be pruned");
+        assert!(new_auto_dump.is_file(), "newest pre-auto-optimize dump must be kept");
 
         let _ = fs::remove_dir_all(&tmp);
     }

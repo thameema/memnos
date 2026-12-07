@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::env;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
@@ -75,6 +75,146 @@ pub struct AppState {
     pub spawner: Arc<crate::spawner::HeadlessSpawner>,
     pub copilot: Arc<crate::copilot::CopilotEngine>,
     pub started_at: Instant,
+    pub last_activity_epoch_secs: Arc<AtomicU64>,
+}
+
+fn unix_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl AppState {
+    pub fn touch_activity(&self) {
+        self.last_activity_epoch_secs
+            .store(unix_epoch_secs(), Ordering::Relaxed);
+    }
+}
+
+/// Check whether local wall-clock `(hour, minute)` falls inside an optional `"HH:MM-HH:MM"`
+/// off-peak window (supports midnight wrap-around such as `"23:00-04:00"`). Empty/`None` means
+/// any time is allowed; malformed values conservatively return `false`.
+pub fn is_within_optimize_window(window: Option<&str>, hour: u32, minute: u32) -> bool {
+    let Some(raw) = window.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some((start_s, end_s)) = raw.split_once('-') else {
+        return false;
+    };
+    let parse_hm = |part: &str| -> Option<u32> {
+        let (h_s, m_s) = part.trim().split_once(':')?;
+        let h: u32 = h_s.trim().parse().ok()?;
+        let m: u32 = m_s.trim().parse().ok()?;
+        if h < 24 && m < 60 {
+            Some(h * 60 + m)
+        } else {
+            None
+        }
+    };
+    let (Some(start), Some(end)) = (parse_hm(start_s), parse_hm(end_s)) else {
+        return false;
+    };
+    let now_min = hour.min(23) * 60 + minute.min(59);
+    if start == end {
+        return true;
+    }
+    if start < end {
+        now_min >= start && now_min < end
+    } else {
+        // Wrap across midnight (e.g., 23:00-04:00)
+        now_min >= start || now_min < end
+    }
+}
+
+pub const OPTIMIZER_ADVISORY_LOCK_ID: i64 = 763_666_704;
+
+/// Acquire the global optimizer advisory lock on a **dedicated, non-pooled** PostgreSQL connection.
+/// Because the connection is never returned to a pool, dropping the returned `Client` (on normal
+/// completion, error, cancellation, or panic) closes the PG session and automatically releases the
+/// advisory lock—preventing stuck locks on pooled connections while serializing CLI `--execute`
+/// against background server passes.
+pub async fn acquire_optimizer_advisory_lock(
+    pg_dsn: &str,
+) -> Result<Option<tokio_postgres::Client>, String> {
+    let (client, connection) = tokio_postgres::connect(pg_dsn, tokio_postgres::NoTls)
+        .await
+        .map_err(|e| format!("optimizer lock connect failed: {}", e))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let locked: bool = client
+        .query_one(
+            "SELECT pg_try_advisory_lock($1)",
+            &[&OPTIMIZER_ADVISORY_LOCK_ID],
+        )
+        .await
+        .map_err(|e| format!("optimizer advisory lock query failed: {}", e))?
+        .get(0);
+    if locked {
+        Ok(Some(client))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Run a single background optimizer cycle with mandatory verified-backup enforcement (PR #255 Finding 3):
+/// - When `opts.dry_run == true`, runs read-only dry-run analysis.
+/// - When `opts.dry_run == false`, first runs a read-only dry-run pre-check; if any candidates exist,
+///   `take_backup` MUST succeed before any destructive mutation runs (aborting with `Err` otherwise).
+pub async fn run_background_optimize_pass<F, Fut>(
+    store: &BrainStore,
+    ns_filter: Option<&str>,
+    opts: &crate::store::OptimizeOpts,
+    activity_guard: Option<(&AtomicU64, u64)>,
+    take_backup: F,
+) -> Result<Value, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<std::path::PathBuf, String>>,
+{
+    if opts.dry_run {
+        return store.optimize_namespace(ns_filter, opts, activity_guard).await;
+    }
+    let mut pre_opts = opts.clone();
+    pre_opts.dry_run = true;
+    pre_opts.run_vacuum = false;
+    pre_opts.run_graph_and_episodes = false;
+    let pre = store
+        .optimize_namespace(ns_filter, &pre_opts, activity_guard)
+        .await?;
+    let t = &pre["totals"];
+    let wake_noise = t["wake_noise"].as_u64().unwrap_or(0);
+    let destructive_beyond_wake = t["assistant_chatter"].as_u64().unwrap_or(0)
+        + t["exact_duplicates"].as_u64().unwrap_or(0)
+        + t["near_duplicates"].as_u64().unwrap_or(0)
+        + t["cold_embeddings"].as_u64().unwrap_or(0)
+        + t["invalid_entities"].as_u64().unwrap_or(0);
+    let candidates = wake_noise + destructive_beyond_wake;
+    if candidates == 0 || pre["yielded"].as_bool().unwrap_or(false) {
+        return Ok(pre);
+    }
+
+    // Only run a full verified pg_dump when destructive changes beyond wake-noise exist
+    // (avoiding multi-GB dumps for pure wake-doorbell soft-expirations).
+    let backup_path = if destructive_beyond_wake > 0 {
+        Some(take_backup().await.map_err(|e| {
+            format!(
+                "background optimizer aborted before destructive pass (verified backup failed): {}",
+                e
+            )
+        })?)
+    } else {
+        None
+    };
+    let mut report = store.optimize_namespace(ns_filter, opts, activity_guard).await?;
+    if let (Some(obj), Some(bp)) = (report.as_object_mut(), backup_path) {
+        obj.insert(
+            "pre_backup".into(),
+            json!(bp.to_string_lossy().to_string()),
+        );
+    }
+    Ok(report)
 }
 
 fn current_process_memory_mb() -> (Option<f64>, Option<f64>) {
@@ -450,6 +590,7 @@ async fn mcp_http_handler(
             json!({ "error": "method not allowed" }),
         );
     }
+    st.touch_activity();
 
     // Origin guard against browser DNS-rebinding / cross-origin requests on loopback
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
@@ -3921,8 +4062,12 @@ async fn api_post_handler(
         }
     }
 
+    if !matches!(path, "/health" | "/status") {
+        st.touch_activity();
+    }
     let result: Result<(StatusCode, Value), Response> = match path {
         "/remember" | "/memory/write" => {
+            st.touch_activity();
             let text = req
                 .get("text")
                 .or_else(|| req.get("content"))
@@ -3991,6 +4136,7 @@ async fn api_post_handler(
             }
         }
         "/recall" | "/recall/wide" | "/recall_v2" | "/memory/search" | "/memory/context" => {
+            st.touch_activity();
             let query = req
                 .get("query")
                 .and_then(|v| v.as_str())
@@ -5848,6 +5994,144 @@ pub async fn run_server_opts(
 
     let (wake_tx, _) = tokio::sync::broadcast::channel::<crate::control::WakeStreamEvent>(2048);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let last_activity_epoch_secs = Arc::new(AtomicU64::new(unix_epoch_secs()));
+
+    // Opt-in idle / off-peak background memory optimizer & compactor (`MEMNOS_AUTO_OPTIMIZE`).
+    // Default is OFF ("0") so live databases are never mutated unexpectedly; set
+    // `MEMNOS_AUTO_OPTIMIZE=dry_run` to log periodic reports or `MEMNOS_AUTO_OPTIMIZE=1` to
+    // apply bounded, non-destructive soft-retirements and cold-embedding compaction when idle.
+    {
+        let mode = env::var("MEMNOS_AUTO_OPTIMIZE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let enabled = matches!(mode.as_str(), "1" | "true" | "yes" | "on" | "execute" | "dry_run" | "dry-run");
+        if enabled {
+            let dry_run = matches!(mode.as_str(), "dry_run" | "dry-run");
+            let idle_secs: u64 = env::var("MEMNOS_OPTIMIZE_IDLE_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(300)
+                .clamp(30, 86_400);
+            let interval_secs: u64 = env::var("MEMNOS_OPTIMIZE_INTERVAL_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(86_400)
+                .clamp(60, 86_400 * 7);
+            let batch_limit: usize = env::var("MEMNOS_OPTIMIZE_BATCH")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(200)
+                .clamp(10, 5_000);
+            let cold_days: i64 = env::var("MEMNOS_OPTIMIZE_COLD_DAYS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(90)
+                .clamp(7, 3650);
+            let window = env::var("MEMNOS_OPTIMIZE_WINDOW")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let opt_store = store.clone();
+            let opt_dsn = pg_dsn.clone();
+            let opt_ready = embed_configured.clone();
+            let opt_activity = last_activity_epoch_secs.clone();
+            let mut opt_shutdown = shutdown_rx.clone();
+
+            tokio::spawn(async move {
+                use chrono::Timelike;
+                let mut last_run = Instant::now() - Duration::from_secs(interval_secs);
+                loop {
+                    tokio::select! {
+                        _ = opt_shutdown.changed() => {
+                            if *opt_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    if *opt_shutdown.borrow() {
+                        break;
+                    }
+                    if !opt_ready.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if last_run.elapsed() < Duration::from_secs(interval_secs) {
+                        continue;
+                    }
+                    let now_local = chrono::Local::now();
+                    if !is_within_optimize_window(window.as_deref(), now_local.hour(), now_local.minute()) {
+                        continue;
+                    }
+                    let now_ep = unix_epoch_secs();
+                    let last_ep = opt_activity.load(Ordering::Relaxed);
+                    if now_ep.saturating_sub(last_ep) < idle_secs {
+                        continue;
+                    }
+                    let Ok(Some(_lock_conn)) = acquire_optimizer_advisory_lock(&opt_dsn).await else {
+                        continue;
+                    };
+                    let opts = crate::store::OptimizeOpts {
+                        dry_run,
+                        batch_limit,
+                        cold_days,
+                        chatter_min_age_days: 7,
+                        duplicate_cos_dist: 0.04,
+                        run_graph_and_episodes: true,
+                        run_vacuum: !dry_run,
+                    };
+                    let dsn_for_backup = opt_dsn.clone();
+                    let res = run_background_optimize_pass(
+                        &opt_store,
+                        None,
+                        &opts,
+                        Some((opt_activity.as_ref(), last_ep)),
+                        move || async move {
+                            crate::backup::take_verified_db_backup_dsn(
+                                &dsn_for_backup,
+                                "pre-auto-optimize",
+                                None,
+                                1,
+                            )
+                            .await
+                        },
+                    )
+                    .await;
+                    // `_lock_conn` is a dedicated non-pooled PG connection; dropping it closes the
+                    // session and releases the advisory lock cleanly on every exit path.
+                    drop(_lock_conn);
+                    last_run = Instant::now();
+                    match res {
+                        Ok(report) => {
+                            let t = &report["totals"];
+                            let touched = t["wake_noise"].as_u64().unwrap_or(0)
+                                + t["assistant_chatter"].as_u64().unwrap_or(0)
+                                + t["exact_duplicates"].as_u64().unwrap_or(0)
+                                + t["near_duplicates"].as_u64().unwrap_or(0)
+                                + t["cold_embeddings"].as_u64().unwrap_or(0);
+                            if touched > 0 || report["yielded"].as_bool().unwrap_or(false) {
+                                eprintln!(
+                                    "[memnos] idle optimizer (dry_run={}, yielded={}): wake={}, chatter={}, exact_dups={}, near_dups={}, cold_emb={}, est_mb={:.2} ({}ms)",
+                                    dry_run,
+                                    report["yielded"].as_bool().unwrap_or(false),
+                                    t["wake_noise"].as_u64().unwrap_or(0),
+                                    t["assistant_chatter"].as_u64().unwrap_or(0),
+                                    t["exact_duplicates"].as_u64().unwrap_or(0),
+                                    t["near_duplicates"].as_u64().unwrap_or(0),
+                                    t["cold_embeddings"].as_u64().unwrap_or(0),
+                                    t["estimated_reclaim_mb"].as_f64().unwrap_or(0.0),
+                                    report["elapsed_ms"].as_u64().unwrap_or(0),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[memnos] idle optimizer error: {}", e);
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     let state = AppState {
         port,
@@ -5870,6 +6154,7 @@ pub async fn run_server_opts(
         spawner: crate::spawner::HeadlessSpawner::new(),
         copilot: crate::copilot::CopilotEngine::new(),
         started_at: Instant::now(),
+        last_activity_epoch_secs,
     };
 
     // Enforce single-backup retention on startup so accumulated multi-GB dumps never fill disk
@@ -6017,6 +6302,7 @@ mod tests {
             spawner: crate::spawner::HeadlessSpawner::new(),
             copilot: crate::copilot::CopilotEngine::new(),
             started_at: Instant::now(),
+            last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
         };
         let app = Router::new()
             .fallback(any(api_post_handler))
@@ -6228,6 +6514,7 @@ mod tests {
                 spawner: crate::spawner::HeadlessSpawner::new(),
                 copilot: crate::copilot::CopilotEngine::new(),
                 started_at: Instant::now(),
+                last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
             };
             let app = Router::new()
                 .route("/wake/stream", get(wake_stream_handler))
@@ -6904,6 +7191,7 @@ mod tests {
                 spawner: crate::spawner::HeadlessSpawner::new(),
                 copilot: crate::copilot::CopilotEngine::new(),
                 started_at: Instant::now(),
+                last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
             };
             let app = Router::new()
                 .route("/wake/stream", get(wake_stream_handler))
@@ -7279,5 +7567,93 @@ mod tests {
         c.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn optimize_window_matching_and_midnight_wrap() {
+        assert!(is_within_optimize_window(None, 14, 30));
+        assert!(is_within_optimize_window(Some(""), 14, 30));
+        // Standard off-peak window 02:00-05:00
+        assert!(is_within_optimize_window(Some("02:00-05:00"), 2, 0));
+        assert!(is_within_optimize_window(Some("02:00-05:00"), 4, 59));
+        assert!(!is_within_optimize_window(Some("02:00-05:00"), 5, 0));
+        assert!(!is_within_optimize_window(Some("02:00-05:00"), 1, 59));
+        // Midnight-wrapping window 23:00-04:00
+        assert!(is_within_optimize_window(Some("23:00-04:00"), 23, 30));
+        assert!(is_within_optimize_window(Some("23:00-04:00"), 0, 15));
+        assert!(is_within_optimize_window(Some("23:00-04:00"), 3, 59));
+        assert!(!is_within_optimize_window(Some("23:00-04:00"), 4, 0));
+        assert!(!is_within_optimize_window(Some("23:00-04:00"), 12, 0));
+        // Malformed windows fail closed (never accidentally run outside window)
+        assert!(!is_within_optimize_window(Some("bad-window"), 3, 0));
+        assert!(!is_within_optimize_window(Some("25:00-05:00"), 3, 0));
+    }
+
+    /// PR #255 Finding (3) negative test: background optimizer MUST abort before any destructive
+    /// mutation when the verified backup step fails, leaving all candidate rows untouched.
+    #[tokio::test]
+    #[ignore]
+    async fn runtime_background_optimizer_aborts_when_backup_fails() {
+        let Ok(pg_dsn) = env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = crate::db::build_pool(&pg_dsn, 4).unwrap();
+        let schema = format!("tenant_bg_opt_guard_{}", std::process::id());
+        let emb = Arc::new(Embedder::synthetic_for_test(384, "test"));
+        let ext = Arc::new(Extractor::from_env(None));
+        let st = BrainStore::new(pool.clone(), Some(&schema), emb, ext).unwrap();
+        st.init_schema().await.unwrap();
+
+        let ns = "proj:bg-opt-guard";
+        let c = pool.get().await.unwrap();
+        let mut v = vec![0.0f32; 384];
+        v[0] = 1.0;
+        let v_lit = format!("[{}]", v.iter().map(|x| format!("{x:.6}")).collect::<Vec<_>>().join(","));
+        let v_lit_str = v_lit.as_str();
+        c.execute(
+            &format!(
+                "INSERT INTO {schema}.semantic(namespace, kind, statement, subject_entity, predicate, object, source_speaker, created_at, salience, restatements, embedding)
+                 VALUES
+                   ($1, 'fact', 'AcmeApp uses Postgres 16.', 'AcmeApp', 'uses', 'Postgres 16', 'user', now() - interval '2 days', 0.5, 0, $2::text::vector(384)),
+                   ($1, 'fact', 'AcmeApp uses Postgres 16.', 'AcmeApp', 'uses', 'Postgres 16', 'user', now() - interval '1 day', 0.5, 0, $2::text::vector(384))"
+            ),
+            &[&ns, &v_lit_str],
+        )
+        .await
+        .unwrap();
+        drop(c);
+
+        let opts = crate::store::OptimizeOpts {
+            dry_run: false,
+            batch_limit: 50,
+            cold_days: 90,
+            chatter_min_age_days: 7,
+            duplicate_cos_dist: 0.04,
+            run_graph_and_episodes: false,
+            run_vacuum: false,
+        };
+        let err = run_background_optimize_pass(&st, Some(ns), &opts, None, || async {
+            Err("simulated pg_dump failure".to_string())
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("verified backup failed"),
+            "expected backup-failure abort, got: {err}"
+        );
+
+        // Candidate row MUST remain live and untouched
+        let conn = pool.get().await.unwrap();
+        let live_n: i64 = conn
+            .query_one(
+                &format!("SELECT count(*)::bigint AS n FROM {schema}.semantic WHERE namespace=$1 AND expired_at IS NULL"),
+                &[&ns],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(live_n, 2, "failed background backup must leave DB completely untouched");
+
+        conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
     }
 }
