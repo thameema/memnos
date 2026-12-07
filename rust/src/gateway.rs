@@ -124,6 +124,26 @@ struct GatewayState {
     inner: Arc<Mutex<GatewayInner>>,
 }
 
+fn resolve_bind_host(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .unwrap_or(s)
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string()
+}
+
+fn is_loopback_bind_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
 fn spawn_backend(port: u16, id: u64) -> Result<BackendHandle, String> {
     let raw_exe = env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
     let raw_str = raw_exe.to_string_lossy();
@@ -135,6 +155,9 @@ fn spawn_backend(port: u16, id: u64) -> Result<BackendHandle, String> {
     let mut cmd = Command::new(exe);
     cmd.args(["serve", "--port", &port.to_string()])
         .env("MEMNOS_PORT", port.to_string())
+        // Keep internal ephemeral backends strictly on loopback even when the public gateway
+        // binds to 0.0.0.0 or a LAN/Tailscale interface via MEMNOS_BIND.
+        .env("MEMNOS_BIND", "127.0.0.1")
         .env("MEMNOS_GATEWAY_PID", std::process::id().to_string())
         .stdin(Stdio::null());
     let child = cmd
@@ -699,14 +722,21 @@ pub async fn run_gateway(public_port: u16) -> Result<(), String> {
         })),
     };
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", public_port))
+    let bind_host = resolve_bind_host(env::var("MEMNOS_BIND").ok().as_deref());
+    let listener = tokio::net::TcpListener::bind((bind_host.as_str(), public_port))
         .await
-        .map_err(|e| format!("failed to bind 127.0.0.1:{}: {}", public_port, e))?;
+        .map_err(|e| format!("failed to bind {}:{}: {}", bind_host, public_port, e))?;
 
     println!(
-        "[memnos-gateway] zero-downtime front door listening on http://127.0.0.1:{}",
-        public_port
+        "[memnos-gateway] zero-downtime front door listening on http://{}:{}",
+        bind_host, public_port
     );
+    if !is_loopback_bind_host(&bind_host) {
+        eprintln!(
+            "[memnos-gateway] WARNING: bound to non-loopback {} over plain HTTP — bearer tokens (including /__gateway__/* control routes, gated by constant-time control_token check) cross the network unencrypted unless protected by Tailscale/WireGuard or a TLS reverse proxy.",
+            bind_host
+        );
+    }
     write_gateway_state_file(public_port, &control_token);
 
     let app = Router::new()
@@ -881,5 +911,20 @@ mod tests {
         assert!(constant_time_eq("abc123", "abc123"));
         assert!(!constant_time_eq("abc123", "abc124"));
         assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn test_resolve_bind_host_defaults_loopback_and_honors_override() {
+        assert_eq!(resolve_bind_host(None), "127.0.0.1");
+        assert_eq!(resolve_bind_host(Some("")), "127.0.0.1");
+        assert_eq!(resolve_bind_host(Some("   ")), "127.0.0.1");
+        assert_eq!(resolve_bind_host(Some("0.0.0.0")), "0.0.0.0");
+        assert_eq!(resolve_bind_host(Some(" 100.64.0.10 ")), "100.64.0.10");
+        assert_eq!(resolve_bind_host(Some("[::1]")), "::1");
+        assert!(is_loopback_bind_host("127.0.0.1"));
+        assert!(is_loopback_bind_host("localhost"));
+        assert!(is_loopback_bind_host("::1"));
+        assert!(!is_loopback_bind_host("0.0.0.0"));
+        assert!(!is_loopback_bind_host("100.64.0.2"));
     }
 }
