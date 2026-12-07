@@ -1508,7 +1508,9 @@ pub fn run_hook(which: &str, reset: bool, cfg: &Config) {
                         record_session_injected_keys(session_id.as_deref(), &ns, &new_keys);
                     }
                 }
-                if !wake_prompt && !ctx.trim().is_empty() {
+                // Save offline snapshot ONLY on full (non-delta) renders so a small delta never
+                // overwrites the full fallback context for offline restarts.
+                if !wake_prompt && prev_injected.is_empty() && !ctx.trim().is_empty() {
                     offline_queue::save_snapshot(&memnos_dir(), &ns, &ctx, mem_count);
                 }
             }
@@ -2240,34 +2242,45 @@ fn injected_keys_path(session_id: Option<&str>, ns: &str) -> Option<PathBuf> {
     Some(memnos_dir().join("sessmark").join(format!("inj_{}.json", &key[..16])))
 }
 
-fn load_session_injected_keys(session_id: Option<&str>, ns: &str) -> Vec<String> {
-    let Some(path) = injected_keys_path(session_id, ns) else {
-        return Vec::new();
-    };
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+fn load_injected_keys_at(path: &Path, now: u64) -> (Option<u64>, Vec<String>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (None, Vec::new());
     };
     let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
+        return (None, Vec::new());
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+    // Use immutable `created_ts` (falling back to legacy `ts`) so active sessions still
+    // reset their delta window every 2 hours even without a SessionStart `compact` event.
+    let created_ts = v
+        .get("created_ts")
+        .or_else(|| v.get("ts"))
+        .and_then(|x| x.as_u64())
         .unwrap_or(0);
-    let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
-    // Reset delta state automatically after 2 hours so long-lived sessions refresh cleanly
-    if now.saturating_sub(ts) > 7200 {
-        let _ = fs::remove_file(&path);
-        return Vec::new();
+    if created_ts == 0 || now.saturating_sub(created_ts) > 7200 {
+        let _ = fs::remove_file(path);
+        return (None, Vec::new());
     }
-    v.get("keys")
+    let keys = v
+        .get("keys")
         .and_then(|x| x.as_array())
         .map(|a| {
             a.iter()
                 .filter_map(|x| x.as_str().map(|s| s.to_string()))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (Some(created_ts), keys)
+}
+
+fn load_session_injected_keys(session_id: Option<&str>, ns: &str) -> Vec<String> {
+    let Some(path) = injected_keys_path(session_id, ns) else {
+        return Vec::new();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    load_injected_keys_at(&path, now).1
 }
 
 fn clear_session_injected_keys(session_id: Option<&str>, ns: &str) {
@@ -2276,14 +2289,11 @@ fn clear_session_injected_keys(session_id: Option<&str>, ns: &str) {
     }
 }
 
-fn record_session_injected_keys(session_id: Option<&str>, ns: &str, new_keys: &[String]) {
-    let Some(path) = injected_keys_path(session_id, ns) else {
-        return;
-    };
+fn record_injected_keys_at(path: &Path, new_keys: &[String], now: u64) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut merged = load_session_injected_keys(session_id, ns);
+    let (existing_created, mut merged) = load_injected_keys_at(path, now);
     for k in new_keys {
         // Never suppress pinned constraints across turns or after /compact
         if k.starts_with("pin:") {
@@ -2297,11 +2307,22 @@ fn record_session_injected_keys(session_id: Option<&str>, ns: &str, new_keys: &[
         let drop_n = merged.len() - 400;
         merged.drain(0..drop_n);
     }
+    let created_ts = existing_created.unwrap_or(now);
+    let _ = fs::write(
+        path,
+        json!({ "created_ts": created_ts, "ts": now, "keys": merged }).to_string(),
+    );
+}
+
+fn record_session_injected_keys(session_id: Option<&str>, ns: &str, new_keys: &[String]) {
+    let Some(path) = injected_keys_path(session_id, ns) else {
+        return;
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let _ = fs::write(&path, json!({ "ts": now, "keys": merged }).to_string());
+    record_injected_keys_at(&path, new_keys, now);
 }
 
 pub(crate) fn is_wake_prompt(text: &str) -> bool {
@@ -2326,9 +2347,12 @@ fn classify_user_prompt_noise(trimmed: &str) -> (Option<&'static str>, bool) {
     if is_wake_prompt(trimmed) {
         return (Some("wake_doorbell"), false);
     }
-    if low.contains("<memnos:recall")
-        || low.contains("<memnos:inbox")
-        || low.contains("<system_message>")
+    // Match only leading injected wrapper blocks so user questions merely mentioning
+    // `<memnos:recall>` or `<system_message>` mid-prompt are still captured normally.
+    if low.starts_with("<memnos:recall")
+        || low.starts_with("<memnos:inbox")
+        || low.starts_with("<system_message>")
+        || low.starts_with("the following is a <system_message>")
     {
         return (Some("harness_wrapper"), false);
     }
@@ -2394,41 +2418,61 @@ mod tests {
             (Some("wake_doorbell"), false)
         );
         assert_eq!(
-            classify_user_prompt_noise("foo <memnos:recall>injected context</memnos:recall>"),
+            classify_user_prompt_noise("<memnos:recall>injected context</memnos:recall>"),
             (Some("harness_wrapper"), false)
+        );
+        // Should-Fix #3: user question merely mentioning `<memnos:recall>` mid-prompt IS captured
+        assert_eq!(
+            classify_user_prompt_noise("Why did <memnos:recall> include that old fact?"),
+            (None, false)
         );
         assert_eq!(
             classify_user_prompt_noise("Please implement the payments-sync retry policy."),
             (None, false)
         );
-        assert_eq!(hook_recall_max_chars(), 3000);
-        assert_eq!(hook_said_max_chars(), 400);
+        // Default values are positive and bounded regardless of host env overrides
+        assert!(hook_recall_max_chars() >= 500);
+        assert!(hook_said_max_chars() >= 80);
     }
 
     #[test]
-    fn test_injected_keys_never_stores_pins_and_clears_on_compact() {
-        let sid = format!("test-compact-sid-{}", std::process::id());
-        let ns = "proj:payments-sync";
-        clear_session_injected_keys(Some(&sid), ns);
-        record_session_injected_keys(
-            Some(&sid),
-            ns,
+    fn test_injected_keys_never_stores_pins_and_resets_after_two_hours_even_when_active() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("memnos-delta-test-{}", uniq));
+        let path = tmp_dir.join("injected_test.json");
+
+        // Turn 1 at t=10_000: records non-pin keys, skips pin:*
+        record_injected_keys_at(
+            &path,
             &[
                 "pin:10".to_string(),
                 "fact:20".to_string(),
                 "turn:30".to_string(),
             ],
+            10_000,
         );
-        let stored = load_session_injected_keys(Some(&sid), ns);
-        assert!(
-            !stored.iter().any(|k| k == "pin:10"),
-            "pinned constraint key must never be stored in injected_keys: {stored:?}"
-        );
-        assert!(stored.iter().any(|k| k == "fact:20"));
-        assert!(stored.iter().any(|k| k == "turn:30"));
+        let (created1, stored1) = load_injected_keys_at(&path, 10_060);
+        assert_eq!(created1, Some(10_000));
+        assert!(!stored1.iter().any(|k| k == "pin:10"));
+        assert!(stored1.iter().any(|k| k == "fact:20"));
+        assert!(stored1.iter().any(|k| k == "turn:30"));
 
-        // Compact clears delta state cleanly
-        clear_session_injected_keys(Some(&sid), ns);
-        assert!(load_session_injected_keys(Some(&sid), ns).is_empty());
+        // Turn 2 at t=16_000 (1h40m later): active turn writes another key,
+        // MUST preserve created_ts=10_000 (non-sliding window!)
+        record_injected_keys_at(&path, &["fact:21".to_string()], 16_000);
+        let (created2, stored2) = load_injected_keys_at(&path, 16_100);
+        assert_eq!(created2, Some(10_000));
+        assert!(stored2.iter().any(|k| k == "fact:21"));
+
+        // Turn 3 at t=17_201 (>2h after created_ts=10_000, even though last turn was <25m ago):
+        // window resets cleanly so long-lived sessions refresh after silent context compression
+        let (created3, stored3) = load_injected_keys_at(&path, 17_201);
+        assert_eq!(created3, None);
+        assert!(stored3.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

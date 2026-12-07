@@ -507,11 +507,12 @@ pub fn render_context_compact_with_keys(
     let mut facts: Vec<String> = Vec::new();
     let mut recent: Vec<String> = Vec::new();
     let mut rendered_keys: Vec<String> = Vec::new();
-    let mut seen_norm: HashSet<String> = HashSet::new();
+    let mut seen_norm: HashSet<(String, String)> = HashSet::new();
     let mut used = 0usize;
 
     for r in ordered {
-        let tag = match s_of(r, "namespace") {
+        let ns_str = s_of(r, "namespace");
+        let tag = match ns_str {
             "" => String::new(),
             n => format!("[{}] ", n),
         };
@@ -536,8 +537,8 @@ pub fn render_context_compact_with_keys(
         } else {
             std::borrow::Cow::Borrowed(content)
         };
-        let norm_k = norm_context_key(&clipped_cow);
-        if !norm_k.is_empty() && !seen_norm.insert(norm_k) {
+        let norm_k = norm_context_key(content);
+        if !norm_k.is_empty() && !seen_norm.insert((ns_str.to_string(), norm_k)) {
             continue;
         }
         let author = s_of(r, "author");
@@ -555,7 +556,7 @@ pub fn render_context_compact_with_keys(
         if kind == "fact" {
             let d = s_of(r, "date");
             if d.len() >= 10 {
-                meta_parts.push(d[5..10].to_string());
+                meta_parts.push(d[..10].to_string());
             } else if !d.is_empty() {
                 meta_parts.push(d.to_string());
             }
@@ -645,9 +646,10 @@ pub fn render_context_with_opts_and_keys(
     }
     let (mut out, mut used) = (Vec::new(), 0usize);
     let mut rendered_keys: Vec<String> = Vec::new();
-    let mut seen_norm: HashSet<String> = HashSet::new();
+    let mut seen_norm: HashSet<(String, String)> = HashSet::new();
     for r in ordered {
-        let tag = match s_of(r, "namespace") {
+        let ns_str = s_of(r, "namespace");
+        let tag = match ns_str {
             "" => String::new(),
             n => format!(" [{}]", n),
         };
@@ -671,8 +673,8 @@ pub fn render_context_with_opts_and_keys(
         } else {
             std::borrow::Cow::Borrowed(content)
         };
-        let norm_k = norm_context_key(&clipped_cow);
-        if !norm_k.is_empty() && !seen_norm.insert(norm_k) {
+        let norm_k = norm_context_key(content);
+        if !norm_k.is_empty() && !seen_norm.insert((ns_str.to_string(), norm_k)) {
             continue;
         }
         let author = s_of(r, "author");
@@ -5716,10 +5718,30 @@ mod tests {
             None,
         );
         assert!(grouped.contains("[rules]\n- Always back up before upgrades."));
-        assert!(grouped.contains("[facts]\n11-30 | AcmeApp uses Postgres 16."));
+        assert!(grouped.contains("[facts]\n2026-11-30 | AcmeApp uses Postgres 16."));
         assert!(grouped.contains("[recent]\n- Short recent note."));
         assert_eq!(memory_row_key(&json!({"id": 7, "pinned": true, "kind": "turn"})).as_deref(), Some("pin:7"));
         assert_eq!(memory_row_key(&json!({"id": 8, "pinned": false, "kind": "fact"})).as_deref(), Some("fact:8"));
+
+        // Should-Fix #4: dedupe keys on (namespace, full unclipped text) so cross-namespace facts
+        // and distinct long turns sharing a 400-char prefix are never collapsed; multibyte Unicode clips safely.
+        let shared_prefix = "🚀日本語".repeat(60); // 240 chars, multibyte UTF-8
+        let turn_a = format!("{} — ending alpha", shared_prefix);
+        let turn_b = format!("{} — ending beta", shared_prefix);
+        let ns_and_prefix_rows = vec![
+            json!({"id": 10, "namespace": "proj:ns-a", "kind": "fact", "date": "2026-11-30", "content": "Shared fact text."}),
+            json!({"id": 11, "namespace": "proj:ns-b", "kind": "fact", "date": "2026-11-30", "content": "Shared fact text."}),
+            json!({"id": 12, "namespace": "proj:ns-a", "kind": "turn", "content": turn_a}),
+            json!({"id": 13, "namespace": "proj:ns-a", "kind": "turn", "content": turn_b}),
+        ];
+        let grouped_ns = render_context_compact(&ns_and_prefix_rows, 4000, Some(60), None, None);
+        assert!(grouped_ns.contains("[proj:ns-a] Shared fact text."));
+        assert!(grouped_ns.contains("[proj:ns-b] Shared fact text."));
+        assert_eq!(
+            grouped_ns.lines().filter(|l| l.starts_with("- [proj:ns-a] 🚀")).count(),
+            2,
+            "two distinct long multibyte turns sharing prefix must not collapse: {grouped_ns}"
+        );
         // list/broad questions lead with facts, pins stay first
         let rows = vec![json!({"kind": "turn", "content": "T"}), json!({"kind": "fact", "content": "F"}), json!({"kind": "constraint", "pinned": true, "content": "P"})];
         let out = render_context(&rows, 999, None, Some("which services does the team own?"));
