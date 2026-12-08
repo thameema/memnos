@@ -777,9 +777,9 @@ def test_vault_resolved_openai_1536_upgrade(admin_dsn: str) -> None:
                 out, err = "", ""
             check("Startup log confirms OPENAI_API_KEY resolved from vault", "OPENAI_API_KEY resolved from vault" in out, out + err)
 
-        # Verify mandatory pre-upgrade DB backup discipline in `memnos upgrade --no-restart`
+        # Verify mandatory pre-upgrade DB backup discipline in `memnos upgrade --no-restart --force`
         upg_run = subprocess.run(
-            [MEMNOS_BIN, "upgrade", "--no-restart"],
+            [MEMNOS_BIN, "upgrade", "--no-restart", "--force"],
             env={**clean_env, "HOME": home},
             cwd=home,
             capture_output=True,
@@ -1081,7 +1081,7 @@ def test_first_run_model_choice_and_backup_security(admin_dsn: str) -> None:
             empty_pg_bin = os.path.join(home, "empty-pg-bin")
             os.makedirs(empty_pg_bin, exist_ok=True)
             no_pg_upg = subprocess.run(
-                [MEMNOS_BIN, "upgrade", "--no-restart"],
+                [MEMNOS_BIN, "upgrade", "--no-restart", "--force"],
                 env={**base_env, "MEMNOS_PG_BIN": empty_pg_bin},
                 cwd=home,
                 capture_output=True,

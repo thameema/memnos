@@ -277,6 +277,9 @@ enum Commands {
         check: bool,
         #[arg(long)]
         no_restart: bool,
+        /// re-run pre-upgrade backup and apply upgrade even if already on the latest version
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         auto_update: bool,
         #[arg(long)]
@@ -2413,6 +2416,41 @@ fn semver_gt(candidate: &str, current: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpgradePlan {
+    target_swap_ver: Option<String>,
+    effective_ver: String,
+    server_needs_reload: bool,
+    needs_backup_and_apply: bool,
+}
+
+fn plan_upgrade_action(
+    installed_ver: &str,
+    latest_ver: Option<&str>,
+    running_srv_ver: Option<&str>,
+    has_mirror: bool,
+    no_restart: bool,
+    force: bool,
+) -> UpgradePlan {
+    let target_swap_ver = latest_ver
+        .filter(|lv| semver_gt(lv, installed_ver) || has_mirror || force)
+        .map(|s| s.to_string());
+    let effective_ver = target_swap_ver
+        .clone()
+        .unwrap_or_else(|| installed_ver.to_string());
+    let server_needs_reload = !no_restart
+        && running_srv_ver
+            .map(|sv| !sv.is_empty() && sv != effective_ver)
+            .unwrap_or(false);
+    let needs_backup_and_apply = target_swap_ver.is_some() || server_needs_reload || force;
+    UpgradePlan {
+        target_swap_ver,
+        effective_ver,
+        server_needs_reload,
+        needs_backup_and_apply,
+    }
+}
+
 fn fetch_latest_published_version() -> Option<String> {
     if let Ok(explicit) = env::var("MEMNOS_VERSION") {
         let clean = explicit.trim().trim_start_matches(['v', 'V']).to_string();
@@ -3167,6 +3205,7 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
         Commands::Upgrade {
             check,
             no_restart,
+            force,
             auto_update,
             no_auto_update,
         } => {
@@ -3195,6 +3234,49 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                     } else {
                         println!("[memnos] ✓ already up to date (v{}).", VERSION);
                     }
+                } else {
+                    println!("[memnos] could not check latest published release (offline?).");
+                }
+                return Ok(());
+            }
+
+            if let Some(ref l) = latest_ver {
+                cfg.latest_known = Some(l.clone());
+                let _ = save_config(&cfg);
+            }
+
+            let has_mirror = env::var("MEMNOS_RELEASE_BASE_URL")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let running_srv_ver = if no_restart {
+                None
+            } else {
+                running_local_server_version(&cfg)
+            };
+            let plan = plan_upgrade_action(
+                VERSION,
+                latest_ver.as_deref(),
+                running_srv_ver.as_deref(),
+                has_mirror,
+                no_restart,
+                force,
+            );
+
+            // Only run the mandatory pre-upgrade DB backup when a binary swap,
+            // server version reload, or explicit `--force` run is actually going to happen.
+            if !plan.needs_backup_and_apply {
+                if latest_ver.is_none() {
+                    println!(
+                        "[memnos] could not check latest published release (offline?) — skipping upgrade (pass `--force` to run a pre-upgrade backup and local refresh)."
+                    );
+                } else if running_srv_ver.is_some() {
+                    println!(
+                        "[memnos] ✓ already up to date (v{}) — server running on http://127.0.0.1:{}.",
+                        VERSION,
+                        server_port(&cfg)
+                    );
+                } else {
+                    println!("[memnos] ✓ already up to date (v{}).", VERSION);
                 }
                 return Ok(());
             }
@@ -3203,21 +3285,13 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             // before applying any upgrade or restarting onto a new binary (retaining only 1 latest dump).
             take_verified_db_backup(&cfg, "pre-upgrade", None, 1).await?;
 
-            let has_mirror = env::var("MEMNOS_RELEASE_BASE_URL")
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            let target_swap_ver = latest_ver
-                .as_deref()
-                .filter(|lv| semver_gt(lv, VERSION) || has_mirror);
-
             let mut swapped_binary = false;
             let mut swapped_exe_path: Option<PathBuf> = None;
-            let mut effective_ver = VERSION.to_string();
-            if let Some(tv) = target_swap_ver {
+            let effective_ver = plan.effective_ver.clone();
+            if let Some(ref tv) = plan.target_swap_ver {
                 let installed_exe = download_and_swap_release_binary(tv).await?;
                 swapped_binary = true;
                 swapped_exe_path = Some(installed_exe.clone());
-                effective_ver = tv.to_string();
                 let in_ci = matches!(
                     env::var("MEMNOS_CI")
                         .unwrap_or_default()
@@ -3247,13 +3321,8 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                 }
             }
 
-            if let Some(l) = latest_ver {
-                cfg.latest_known = Some(l);
-                let _ = save_config(&cfg);
-            }
-
             if !no_restart {
-                if let Some(srv_ver) = running_local_server_version(&cfg) {
+                if let Some(srv_ver) = running_srv_ver.or_else(|| running_local_server_version(&cfg)) {
                     if swapped_binary || (!srv_ver.is_empty() && srv_ver != effective_ver) {
                         restart_running_server(&mut cfg, None).await?;
                         sync_and_relaunch_macos_desktop_app(swapped_exe_path.as_deref(), true);
@@ -6334,5 +6403,70 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod upgrade_plan_tests {
+    use super::plan_upgrade_action;
+
+    #[test]
+    fn skips_backup_when_installed_matches_latest_and_server_matches_or_offline() {
+        let p_no_srv = plan_upgrade_action("0.2.8", Some("0.2.8"), None, false, false, false);
+        assert!(!p_no_srv.needs_backup_and_apply);
+        assert_eq!(p_no_srv.target_swap_ver, None);
+        assert!(!p_no_srv.server_needs_reload);
+
+        let p_same_srv =
+            plan_upgrade_action("0.2.8", Some("0.2.8"), Some("0.2.8"), false, false, false);
+        assert!(!p_same_srv.needs_backup_and_apply);
+        assert_eq!(p_same_srv.target_swap_ver, None);
+        assert!(!p_same_srv.server_needs_reload);
+
+        let p_older_latest =
+            plan_upgrade_action("0.2.9", Some("0.2.8"), Some("0.2.9"), false, false, false);
+        assert!(!p_older_latest.needs_backup_and_apply);
+        assert_eq!(p_older_latest.target_swap_ver, None);
+
+        let p_offline = plan_upgrade_action("0.2.8", None, None, false, false, false);
+        assert!(!p_offline.needs_backup_and_apply);
+        assert_eq!(p_offline.target_swap_ver, None);
+    }
+
+    #[test]
+    fn runs_backup_when_newer_version_available() {
+        let p = plan_upgrade_action("0.2.8", Some("0.2.9"), Some("0.2.8"), false, false, false);
+        assert!(p.needs_backup_and_apply);
+        assert_eq!(p.target_swap_ver.as_deref(), Some("0.2.9"));
+        assert_eq!(p.effective_ver, "0.2.9");
+        assert!(p.server_needs_reload);
+    }
+
+    #[test]
+    fn runs_backup_when_running_server_version_lags_installed_binary() {
+        let p = plan_upgrade_action("0.2.8", Some("0.2.8"), Some("0.2.7"), false, false, false);
+        assert!(p.needs_backup_and_apply);
+        assert_eq!(p.target_swap_ver, None);
+        assert!(p.server_needs_reload);
+
+        // If --no-restart is set, a lagging server will not be reloaded so no backup is needed.
+        let p_nr = plan_upgrade_action("0.2.8", Some("0.2.8"), Some("0.2.7"), false, true, false);
+        assert!(!p_nr.needs_backup_and_apply);
+        assert!(!p_nr.server_needs_reload);
+    }
+
+    #[test]
+    fn runs_backup_when_force_or_mirror_is_set() {
+        let p_force = plan_upgrade_action("0.2.8", Some("0.2.8"), None, false, true, true);
+        assert!(p_force.needs_backup_and_apply);
+        assert_eq!(p_force.target_swap_ver.as_deref(), Some("0.2.8"));
+
+        let p_force_offline = plan_upgrade_action("0.2.8", None, None, false, true, true);
+        assert!(p_force_offline.needs_backup_and_apply);
+        assert_eq!(p_force_offline.target_swap_ver, None);
+
+        let p_mirror = plan_upgrade_action("0.2.8", Some("0.2.8"), None, true, false, false);
+        assert!(p_mirror.needs_backup_and_apply);
+        assert_eq!(p_mirror.target_swap_ver.as_deref(), Some("0.2.8"));
     }
 }
