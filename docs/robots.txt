@@ -1,4 +1,9 @@
 User-agent: *
 Allow: /
 
+# AI Agent & LLM Discovery
+# Index: https://memnos.net/llms.txt
+# Full Reference: https://memnos.net/llms-full.txt
+# Agent Quickstart: https://memnos.net/start.md
+
 Sitemap: https://memnos.net/sitemap.xml

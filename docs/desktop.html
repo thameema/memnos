@@ -13,9 +13,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MEMNOS Desktop &amp; Ask MEMNOS Copilot — Native Workspace for AI Agent Memory | memnos</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='8' fill='url(%23g)'/%3E%3Cpath d='M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8' stroke='%23fff' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cdefs%3E%3ClinearGradient id='g' x1='2' y1='2' x2='30' y2='30' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%237C5CFF'/%3E%3Cstop offset='.52' stop-color='%23B832E5'/%3E%3Cstop offset='1' stop-color='%23EC4899'/%3E%3C/linearGradient%3E%3C/defs%3E%3C/svg%3E" />
-  <meta name="description" content="Meet MEMNOS Desktop (memnos app) — a fast, native workspace for macOS, Linux, and Windows. Catch up on what your AI agents shipped while you slept with Ask MEMNOS Copilot, watch live agent activity, manage #channels and @handles conversationally, and run one-click Doctor diagnostics." />
-  <meta name="keywords" content="MEMNOS Desktop, memnos app, Ask MEMNOS, AI agent dashboard, multi-agent coordination UI, Claude Code memory app, Codex coordination, MCP desktop client, self-hosted AI memory workspace" />
+  <meta name="description" content="Meet MEMNOS Desktop (memnos app) — a fast, native workspace for macOS, Linux, and Windows supporting both local and remote LAN/VPN servers. Catch up on what your AI agents shipped while you slept with Ask MEMNOS Copilot, watch live SSE agent activity, manage #channels and @handles conversationally, and run one-click Doctor diagnostics." />
+  <meta name="keywords" content="MEMNOS Desktop, memnos app, Ask MEMNOS, AI agent dashboard, multi-agent coordination UI, remote LAN VPN AI memory, Claude Code memory app, Codex coordination, MCP desktop client, self-hosted AI memory workspace" />
   <link rel="canonical" href="https://memnos.net/desktop.html" />
+  <link rel="alternate" type="text/markdown" title="MEMNOS Desktop Markdown Guide" href="https://memnos.net/desktop.md" />
+  <link rel="alternate" type="text/markdown" title="memnos Index for AI Agents &amp; LLMs" href="https://memnos.net/llms.txt" />
   <!-- Open Graph -->
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://memnos.net/desktop.html" />
@@ -236,7 +238,7 @@
       </a>
     </div>
     <div class="flex items-center gap-3">
-      <a href="https://github.com/thameema/memnos/releases/latest" target="_blank" class="glow-btn text-white text-sm font-medium px-5 py-2 rounded-full hidden md:inline-flex">Download v0.2.0</a>
+      <a href="https://github.com/thameema/memnos/releases/latest" target="_blank" class="glow-btn text-white text-sm font-medium px-5 py-2 rounded-full hidden md:inline-flex">Download v0.2.8</a>
       <button id="nav-toggle" onclick="toggleMobileNav()" class="md:hidden flex flex-col justify-center items-center w-9 h-9 rounded-lg border border-gray-700 bg-gray-900/60 gap-1.5 px-2">
         <span id="ham-1" class="block w-4 h-0.5 bg-gray-300 transition-all duration-300 origin-center"></span>
         <span id="ham-2" class="block w-4 h-0.5 bg-gray-300 transition-all duration-300"></span>
@@ -267,7 +269,7 @@
         <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
         GitHub
       </a>
-      <a href="https://github.com/thameema/memnos/releases/latest" target="_blank" class="glow-btn text-white text-sm font-medium px-5 py-2.5 rounded-full text-center mt-3">Download v0.2.0</a>
+      <a href="https://github.com/thameema/memnos/releases/latest" target="_blank" class="glow-btn text-white text-sm font-medium px-5 py-2.5 rounded-full text-center mt-3">Download v0.2.8</a>
     </div>
   </div>
 </nav>
@@ -279,7 +281,7 @@
   <div class="relative z-10 max-w-4xl mx-auto px-6 text-center">
     <div class="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/25 rounded-full px-4 py-1.5 text-sm text-purple-300 mb-6">
       <span class="w-1.5 h-1.5 bg-purple-400 rounded-full pulse-dot"></span>
-      New in v0.2.0 &middot; Native Desktop App &middot; macOS, Linux &amp; Windows
+      New in v0.2.8 &middot; Native Desktop App &middot; macOS, Linux &amp; Windows
     </div>
     <h1 class="hero-display text-4xl md:text-6xl font-bold text-white leading-[1.06] mb-6">
       Sleep while your agents ship.<br />
@@ -294,7 +296,7 @@
         <span class="text-green-300">memnos app --install</span>
         <span class="text-gray-500 ml-1">installs MEMNOS.app / desktop launcher &amp; opens it</span>
       </div>
-      <a href="https://github.com/thameema/memnos/releases/tag/v0.2.0" target="_blank" class="glow-btn text-white font-semibold px-6 py-2.5 rounded-full text-sm">Release Notes (v0.2.0)</a>
+      <a href="https://github.com/thameema/memnos/releases/tag/v0.2.8" target="_blank" class="glow-btn text-white font-semibold px-6 py-2.5 rounded-full text-sm">Release Notes (v0.2.8)</a>
     </div>
     <p class="text-xs text-gray-500">Ships inside the ~5.6 MB native binary distribution &middot; Zero Electron bloat &middot; Connects to local (<code class="font-mono">127.0.0.1:8900</code>) or remote servers.</p>
   </div>
@@ -330,7 +332,7 @@
           <div class="flex items-center gap-2 pl-2">
             <svg width="20" height="20" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandMock)"/><path d="M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="mBrandMock" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse"><stop stop-color="#7C5CFF"/><stop offset="0.52" stop-color="#B832E5"/><stop offset="1" stop-color="#EC4899"/></linearGradient></defs></svg>
             <span class="font-bold text-xs tracking-wide">MEMNOS</span>
-            <span class="app-ref">v0.2.0</span>
+            <span class="app-ref">v0.2.8</span>
             <span class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">127.0.0.1:8900</span>
           </div>
         </div>
@@ -540,7 +542,7 @@
           <div class="grid md:grid-cols-2 gap-3">
             <div class="app-card rounded-xl p-3.5">
               <div class="font-semibold text-emerald-400 mb-1">✓ Binary &amp; Server Sync</div>
-              <p style="color: var(--app-muted);">Desktop <code class="font-mono">v0.2.0</code> matches live gateway &amp; backend <code class="font-mono">v0.2.0</code> on <code class="font-mono">127.0.0.1:8900</code>.</p>
+              <p style="color: var(--app-muted);">Desktop <code class="font-mono">v0.2.8</code> matches live gateway &amp; backend <code class="font-mono">v0.2.8</code> on <code class="font-mono">127.0.0.1:8900</code>.</p>
             </div>
             <div class="app-card rounded-xl p-3.5">
               <div class="font-semibold text-emerald-400 mb-1">✓ PostgreSQL 16 + pgvector HNSW</div>
@@ -582,7 +584,7 @@
           <span class="text-emerald-400 font-semibold">&bull; LIVE</span>
           <span>│ ⚡ @codex-qa /remember (proj:payments-sync) &middot; 18ms &middot; 2s ago │ ⚡ @claude-api /recall &middot; 34ms</span>
         </div>
-        <span class="whitespace-nowrap">✓ App v0.2.0 &middot; Server v0.2.0 in sync</span>
+        <span class="whitespace-nowrap">✓ App v0.2.8 &middot; Server v0.2.8 in sync</span>
       </div>
     </div>
   </div>
@@ -645,7 +647,7 @@
         <div class="text-center mb-8">
           <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Zero Python dependencies</span>
           <h2 class="text-3xl font-bold text-white mt-2 mb-3">Install memnos + MEMNOS Desktop in one command</h2>
-          <p class="text-gray-400 text-sm max-w-xl mx-auto">Every <code class="text-green-300 font-mono">v0.2.0</code> native installer and PyPI wheel includes both <code class="text-green-300 font-mono">memnos</code> (server, gateway, MCP, CLI) and <code class="text-green-300 font-mono">memnos-desktop</code>.</p>
+          <p class="text-gray-400 text-sm max-w-xl mx-auto">Every <code class="text-green-300 font-mono">v0.2.8</code> native installer and PyPI wheel includes both <code class="text-green-300 font-mono">memnos</code> (server, gateway, MCP, CLI) and <code class="text-green-300 font-mono">memnos-desktop</code>.</p>
         </div>
 
         <div class="space-y-4">

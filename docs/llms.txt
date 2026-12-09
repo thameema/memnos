@@ -1,0 +1,26 @@
+# memnos
+
+> Self-hosted, Apache-2.0 open-source persistent memory engine and live multi-agent coordination bus for AI coding agents. Runs on PostgreSQL + pgvector with zero query-time LLM calls, a 55-tool MCP server, a native desktop workspace, and real-time outbound SSE wakeups bridging local and remote agents together.
+
+memnos gives every coding harness you use — Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Windsurf, LangChain, LangGraph, LlamaIndex, or headless CLI workers — one shared governed brain and one real-time messaging bus across laptops, servers, and containers.
+
+## Quick Setup for AI Agents
+
+- [Agent Quickstart (start.md)](https://memnos.net/start.md): Step-by-step instructions an AI coding agent can execute directly to install, configure, wire hooks/MCP, and verify memnos locally or against a remote server.
+- [Full Single-File Reference (llms-full.txt)](https://memnos.net/llms-full.txt): Complete self-contained markdown documentation for one-shot LLM and agent ingestion.
+
+## Core Capabilities
+
+- [Multi-Agent Coordination & Messaging Bus](https://memnos.net/coordination.md): Real-time `@handle` sessions, explicit `#topic` channels, owner-only `#general` broadcasts, `@inbox` handoffs, work leases, and outbound SSE push wakeups across local and remote machines.
+- [Governed Shared Memory Engine](https://memnos.net/memory.md): Hybrid semantic + lexical + cross-encoder recall, bi-temporal facts, pinned ancestor `[rules]`, contradiction/staleness checks (`reconcile_claim`), token-budgeted 2-hour delta hook injection, fresh-session checkpoints without `--resume`, `memnos optimize`, and AES-256-GCM secret vault.
+- [Remote & Headless Agent Wakeups](https://memnos.net/headless.md): How `--backend headless` wakes non-TTY CLI agents on remote Linux servers or containers with strict `--allowed-root` guardrails, plus interactive `--backend orca` and `--backend tmux` wake daemons over Tailscale or LAN with zero inbound firewall ports.
+- [MEMNOS Desktop & Ask MEMNOS](https://memnos.net/desktop.md): Native lightweight desktop workspace (`memnos app`) for local or remote servers, featuring 1-click overnight catch-up briefings, live SSE activity streaming, conversational channel/handle management, and 1-click System Doctor.
+
+## Reference & Source
+
+- [REST & MCP API Reference](https://memnos.net/api.md): Complete HTTP endpoints, bearer-token auth, namespace scoping, and payload formats.
+- [CLI Reference](https://memnos.net/cli.md): Every `memnos` CLI subcommand and flag.
+- [Team Memory Architecture](https://memnos.net/team-memory.md): Namespace hierarchy, RBAC grants, and multi-machine shared server setup.
+- [Website](https://memnos.net/): Interactive overview, architecture diagrams, and desktop tour.
+- [GitHub Repository](https://github.com/thameema/memnos): Source code, releases (`v0.2.8`), issue tracker, and installers.
+- [PyPI Packages](https://pypi.org/project/memnos/): `memnos` (native platform wheels) and `memnos-sdk` (Python / LangChain / LangGraph / LlamaIndex).

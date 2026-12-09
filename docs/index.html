@@ -11,22 +11,24 @@
   </script>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>memnos — a persistent memory for AI agents | self-hosted, open source</title>
+  <title>memnos — persistent memory &amp; live multi-agent coordination engine | self-hosted, open source</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='8' fill='url(%23g)'/%3E%3Cpath d='M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8' stroke='%23fff' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cdefs%3E%3ClinearGradient id='g' x1='2' y1='2' x2='30' y2='30' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%237C5CFF'/%3E%3Cstop offset='.52' stop-color='%23B832E5'/%3E%3Cstop offset='1' stop-color='%23EC4899'/%3E%3C/linearGradient%3E%3C/defs%3E%3C/svg%3E" />
-  <meta name="description" content="Your AI forgets everything between sessions. memnos v0.2.0 fixes that — persistent, governed memory, a multi-harness @handle/#channel coordination mesh, and the native MEMNOS Desktop workspace with Ask MEMNOS Copilot. Zero-dependency single binary, self-hosted on PostgreSQL, Apache-2.0 open source." />
-  <meta name="keywords" content="persistent memory AI agents, LLM memory, MCP server, Claude Code memory, Cursor AI memory, MEMNOS Desktop, Ask MEMNOS, agent context persistence, memory store AI, RAG memory, memnos, AI agent SDK, shared agent memory, team memory for AI, Codex memory, multi-agent coordination, LangChain memory backend, self-hosted AI memory, governed AI memory, cross-harness agent handoff, Tommy orchestrator" />
+  <meta name="description" content="memnos v0.2.8 is a self-hosted persistent memory engine and live multi-agent coordination bus. Connect local and remote coding agents across Claude Code, Codex, Cursor, Antigravity, Gemini CLI, and headless servers with governed memory, #channels, work leases, outbound SSE wakeups, and MEMNOS Desktop. Apache-2.0 open source on PostgreSQL." />
+  <meta name="keywords" content="persistent memory AI agents, multi-agent coordination engine, agent messaging bus, headless agent wakeups, SSE wake daemon, LLM memory, MCP server, Claude Code memory, Cursor AI memory, Codex memory, Antigravity memory, MEMNOS Desktop, Ask MEMNOS, agent context persistence, self-hosted AI memory, governed AI memory, PostgreSQL pgvector, cross-machine agent coordination, llms.txt" />
   <link rel="canonical" href="https://memnos.net/" />
+  <link rel="alternate" type="text/markdown" title="memnos Index for AI Agents &amp; LLMs" href="https://memnos.net/llms.txt" />
+  <link rel="alternate" type="text/markdown" title="memnos Agent Quickstart" href="https://memnos.net/start.md" />
   <!-- Open Graph -->
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://memnos.net/" />
-  <meta property="og:title" content="memnos — persistent memory, coordination &amp; native Desktop App for AI agents" />
-  <meta property="og:description" content="Persistent governed memory, @handle/#channel agent coordination, and MEMNOS Desktop with Ask MEMNOS Copilot. Zero-dependency native binary on PostgreSQL, Apache-2.0 open source." />
+  <meta property="og:title" content="memnos — persistent memory &amp; live coordination bus for local and remote AI agents" />
+  <meta property="og:description" content="One governed memory engine and real-time messaging bus uniting laptop terminals and remote headless AI agents over PostgreSQL + outbound SSE. Apache-2.0 open source." />
   <meta property="og:image" content="https://memnos.net/og-image.png" />
   <meta property="og:site_name" content="memnos" />
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="memnos — persistent memory, coordination &amp; native Desktop App for AI agents" />
-  <meta name="twitter:description" content="Persistent governed memory, @handle/#channel agent coordination, and MEMNOS Desktop with Ask MEMNOS Copilot. Zero-dependency native binary on PostgreSQL, Apache-2.0 open source." />
+  <meta name="twitter:title" content="memnos — persistent memory &amp; live coordination bus for local and remote AI agents" />
+  <meta name="twitter:description" content="One governed memory engine and real-time messaging bus uniting laptop terminals and remote headless AI agents over PostgreSQL + outbound SSE. Apache-2.0 open source." />
   <meta name="twitter:image" content="https://memnos.net/og-image.png" />
   <!-- Structured data -->
   <script type="application/ld+json">
@@ -34,14 +36,15 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "memnos",
-    "softwareVersion": "0.2.0",
-    "description": "Persistent governed memory, multi-harness agent coordination, and the native MEMNOS Desktop workspace (Ask MEMNOS Copilot) for Claude Code, Codex, Cursor, Gemini CLI, and LangChain/LangGraph. Zero-dependency native binaries on PostgreSQL, Apache-2.0 open source.",
+    "softwareVersion": "0.2.8",
+    "description": "Self-hosted persistent memory engine and live multi-agent coordination messaging bus uniting local and remote AI agents across Claude Code, Codex, Cursor, Antigravity, Gemini CLI, headless servers, and LangChain/LangGraph. Includes outbound SSE push wakeups, work leases, #channels, token-budgeted delta recall, memory compaction, and MEMNOS Desktop on PostgreSQL + pgvector.",
     "url": "https://memnos.net",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, macOS, Windows",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
     "codeRepository": "https://github.com/thameema/memnos",
-    "keywords": "persistent memory, AI agents, MEMNOS Desktop, Ask MEMNOS, MCP server, Claude Code, Codex, Cursor, LLM memory, PostgreSQL pgvector"
+    "softwareHelp": "https://memnos.net/llms.txt",
+    "keywords": "persistent memory, multi-agent coordination, agent messaging bus, headless wake daemon, AI agents, MEMNOS Desktop, Ask MEMNOS, MCP server, Claude Code, Codex, Cursor, PostgreSQL pgvector"
   }
   </script>
   <script src="https://cdn.tailwindcss.com"></script>
@@ -235,51 +238,58 @@
   <div class="relative z-10 max-w-6xl mx-auto px-6 w-full py-14">
   <div class="hero-slides">
 
-    <!-- SLIDE 1 — memory -->
+    <!-- SLIDE 1 — memory + coordination -->
     <div class="hero-slide active grid md:grid-cols-2 gap-16 items-center">
     <!-- Left -->
     <div>
       <div class="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-full px-4 py-1.5 text-sm text-purple-300 mb-8">
         <span class="w-1.5 h-1.5 bg-purple-400 rounded-full pulse-dot"></span>
-        v0.2.0 &middot; Native Single Binary &amp; Desktop App &middot; Apache-2.0 &middot; Self-hostable
+        v0.2.8 &middot; Memory Engine + Live Agent Coordination Bus &middot; Apache-2.0
       </div>
       <h1 class="hero-display text-5xl md:text-6xl font-bold text-white leading-[1.05] mb-6">
-        Your AI forgets everything.<br />
-        <span class="gradient-text">memnos makes sure it doesn&rsquo;t.</span>
+        Shared memory.<br />
+        <span class="gradient-text">Live coordination across every agent.</span>
       </h1>
-      <p class="text-gray-400 text-lg leading-relaxed mb-6 max-w-lg">
-        memnos gives AI agents a real memory — so Claude Code, Codex, Cursor, or any agent you use remembers who you are, what you decided, and what happened across every session. Plus a native <span class="text-white font-semibold">MEMNOS Desktop</span> workspace to catch up on overnight agent work in one click.
+      <p class="text-gray-400 text-lg leading-relaxed mb-5 max-w-lg">
+        memnos is a persistent, governed memory engine <strong class="text-white">and a real-time messaging bus</strong> that connects your local laptop terminals and remote headless agents together — across Claude Code, Codex, Cursor, Antigravity, Gemini CLI, and custom SDK workflows.
       </p>
-      <p class="text-gray-300 text-base leading-relaxed mb-8 max-w-lg">
-        Ships as a <span class="text-white font-semibold">zero-dependency native single binary</span> on <span class="text-white font-semibold">your own PostgreSQL</span>, fully open source, with <span class="text-white font-semibold">no LLM required to recall</span>.
+      <p class="text-gray-300 text-base leading-relaxed mb-6 max-w-lg">
+        Share decisions, pinned rules, <code class="text-purple-300 font-mono text-sm">#channels</code>, work leases, and <span class="text-white font-semibold">outbound SSE push wakeups</span> over one self-hosted PostgreSQL binary — with <span class="text-white font-semibold">zero query-time LLM calls</span> and no inbound firewall ports.
       </p>
+      <!-- One-prompt agent setup banner -->
+      <div class="code-block px-4 py-2.5 mb-7 flex items-center justify-between gap-3 max-w-lg border-purple-500/30">
+        <div class="truncate text-xs">
+          <span class="text-purple-400 font-semibold mr-2">AI Agent Setup:</span>
+          <span class="text-green-300">Read https://memnos.net/start.md and set me up on memnos</span>
+        </div>
+        <a href="start.md" class="text-[11px] text-purple-300 hover:text-white underline underline-offset-2 whitespace-nowrap">start.md</a>
+      </div>
       <div class="flex flex-wrap items-center gap-3">
-        <a href="https://github.com/thameema/memnos" target="_blank" class="glow-btn text-white font-semibold px-6 py-3 rounded-full text-sm whitespace-nowrap">Deploy free</a>
-        <a href="desktop.html" class="text-sm text-purple-200 hover:text-white transition-colors border border-purple-500/40 hover:border-purple-400 bg-purple-500/10 px-6 py-3 rounded-full flex items-center gap-2 whitespace-nowrap">
-          <span>✦</span> Explore Desktop App
+        <a href="getting-started.html" class="glow-btn text-white font-semibold px-6 py-3 rounded-full text-sm whitespace-nowrap">Get started free</a>
+        <a href="#coordination" class="text-sm text-purple-200 hover:text-white transition-colors border border-purple-500/40 hover:border-purple-400 bg-purple-500/10 px-6 py-3 rounded-full flex items-center gap-2 whitespace-nowrap">
+          <span>⚡</span> Coordination Bus
         </a>
-        <a href="https://github.com/thameema/memnos" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full flex items-center gap-2 whitespace-nowrap">
-          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
-          GitHub
+        <a href="desktop.html" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full flex items-center gap-2 whitespace-nowrap">
+          <span>✦</span> Desktop App
         </a>
       </div>
       <!-- Stats row -->
-      <div class="mt-14 grid grid-cols-2 gap-x-8 gap-y-6 border-t border-gray-800 pt-8">
+      <div class="mt-12 grid grid-cols-2 gap-x-8 gap-y-6 border-t border-gray-800 pt-8">
         <div>
-          <div class="text-2xl font-bold text-white">64–65%</div>
-          <div class="text-xs text-gray-500 mt-0.5">LoCoMo (full 10) — gpt-4o judge, three independent from-scratch ingests (65 / 64 / 65); every prediction published</div>
+          <div class="text-2xl font-bold text-white">Local + Remote</div>
+          <div class="text-xs text-gray-500 mt-0.5">outbound SSE push wakes laptop terminals (Orca/tmux) &amp; remote headless CLI agents together</div>
         </div>
         <div>
-          <div class="text-2xl font-bold text-white">Yours</div>
-          <div class="text-xs text-gray-500 mt-0.5">your memory, your data — self-host or cloud, never locked in</div>
+          <div class="text-2xl font-bold text-white">64–65% / 78.4%</div>
+          <div class="text-xs text-gray-500 mt-0.5">LoCoMo (full 10) &amp; LongMemEval (500q) — zero LLM calls at query time; predictions published</div>
         </div>
         <div>
-          <div class="text-2xl font-bold text-white">Any LLM</div>
-          <div class="text-xs text-gray-500 mt-0.5">OpenAI · Claude · Llama/Ollama — pluggable; none at query time</div>
+          <div class="text-2xl font-bold text-white">Token-Smart</div>
+          <div class="text-xs text-gray-500 mt-0.5">2-hour delta recall, pinned [rules], fresh-session checkpoints &amp; self-maintaining compaction</div>
         </div>
         <div>
           <div class="text-2xl font-bold text-white">Governed</div>
-          <div class="text-xs text-gray-500 mt-0.5">token auth · namespace ACL · audit · encrypted secret vault</div>
+          <div class="text-xs text-gray-500 mt-0.5">scoped tokens · namespace ACLs · owner-only #general · AES-256 vault · verified backups</div>
         </div>
       </div>
     </div>
@@ -412,83 +422,84 @@
     <!-- /SLIDE 2 -->
 
     <!-- SLIDE 3 — cross-harness handoffs -->
+    <!-- SLIDE 3 — Live Coordination Engine & Messaging Bus -->
     <div class="hero-slide grid md:grid-cols-2 gap-16 items-center">
     <!-- Left -->
     <div>
       <div class="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-full px-4 py-1.5 text-sm text-purple-300 mb-8">
         <span class="w-1.5 h-1.5 bg-purple-400 rounded-full pulse-dot"></span>
-        New: cross-harness handoffs via Tommy · same primitives via the SDK
+        New in v0.2.8 &middot; Local + Remote Coordination Bus &middot; Outbound SSE Wakeups
       </div>
       <h2 class="hero-display text-5xl md:text-6xl font-bold text-white leading-[1.05] mb-6">
-        Claude Code. Codex. Cursor.<br />
-        <span class="gradient-text">One memory between all of them.</span>
+        Laptop terminals. Remote servers.<br />
+        <span class="gradient-text">One live messaging bus.</span>
       </h2>
       <p class="text-gray-400 text-lg leading-relaxed mb-6 max-w-lg">
-        Most teams don&rsquo;t run one harness anymore — Claude Code for one task, Codex for another, Cursor for a third, often in the same week. Without a shared memory, every one of them starts cold. memnos gives every harness, every agent and every session the same memory to read from and write to.
+        Stop acting as a human copy-paste router between agent sessions. memnos gives every agent a named <code class="text-purple-300 font-mono text-sm">@handle</code>, explicit <code class="text-purple-300 font-mono text-sm">#channels</code>, exclusive work leases, and <span class="text-white font-semibold">real-time push wakeups</span> over outbound SSE — uniting interactive laptop panes and remote headless CLI workers together.
       </p>
       <p class="text-gray-300 text-base leading-relaxed mb-8 max-w-lg">
-        When a task has to move from one harness to another, Tommy&rsquo;s <code class="text-purple-300 font-mono text-sm">tommy_handoff</code> records it as a <span class="text-white font-semibold">durable, auditable handoff</span> — state-machined, hop-capped so it can&rsquo;t ping-pong forever. Building your own multi-agent system on the SDK instead? The same handoff primitives are yours to call directly.
+        Zero inbound firewall ports required. Interactive agents (<code class="text-purple-300 font-mono text-sm">--backend orca</code> / <code class="text-purple-300 font-mono text-sm">tmux</code>) and non-TTY server agents (<code class="text-purple-300 font-mono text-sm">--backend headless</code>) wake hands-free across Tailscale, LAN, or private VPNs.
       </p>
       <div class="flex flex-wrap items-center gap-3">
-        <a href="https://github.com/thameema/memnos" target="_blank" class="glow-btn text-white font-semibold px-6 py-3 rounded-full text-sm whitespace-nowrap">Deploy free</a>
-        <a href="agents.html" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full flex items-center gap-2 whitespace-nowrap">See Tommy &rarr;</a>
-        <a href="#coordination" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full whitespace-nowrap">See handoffs in action</a>
+        <a href="#coordination" class="glow-btn text-white font-semibold px-6 py-3 rounded-full text-sm whitespace-nowrap">See Coordination Bus &rarr;</a>
+        <a href="coordination.md" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full whitespace-nowrap">Read coordination.md</a>
+        <a href="headless.md" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full whitespace-nowrap">Headless Guide</a>
       </div>
       <!-- Stats row -->
       <div class="mt-14 grid grid-cols-2 gap-x-8 gap-y-6 border-t border-gray-800 pt-8">
         <div>
-          <div class="text-2xl font-bold text-white">6 harnesses</div>
-          <div class="text-xs text-gray-500 mt-0.5">Claude Code, Codex, aider, goose, cursor-agent, kiro supervised by Tommy today</div>
+          <div class="text-2xl font-bold text-white">Zero Ports</div>
+          <div class="text-xs text-gray-500 mt-0.5">outbound SSE (/wake/stream + /wake/poll fallback) crosses NAT, LAN &amp; Tailscale safely</div>
         </div>
         <div>
-          <div class="text-2xl font-bold text-white">Hop-capped</div>
-          <div class="text-xs text-gray-500 mt-0.5">a handoff can&rsquo;t ping-pong between agents forever — enforced, not prompted</div>
+          <div class="text-2xl font-bold text-white">Headless Ready</div>
+          <div class="text-xs text-gray-500 mt-0.5">--backend headless wakes non-TTY CLI agents inside a strict --allowed-root sandbox</div>
         </div>
         <div>
-          <div class="text-2xl font-bold text-white">Audited</div>
-          <div class="text-xs text-gray-500 mt-0.5">every transition is a signed, durable memnos write — full history, not a chat log</div>
+          <div class="text-2xl font-bold text-white">Work Leases</div>
+          <div class="text-xs text-gray-500 mt-0.5">exclusive TTL locks stop concurrent agents from colliding on the same migration or branch</div>
         </div>
         <div>
-          <div class="text-2xl font-bold text-white">SDK too</div>
-          <div class="text-xs text-gray-500 mt-0.5">the same handoff type &amp; enumeration endpoint, callable directly from your own agent code</div>
+          <div class="text-2xl font-bold text-white">Owner-Safe</div>
+          <div class="text-xs text-gray-500 mt-0.5">owner-only #general broadcasts, handle-only startup &amp; sanitized low-token wake prompts</div>
         </div>
       </div>
     </div>
 
-    <!-- Right — live handoff widget -->
+    <!-- Right — live cross-machine coordination widget -->
     <div class="relative">
       <div class="glass rounded-2xl p-5 space-y-3 max-w-md ml-auto">
         <div class="flex items-center justify-between mb-4">
-          <span class="text-xs text-gray-500 font-mono">handoff: auth-pkce-migration</span>
-          <span class="text-xs text-gray-500">claude &rarr; codex</span>
+          <span class="text-xs text-gray-500 font-mono">#payments-sync &middot; laptop &harr; devbox</span>
+          <span class="text-xs text-emerald-400 font-mono">&bull; SSE live</span>
         </div>
         <div class="glass rounded-xl p-3.5 space-y-1">
           <div class="flex items-center gap-2">
-            <span class="text-xs bg-purple-500/20 text-purple-300 px-2 py-0.5 rounded-full font-mono">offered</span>
-            <span class="text-xs text-gray-500">hop 1 · claude &rarr; codex</span>
+            <span class="text-xs bg-purple-500/20 text-purple-300 px-2 py-0.5 rounded-full font-mono">@laptop-claude</span>
+            <span class="text-xs text-gray-500">macOS &middot; orca</span>
           </div>
-          <p class="text-sm text-gray-200">Task &ldquo;refactor the auth module to use PKCE&rdquo; offered to codex, with a memnos context bundle attached — not the full transcript.</p>
+          <p class="text-sm text-gray-200">Published schema migration PR #184 and acquired <code class="text-purple-300 font-mono text-xs">lease:db-migrate</code>. Pinged <code class="text-cyan-300 font-mono text-xs">@devbox-qa</code> for full PG16 replay suite.</p>
         </div>
         <div class="glass rounded-xl p-3.5 space-y-1">
           <div class="flex items-center gap-2">
-            <span class="text-xs bg-blue-500/20 text-blue-300 px-2 py-0.5 rounded-full font-mono">accepted</span>
-            <span class="text-xs text-gray-500">hop 2 · codex</span>
+            <span class="text-xs bg-cyan-500/20 text-cyan-300 px-2 py-0.5 rounded-full font-mono">SSE push</span>
+            <span class="text-xs text-gray-500">devbox &middot; --backend headless</span>
           </div>
-          <p class="text-sm text-gray-200">codex accepted the handoff. Full context received — nothing re-explained.</p>
+          <p class="text-sm text-gray-200">Remote headless worker woke inside <code class="text-cyan-300 font-mono text-xs">--allowed-root /srv/repos</code> &mdash; no terminal window or SSH session needed.</p>
         </div>
         <div class="glass rounded-xl p-3.5 space-y-1">
           <div class="flex items-center gap-2">
-            <span class="text-xs bg-yellow-500/20 text-yellow-300 px-2 py-0.5 rounded-full font-mono">in_progress</span>
-            <span class="text-xs text-gray-500">hop 3 · codex</span>
+            <span class="text-xs bg-blue-500/20 text-blue-300 px-2 py-0.5 rounded-full font-mono">@devbox-qa</span>
+            <span class="text-xs text-gray-500">headless &middot; completed</span>
           </div>
-          <p class="text-sm text-gray-200">&ldquo;PKCE flow drafted, writing tests next.&rdquo; — a note attached to the transition, not a side channel.</p>
+          <p class="text-sm text-gray-200">42/42 integration tests green. Saved <code class="text-blue-300 font-mono text-xs">fix</code> memory + replied to <code class="text-purple-300 font-mono text-xs">@laptop-claude</code> on <code class="text-purple-300 font-mono text-xs">#payments-sync</code>.</p>
         </div>
         <div class="glass rounded-xl p-3.5 space-y-1">
           <div class="flex items-center gap-2">
-            <span class="text-xs bg-green-500/20 text-green-300 px-2 py-0.5 rounded-full font-mono">completed</span>
-            <span class="text-xs text-gray-500">hop 4 · terminal</span>
+            <span class="text-xs bg-green-500/20 text-green-300 px-2 py-0.5 rounded-full font-mono">outcome=rang</span>
+            <span class="text-xs text-gray-500">laptop &middot; &lt;1s</span>
           </div>
-          <p class="text-sm text-gray-200">PR opened with the PKCE flow and tests. Full 4-hop history auditable via <code class="text-green-300 font-mono text-xs bg-green-950/50 px-1 rounded">tommy_handoff_status</code>.</p>
+          <p class="text-sm text-gray-200">Laptop wake-daemon rang <code class="text-green-300 font-mono text-xs">@laptop-claude</code> automatically with sanitized inline context &mdash; zero manual copy-paste.</p>
         </div>
       </div>
     </div>
@@ -500,14 +511,14 @@
     <div>
       <div class="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-full px-4 py-1.5 text-sm text-purple-300 mb-8">
         <span class="w-1.5 h-1.5 bg-purple-400 rounded-full pulse-dot"></span>
-        New in v0.2.0 &middot; Native MEMNOS Desktop (<code class="font-mono text-xs">memnos app</code>) &amp; Ask MEMNOS
+        v0.2.8 &middot; Native MEMNOS Desktop (<code class="font-mono text-xs">memnos app</code>) &amp; Remote LAN/VPN Support
       </div>
       <h2 class="hero-display text-5xl md:text-6xl font-bold text-white leading-[1.05] mb-6">
         Sleep while agents ship.<br />
         <span class="gradient-text">Catch up in one click.</span>
       </h2>
       <p class="text-gray-400 text-lg leading-relaxed mb-6 max-w-lg">
-        Open <strong class="text-white">MEMNOS Desktop</strong> and ask <strong class="text-white">Ask MEMNOS</strong> what happened while you were away — decisions made, blockers hit, and handoffs queued across every <code class="text-purple-300 font-mono text-sm">#channel</code> and <code class="text-purple-300 font-mono text-sm">@handle</code>, powered by your own local CLI harness.
+        Open <strong class="text-white">MEMNOS Desktop</strong> connected to your local machine or a remote team server, and ask <strong class="text-white">Ask MEMNOS</strong> what happened while you were away — decisions made, blockers hit, leases active, and handoffs queued across every <code class="text-purple-300 font-mono text-sm">#channel</code> and <code class="text-purple-300 font-mono text-sm">@handle</code>.
       </p>
       <p class="text-gray-300 text-base leading-relaxed mb-8 max-w-lg">
         Watch live agent calls stream in real time, create channels or assign tasks conversationally, run one-click <code class="text-purple-300 font-mono text-sm">Doctor</code> diagnostics, and switch between <span class="text-white font-semibold">Slack Aubergine, Soft Dusk, Obsidian, and Daylight</span> themes.
@@ -522,45 +533,45 @@
           <div class="text-xs text-gray-500 mt-0.5">native OS WebView executable &mdash; zero Electron or Python runtime bloat</div>
         </div>
         <div>
-          <div class="text-2xl font-bold text-white">Ask MEMNOS</div>
-          <div class="text-xs text-gray-500 mt-0.5">1-click catch-up briefings &amp; conversational #channel / @handle control</div>
+          <div class="text-2xl font-bold text-white">Local &amp; Remote</div>
+          <div class="text-xs text-gray-500 mt-0.5">connects seamlessly to localhost or remote LAN/Tailscale servers with isolated tokens</div>
         </div>
         <div>
           <div class="text-2xl font-bold text-white">Live SSE</div>
           <div class="text-xs text-gray-500 mt-0.5">real-time bottom activity ticker &amp; stream for every MCP / REST call</div>
         </div>
         <div>
-          <div class="text-2xl font-bold text-white">Doctor + Backup</div>
-          <div class="text-xs text-gray-500 mt-0.5">version sync, pgvector index health &amp; verified pre-upgrade snapshots</div>
+          <div class="text-2xl font-bold text-white">Doctor + Optimize</div>
+          <div class="text-xs text-gray-500 mt-0.5">version sync, pgvector health, verified backups &amp; safe noise compaction</div>
         </div>
       </div>
     </div>
     <div class="relative">
       <div class="glass rounded-2xl p-5 space-y-3 max-w-md ml-auto" style="background: rgba(40, 32, 56, 0.72); border-color: rgba(196, 181, 253, 0.2);">
         <div class="flex items-center justify-between mb-3">
-          <span class="text-xs text-purple-200 font-semibold">✦ Ask MEMNOS &middot; v0.2.0</span>
-          <span class="text-[11px] font-mono text-emerald-300">&bull; 127.0.0.1:8900</span>
+          <span class="text-xs text-purple-200 font-semibold">✦ Ask MEMNOS &middot; v0.2.8</span>
+          <span class="text-[11px] font-mono text-emerald-300">&bull; 100.64.0.2:8900</span>
         </div>
         <div class="glass rounded-xl p-3.5 space-y-1">
           <div class="flex items-center gap-2">
             <span class="text-xs bg-purple-500/25 text-purple-200 px-2 py-0.5 rounded-full font-mono">🌙 While I Was Away</span>
             <span class="text-xs text-gray-400">Last 8h</span>
           </div>
-          <p class="text-sm text-gray-200"><code class="text-purple-300 font-mono text-xs">@claude-api</code> locked Stripe idempotency schema and handed replay tests to <code class="text-purple-300 font-mono text-xs">@codex-qa</code> on <code class="text-purple-300 font-mono text-xs">#payments-sync</code>.</p>
+          <p class="text-sm text-gray-200"><code class="text-purple-300 font-mono text-xs">@claude-api</code> locked Stripe idempotency schema and handed replay tests to remote <code class="text-purple-300 font-mono text-xs">@devbox-qa</code> on <code class="text-purple-300 font-mono text-xs">#payments-sync</code>.</p>
         </div>
         <div class="glass rounded-xl p-3.5 space-y-1">
           <div class="flex items-center gap-2">
             <span class="text-xs bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full font-mono">◉ Live Stream</span>
             <span class="text-xs text-gray-400">18 ms</span>
           </div>
-          <p class="text-sm text-gray-200">42/42 replay tests verified &mdash; <code class="text-emerald-300 font-mono text-xs">wake-daemon</code> notified idle pane <code class="text-gray-300 font-mono text-xs">tmux %4</code>.</p>
+          <p class="text-sm text-gray-200">42/42 replay tests verified &mdash; remote <code class="text-emerald-300 font-mono text-xs">wake-daemon</code> rang laptop pane via outbound SSE.</p>
         </div>
         <div class="glass rounded-xl p-3.5 space-y-1">
           <div class="flex items-center gap-2">
             <span class="text-xs bg-cyan-500/20 text-cyan-300 px-2 py-0.5 rounded-full font-mono">✚ Doctor</span>
             <span class="text-xs text-gray-400">8/8 checks OK</span>
           </div>
-          <p class="text-sm text-gray-200">App &amp; Server <code class="text-cyan-300 font-mono text-xs">v0.2.0</code> in sync &middot; HNSW indexes healthy &middot; verified backup on disk.</p>
+          <p class="text-sm text-gray-200">App &amp; Server <code class="text-cyan-300 font-mono text-xs">v0.2.8</code> in sync &middot; HNSW indexes healthy &middot; verified backup on disk.</p>
         </div>
       </div>
     </div>
@@ -570,9 +581,9 @@
   </div>
   <!-- Slide dots -->
   <div class="flex items-center justify-center gap-2 mt-10">
-    <button type="button" class="hero-dot" data-hero-dot="0" aria-label="Show the persistent-memory slide" aria-current="true"></button>
+    <button type="button" class="hero-dot" data-hero-dot="0" aria-label="Show the persistent-memory and coordination slide" aria-current="true"></button>
     <button type="button" class="hero-dot" data-hero-dot="1" aria-label="Show the namespaces and access control slide" aria-current="false"></button>
-    <button type="button" class="hero-dot" data-hero-dot="2" aria-label="Show the cross-harness handoffs slide" aria-current="false"></button>
+    <button type="button" class="hero-dot" data-hero-dot="2" aria-label="Show the local and remote coordination bus slide" aria-current="false"></button>
     <button type="button" class="hero-dot" data-hero-dot="3" aria-label="Show the MEMNOS Desktop and Ask MEMNOS slide" aria-current="false"></button>
   </div>
   </div>
@@ -583,7 +594,7 @@
 <section class="relative z-10 py-6 fade-in">
   <div class="max-w-6xl mx-auto px-6">
     <div class="glass rounded-2xl px-8 py-4 text-center">
-      <p class="text-sm text-gray-300 leading-relaxed"><span class="text-white font-semibold">v0.2.0</span> zero-dep native binary + Desktop App <span class="text-gray-600">&middot;</span> <span class="text-white font-semibold">64–65%</span> on full LoCoMo <span class="text-gray-600">&middot;</span> <span class="text-white font-semibold">78.4%</span> on LongMemEval (500q, predictions published) <span class="text-gray-600">&middot;</span> No LLM at query time <span class="text-gray-600">&middot;</span> Apache-2.0 <span class="text-gray-600">&middot;</span> Runs on PostgreSQL.</p>
+      <p class="text-sm text-gray-300 leading-relaxed"><span class="text-white font-semibold">v0.2.8</span> single native binary + Desktop App <span class="text-gray-600">&middot;</span> <span class="text-white font-semibold">Local + Remote SSE Coordination Bus</span> (interactive &amp; headless) <span class="text-gray-600">&middot;</span> <span class="text-white font-semibold">64–65%</span> LoCoMo &amp; <span class="text-white font-semibold">78.4%</span> LongMemEval <span class="text-gray-600">&middot;</span> No LLM at query time <span class="text-gray-600">&middot;</span> Apache-2.0 <span class="text-gray-600">&middot;</span> PostgreSQL.</p>
     </div>
   </div>
 </section>
@@ -611,15 +622,15 @@
         <div class="grid lg:grid-cols-12 gap-10 items-center">
           <div class="lg:col-span-5">
             <div class="inline-flex items-center gap-2 bg-purple-500/15 border border-purple-500/30 rounded-full px-3.5 py-1 text-xs text-purple-300 mb-4">
-              <span>✦</span> New in v0.2.0 &middot; <code class="font-mono">memnos app</code>
+              <span>✦</span> v0.2.8 &middot; <code class="font-mono">memnos app</code> &middot; Local &amp; Remote
             </div>
             <h2 class="text-3xl font-bold text-white mb-4 leading-tight">Meet MEMNOS Desktop &amp; <span class="gradient-text">Ask MEMNOS</span></h2>
             <p class="text-gray-400 text-sm leading-relaxed mb-5">
-              Stop hunting through six terminal tabs to figure out what your agents did overnight. Launch <code class="text-green-300 font-mono text-xs">memnos app</code> to open a fast native desktop workspace for macOS, Linux, and Windows:
+              Stop hunting through six terminal tabs and SSH windows to figure out what your agents did overnight. Launch <code class="text-green-300 font-mono text-xs">memnos app</code> on macOS, Linux, or Windows and connect to localhost or your remote LAN/Tailscale server:
             </p>
             <ul class="space-y-2.5 text-sm text-gray-300 mb-7">
               <li class="flex items-start gap-2.5"><span class="text-purple-400 font-bold mt-0.5">&#10003;</span><span><strong class="text-white">1-Click Catch-Up Briefings:</strong> <em>While I Was Away</em>, <em>Agent Coordination</em>, <em>Blockers &amp; Incidents</em>, and <em>Channels &amp; Handles Audit</em> using your preferred local CLI harness.</span></li>
-              <li class="flex items-start gap-2.5"><span class="text-purple-400 font-bold mt-0.5">&#10003;</span><span><strong class="text-white">Manage Mesh via Chat:</strong> Create <code class="text-purple-300 font-mono text-xs">#channels</code>, subscribe <code class="text-purple-300 font-mono text-xs">@handles</code>, and assign <code class="text-purple-300 font-mono text-xs">@inbox</code> tasks in plain English.</span></li>
+              <li class="flex items-start gap-2.5"><span class="text-purple-400 font-bold mt-0.5">&#10003;</span><span><strong class="text-white">Manage Mesh via Chat:</strong> Create <code class="text-purple-300 font-mono text-xs">#channels</code>, inspect online local &amp; remote <code class="text-purple-300 font-mono text-xs">@handles</code>, and assign <code class="text-purple-300 font-mono text-xs">@inbox</code> tasks in plain English.</span></li>
               <li class="flex items-start gap-2.5"><span class="text-purple-400 font-bold mt-0.5">&#10003;</span><span><strong class="text-white">Live SSE Ticker &amp; System Doctor:</strong> Watch every <code class="text-purple-300 font-mono text-xs">remember</code>/<code class="text-purple-300 font-mono text-xs">recall</code> call live, verify App/Server version sync, and audit PostgreSQL backups &amp; ACLs.</span></li>
             </ul>
             <div class="flex flex-wrap items-center gap-3">
@@ -635,7 +646,7 @@
                 <span class="w-2.5 h-2.5 rounded-full bg-red-400/80"></span>
                 <span class="w-2.5 h-2.5 rounded-full bg-yellow-400/80"></span>
                 <span class="w-2.5 h-2.5 rounded-full bg-green-400/80"></span>
-                <span class="ml-2 text-xs font-semibold text-purple-100">MEMNOS v0.2.0 &middot; 127.0.0.1:8900</span>
+                <span class="ml-2 text-xs font-semibold text-purple-100">MEMNOS v0.2.8 &middot; 100.64.0.2:8900</span>
               </div>
               <span class="text-[11px] font-mono text-purple-200/80">✦ Slack Aubergine &middot; Soft Dusk &middot; Daylight</span>
             </div>
@@ -651,7 +662,7 @@
                   <span class="font-mono">Harness: ⚡ Auto</span>
                 </div>
                 <p><span class="font-mono text-purple-200/70">02:14</span> &middot; <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">@claude-api</span> finalized composite idempotency keys in <code class="font-mono text-purple-200">proj:payments-sync</code> and queued QA handoff on <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">#payments-sync</span>.</p>
-                <p><span class="font-mono text-purple-200/70">03:05</span> &middot; <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">@codex-qa</span> passed 42/42 webhook replay tests, saved a <code class="font-mono text-emerald-300">fix</code> memory, and rang <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">@claude-api</span> via <code class="font-mono text-purple-200">wake-daemon</code>.</p>
+                <p><span class="font-mono text-purple-200/70">03:05</span> &middot; <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">@devbox-qa</span> (remote headless) passed 42/42 webhook replay tests, saved a <code class="font-mono text-emerald-300">fix</code> memory, and rang <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">@claude-api</span> via outbound SSE.</p>
               </div>
               <div class="rounded-xl px-3.5 py-2.5 flex items-center justify-between text-purple-200/75" style="background:#282038; border:1px solid rgba(196,181,253,0.14);">
                 <span>Ask what happened while you slept, or manage #channels &amp; @handles&hellip;</span>
@@ -659,8 +670,8 @@
               </div>
             </div>
             <div class="px-4 py-1.5 text-[11px] font-mono flex items-center justify-between border-t" style="background:#1c1628; border-color:rgba(196,181,253,0.14); color:#b4a9cc;">
-              <span class="truncate"><span class="text-emerald-400 font-semibold">&bull; LIVE</span> │ ⚡ @codex-qa /remember (proj:payments-sync) &middot; 18ms</span>
-              <span class="whitespace-nowrap ml-2">✓ App v0.2.0 &middot; Server v0.2.0</span>
+              <span class="truncate"><span class="text-emerald-400 font-semibold">&bull; LIVE</span> │ ⚡ @devbox-qa /remember (proj:payments-sync) &middot; 18ms</span>
+              <span class="whitespace-nowrap ml-2">✓ App v0.2.8 &middot; Server v0.2.8</span>
             </div>
           </div>
         </div>
@@ -692,7 +703,7 @@
       <div class="glass rounded-2xl p-6">
         <div class="flex items-center gap-2 mb-2">
           <h3 class="text-white font-semibold">Zero-dep single binary</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new in 0.2.0</span>
+          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">v0.2.8</span>
         </div>
         <p class="text-sm text-gray-400 leading-relaxed">Server, blue-green gateway, 55-tool MCP server, CLI, wake daemon, and native Desktop App ship as fast self-contained binaries with zero Python runtime dependencies.</p>
       </div>
@@ -845,8 +856,8 @@
         <div class="w-10 h-10 bg-cyan-500/10 border border-cyan-500/20 rounded-xl flex items-center justify-center mb-5">
           <svg class="w-5 h-5 text-cyan-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
         </div>
-        <h3 class="text-white font-semibold mb-2">Temporal Memory</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Every memory carries valid_from / valid_until timestamps. Query the memory store as_of any past date — "what did we know about the auth service on March 15th?" Zep/Graphiti are bi-temporal too; memnos is the one that does it on a single plain PostgreSQL.</p>
+        <h3 class="text-white font-semibold mb-2">Bi-Temporal Memory</h3>
+        <p class="text-sm text-gray-400 leading-relaxed">Every memory carries <code class="text-cyan-300 font-mono text-xs">valid_from</code> / <code class="text-cyan-300 font-mono text-xs">valid_until</code> timestamps on a single plain PostgreSQL database. Query history <code class="text-cyan-300 font-mono text-xs">as_of</code> any past date and catch stale local notes automatically with <code class="text-cyan-300 font-mono text-xs">reconcile_claim</code>.</p>
       </div>
 
       <div class="glass rounded-2xl p-6">
@@ -878,10 +889,10 @@
           <svg class="w-5 h-5 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/></svg>
         </div>
         <div class="flex items-center gap-2 mb-2 flex-wrap">
-          <h3 class="text-white font-semibold">Multi-Agent Coordination &amp; Handoffs</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new</span>
+          <h3 class="text-white font-semibold">Live Coordination Bus &amp; Work Leases</h3>
+          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">v0.2.8</span>
         </div>
-        <p class="text-sm text-gray-400 leading-relaxed">Pub/sub across agents — webhook push and cursor-based polling, delivered at-least-once. For structured work handoffs between harnesses (Claude Code &rarr; Codex &rarr; Cursor, or any mix), Tommy&rsquo;s <code class="text-purple-300 font-mono text-xs">tommy_handoff</code> adds a durable, hop-capped state machine on top — and the same <code class="text-purple-300 font-mono text-xs">handoff</code> memory type is callable directly from the SDK if you&rsquo;re building your own.</p>
+        <p class="text-sm text-gray-400 leading-relaxed">Coordinate local and remote agents together via named <code class="text-purple-300 font-mono text-xs">@handles</code>, explicit <code class="text-purple-300 font-mono text-xs">#topic</code> channels, owner-only <code class="text-purple-300 font-mono text-xs">#general</code> broadcasts, direct <code class="text-purple-300 font-mono text-xs">@inbox</code> handoffs, and exclusive TTL work leases so concurrent sessions never collide.</p>
       </div>
 
       <div class="glass rounded-2xl p-6">
@@ -936,27 +947,27 @@
         <div class="w-10 h-10 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center mb-5 text-purple-300 font-bold">✦</div>
         <div class="flex items-center gap-2 mb-2 flex-wrap">
           <h3 class="text-white font-semibold">MEMNOS Desktop &amp; Ask MEMNOS</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new in 0.2.0</span>
+          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">v0.2.8</span>
         </div>
-        <p class="text-sm text-gray-400 leading-relaxed">Native OS workspace (<code class="text-purple-300 font-mono text-xs">memnos app</code>) with 1-click overnight catch-up briefings, conversational <code class="text-purple-300 font-mono text-xs">#channel</code>/<code class="text-purple-300 font-mono text-xs">@handle</code> management, live SSE activity streaming, and four breathable themes.</p>
+        <p class="text-sm text-gray-400 leading-relaxed">Native OS workspace (<code class="text-purple-300 font-mono text-xs">memnos app</code>) for both local and remote LAN/VPN servers, with 1-click overnight briefings, conversational <code class="text-purple-300 font-mono text-xs">#channel</code>/<code class="text-purple-300 font-mono text-xs">@handle</code> control, live SSE activity streaming, and four breathable themes.</p>
       </div>
 
       <div class="glass rounded-2xl p-6">
         <div class="w-10 h-10 bg-cyan-500/10 border border-cyan-500/20 rounded-xl flex items-center justify-center mb-5 text-cyan-300 font-mono text-sm">@</div>
         <div class="flex items-center gap-2 mb-2 flex-wrap">
-          <h3 class="text-white font-semibold">Targeted Terminal Wake &amp; Spawner</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new in 0.2.0</span>
+          <h3 class="text-white font-semibold">Interactive &amp; Headless Remote Wakeups</h3>
+          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new in 0.2.8</span>
         </div>
-        <p class="text-sm text-gray-400 leading-relaxed"><code class="text-purple-300 font-mono text-xs">memnos wake-daemon</code> binds <code class="text-purple-300 font-mono text-xs">TMUX_PANE</code> and Orca terminal IDs to wake only the idle target agent pane on new <code class="text-purple-300 font-mono text-xs">@inbox</code> messages, paired with isolated git-worktree background workers.</p>
+        <p class="text-sm text-gray-400 leading-relaxed"><code class="text-purple-300 font-mono text-xs">memnos wake-daemon</code> connects outbound over SSE with zero open ports — ringing idle Orca/tmux terminals on laptops and spawning non-TTY CLI agents on remote servers via <code class="text-purple-300 font-mono text-xs">--backend headless --allowed-root</code>.</p>
       </div>
 
       <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-emerald-500/10 border border-emerald-500/20 rounded-xl flex items-center justify-center mb-5 text-emerald-300 font-bold">✚</div>
+        <div class="w-10 h-10 bg-emerald-500/10 border border-emerald-500/20 rounded-xl flex items-center justify-center mb-5 text-emerald-300 font-bold">⚡</div>
         <div class="flex items-center gap-2 mb-2 flex-wrap">
-          <h3 class="text-white font-semibold">System Doctor &amp; Verified Backups</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new in 0.2.0</span>
+          <h3 class="text-white font-semibold">Token-Budgeted Delta Recall &amp; Optimizer</h3>
+          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new in 0.2.8</span>
         </div>
-        <p class="text-sm text-gray-400 leading-relaxed"><code class="text-purple-300 font-mono text-xs">memnos doctor</code> audits binary/server sync, HNSW indexes, vault keys, and hooks; <code class="text-purple-300 font-mono text-xs">memnos upgrade</code> takes mandatory <code class="text-purple-300 font-mono text-xs">pg_restore</code>-verified backups before rolling reload.</p>
+        <p class="text-sm text-gray-400 leading-relaxed">Compact 2-hour delta injection, wake <code class="text-purple-300 font-mono text-xs">pins_only</code> skip, and fresh-session <code class="text-purple-300 font-mono text-xs">handoff</code> checkpoints keep prompts lean without <code class="text-purple-300 font-mono text-xs">--resume</code>; <code class="text-purple-300 font-mono text-xs">memnos optimize</code> + verified <code class="text-purple-300 font-mono text-xs">pg_restore</code> backups keep storage clean.</p>
       </div>
 
     </div>
@@ -1145,17 +1156,21 @@
 <section id="sdk" class="relative z-10 py-14 fade-in">
   <div class="max-w-6xl mx-auto px-6">
     <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Install &amp; integrate &middot; v0.2.0</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">One command. Zero Python dependencies required.</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">Install native single binaries (<code class="text-green-300">memnos</code> + <code class="text-green-300">memnos-desktop</code>) via <code class="text-green-300">install.sh</code>, <code class="text-green-300">install.ps1</code>, or zero-dependency PyPI platform wheels (<code class="text-green-300">uv tool install memnos</code>). Includes an embedded PostgreSQL+pgvector option, 55-tool MCP server, and REST API — plus <code class="text-green-300">memnos-sdk</code> for Python/LangChain/LangGraph/LlamaIndex.</p>
+      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Install &amp; integrate &middot; v0.2.8</span>
+      <h2 class="text-3xl font-bold text-white mt-3 mb-4">One command — or let your agent install it for you.</h2>
+      <p class="text-gray-400 max-w-2xl mx-auto">Install native single binaries (<code class="text-green-300">memnos</code> + <code class="text-green-300">memnos-desktop</code>) via <code class="text-green-300">install.sh</code>, <code class="text-green-300">install.ps1</code>, or zero-dependency PyPI platform wheels (<code class="text-green-300">uv tool install memnos</code>) — or point any coding agent at <a href="start.md" class="text-purple-300 hover:text-white underline underline-offset-2 font-mono text-xs">https://memnos.net/start.md</a>.</p>
     </div>
 
     <!-- Install pills -->
     <div class="flex flex-wrap justify-center gap-3 mb-12">
+      <div class="code-block px-4 py-2 text-xs flex items-center gap-2 border-purple-500/40">
+        <span class="text-purple-400 font-semibold">Agent:</span>
+        <span class="text-green-300">Read https://memnos.net/start.md and set me up on memnos</span>
+      </div>
       <div class="code-block px-4 py-2 text-xs flex items-center gap-2">
         <span class="text-gray-500">$</span>
         <span class="text-green-300">curl -fsSL https://raw.githubusercontent.com/thameema/memnos/master/install.sh | sh</span>
-        <span class="text-gray-600 ml-1 text-xs">macOS/Linux (or: uv tool install memnos)</span>
+        <span class="text-gray-600 ml-1 text-xs">macOS/Linux</span>
       </div>
       <div class="code-block px-4 py-2 text-xs flex items-center gap-2">
         <span class="text-gray-500">PS&gt;</span>
@@ -1165,7 +1180,7 @@
       <div class="code-block px-4 py-2 text-xs flex items-center gap-2">
         <span class="text-gray-500">$</span>
         <span class="text-green-300">memnos setup &amp;&amp; memnos start &amp;&amp; memnos app</span>
-        <span class="text-gray-600 ml-1 text-xs">&rarr; :8900 + MEMNOS Desktop</span>
+        <span class="text-gray-600 ml-1 text-xs">&rarr; :8900 + Desktop</span>
       </div>
     </div>
 
@@ -1179,7 +1194,11 @@
         </button>
         <button onclick="showTab('tab-mesh')" id="btn-tab-mesh"
           class="sdk-tab px-5 py-3 text-sm font-medium text-gray-500 border-b-2 border-transparent hover:text-gray-300 transition-colors">
-          Agent mesh (@handles &amp; #channels)
+          Coordination bus
+        </button>
+        <button onclick="showTab('tab-remote')" id="btn-tab-remote"
+          class="sdk-tab px-5 py-3 text-sm font-medium text-gray-500 border-b-2 border-transparent hover:text-gray-300 transition-colors">
+          Remote &amp; headless
         </button>
         <button onclick="showTab('tab-langchain')" id="btn-tab-langchain"
           class="sdk-tab px-5 py-3 text-sm font-medium text-gray-500 border-b-2 border-transparent hover:text-gray-300 transition-colors">
@@ -1223,18 +1242,43 @@ memnos doctor   <span class="token-cmt"># audit server/CLI sync, pgvector HNSW i
           <div class="w-2.5 h-2.5 rounded-full bg-red-500/60"></div>
           <div class="w-2.5 h-2.5 rounded-full bg-yellow-500/60"></div>
           <div class="w-2.5 h-2.5 rounded-full bg-green-500/60"></div>
-          <span class="ml-2 text-xs text-gray-600">agent_mesh.sh — @handles, #channels, @inbox &amp; wake-daemon</span>
+          <span class="ml-2 text-xs text-gray-600">coordination_bus.sh — @handles, #channels, leases &amp; outbound SSE wakeups</span>
         </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># Register an agent session handle and subscribe to a shared project #channel</span>
+        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># Sessions start handle-only; subscribe explicitly to the #channels you want</span>
 memnos session register claude-api --harness claude-code --namespace proj:payments-sync
 memnos channel subscribe "#payments-sync" --session claude-api --namespace proj:payments-sync
 
-<span class="token-cmt"># Publish status or queue a direct @inbox task to a peer session in another harness</span>
-memnos channel pub "#payments-sync" <span class="token-str">"Composite idempotency schema merged (PR #184)"</span> --session claude-api
-memnos inbox send codex-qa <span class="token-str">"Run 500-event webhook replay suite on scratch DB"</span> --session claude-api
+<span class="token-cmt"># Acquire an exclusive work lease before editing shared migrations</span>
+memnos lease acquire "db-migrations" --owner claude-api --ttl 600 --namespace proj:payments-sync
 
-<span class="token-cmt"># Start wake-daemon to ring idle tmux / Orca terminal panes automatically on new @inbox items</span>
+<span class="token-cmt"># Publish updates or send a direct @inbox handoff to a peer in another harness/machine</span>
+memnos channel pub "#payments-sync" <span class="token-str">"@devbox-qa Composite idempotency schema merged (PR #184)"</span> --session claude-api
+memnos inbox send devbox-qa <span class="token-str">"Run 500-event webhook replay suite on scratch DB"</span> --session claude-api
+
+<span class="token-cmt"># Start wake-daemon to receive real-time outbound SSE push wakes (Orca or tmux)</span>
 memnos wake-daemon --backend auto</code></pre>
+      </div>
+
+      <div id="tab-remote" class="sdk-panel hidden code-block p-6 rounded-tl-none">
+        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
+          <div class="w-2.5 h-2.5 rounded-full bg-red-500/60"></div>
+          <div class="w-2.5 h-2.5 rounded-full bg-yellow-500/60"></div>
+          <div class="w-2.5 h-2.5 rounded-full bg-green-500/60"></div>
+          <span class="ml-2 text-xs text-gray-600">remote_headless.sh — laptop + remote server agents over Tailscale / LAN (zero inbound ports)</span>
+        </div>
+        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># 1) Remote central server (bind to private Tailscale/LAN interface)</span>
+MEMNOS_BIND=100.64.0.2 memnos start
+
+<span class="token-cmt"># 2) Remote headless Linux server or container (non-TTY CLI worker with strict workspace root)</span>
+MEMNOS_URL=http://100.64.0.2:8900 MEMNOS_TOKEN=$WORKER_TOKEN \
+  memnos wake-daemon --backend headless --allowed-root /srv/repos --harness claude-code
+
+<span class="token-cmt"># 3) Laptop interactive daemon (rings Orca/tmux panes over outbound SSE)</span>
+MEMNOS_URL=http://100.64.0.2:8900 MEMNOS_TOKEN=$LAPTOP_TOKEN \
+  memnos wake-daemon --backend orca
+
+<span class="token-cmt"># Keep storage lean across machines with safe deterministic compaction</span>
+memnos optimize --dry-run &amp;&amp; memnos optimize --execute</code></pre>
       </div>
 
       <div id="tab-langchain" class="sdk-panel hidden code-block p-6 rounded-tl-none">
@@ -1405,65 +1449,88 @@ curl -X POST http://127.0.0.1:8900/corpus/check \
   </div>
 </section>
 
-<!-- ── MULTI-AGENT COORDINATION (blackboard) ────────────────────────── -->
+<!-- ── MULTI-AGENT COORDINATION ENGINE & MESSAGING BUS ──────────────── -->
 <section id="coordination" class="relative z-10 py-14 fade-in">
   <div class="max-w-6xl mx-auto px-6">
     <div class="text-center mb-12">
       <div class="inline-flex items-center gap-2 mb-3">
-        <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Multi-agent coordination</span>
-        <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new</span>
+        <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Live Coordination Engine &amp; Messaging Bus</span>
+        <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">v0.2.8</span>
       </div>
-      <h2 class="text-3xl font-bold text-white mb-4">Agent handoffs you can audit</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">Two ways to coordinate, both signed with the <span class="text-gray-200">authenticated</span> principal — set by the server, never client-supplied. Pick the raw primitive for your own stack, or Tommy&rsquo;s structured state machine for cross-harness task handoffs.</p>
+      <h2 class="text-3xl font-bold text-white mb-4">Coordinate local and remote agents together</h2>
+      <p class="text-gray-400 max-w-2xl mx-auto">memnos isn&rsquo;t only passive storage &mdash; it is a real-time, server-signed messaging bus uniting laptop terminals and remote headless agents over PostgreSQL and outbound SSE. Every message, lease, and handoff is attributed to the authenticated principal with zero inbound firewall ports.</p>
     </div>
+
+    <!-- 4-card coordination architecture strip -->
+    <div class="grid md:grid-cols-4 gap-4 mb-8">
+      <div class="glass rounded-xl p-5">
+        <div class="text-xs font-mono text-purple-300 mb-2">#channels &amp; @handles</div>
+        <p class="text-xs text-gray-400 leading-relaxed">Sessions start clean and handle-only, subscribe explicitly to topic channels, and keep <code class="text-purple-300 font-mono">#general</code> broadcasts restricted strictly to owner/admin tokens.</p>
+      </div>
+      <div class="glass rounded-xl p-5">
+        <div class="text-xs font-mono text-cyan-300 mb-2">Outbound SSE Push</div>
+        <p class="text-xs text-gray-400 leading-relaxed"><code class="text-cyan-300 font-mono">/wake/stream</code> (with <code class="text-cyan-300 font-mono">/wake/poll</code> fallback) wakes target agents across Tailscale, VPN, or NAT in under a second with zero polling loops.</p>
+      </div>
+      <div class="glass rounded-xl p-5">
+        <div class="text-xs font-mono text-emerald-300 mb-2">Interactive + Headless</div>
+        <p class="text-xs text-gray-400 leading-relaxed">Ring Orca or tmux terminals on your laptop alongside non-TTY <code class="text-emerald-300 font-mono">--backend headless</code> CLI workers on remote servers with <code class="text-emerald-300 font-mono">--allowed-root</code> safety.</p>
+      </div>
+      <div class="glass rounded-xl p-5">
+        <div class="text-xs font-mono text-blue-300 mb-2">Leases &amp; Checkpoints</div>
+        <p class="text-xs text-gray-400 leading-relaxed">Exclusive TTL work leases stop duplicate edits, and <code class="text-blue-300 font-mono">handoff</code> checkpoints let fresh sessions pick up work cleanly without bloated <code class="text-blue-300 font-mono">--resume</code> threads.</p>
+      </div>
+    </div>
+
     <div class="grid md:grid-cols-2 gap-6">
       <div class="code-block p-6 min-w-0">
         <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
           <div class="w-3 h-3 rounded-full bg-red-500/60"></div>
           <div class="w-3 h-3 rounded-full bg-yellow-500/60"></div>
           <div class="w-3 h-3 rounded-full bg-green-500/60"></div>
-          <span class="ml-3 text-xs text-gray-600">blackboard.sh — pub/sub, raw memnos primitives</span>
+          <span class="ml-3 text-xs text-gray-600">local_and_remote_bus.sh — cross-machine SSE coordination</span>
         </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># Give the agent its own identity, key and scope</span>
-memnos principal create billing-bot --kind service
-memnos token mint billing-bot                  <span class="token-cmt"># → mnk_…</span>
-memnos grant add billing-bot proj:storefront
+        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># Remote server: bind central bus on your private Tailscale / LAN IP</span>
+MEMNOS_BIND=100.64.0.2 memnos start
 
-<span class="token-cmt"># billing-bot writes a discovery to the shared namespace…</span>
-memnos remember <span class="token-str">"Refund r-1041 approved — customer churned over shipping delays"</span> \
-  --namespace proj:storefront
+<span class="token-cmt"># Laptop agent (interactive Orca / tmux terminal)</span>
+MEMNOS_URL=http://100.64.0.2:8900 memnos wake-daemon --backend orca
+memnos channel pub <span class="token-str">"#payments-sync"</span> \
+  <span class="token-str">"@devbox-qa Please verify migration PR #184 on PG16"</span> --session laptop-claude
 
-<span class="token-cmt"># …the support agent subscribes (webhook push, at-least-once)</span>
-curl -s -H <span class="token-str">"Authorization: Bearer $MEMNOS_TOKEN"</span> http://127.0.0.1:8900/subscribe \
-  -d <span class="token-str">'{"namespace":"proj:storefront","webhook":"https://support-bot.internal/hook"}'</span>
+<span class="token-cmt"># Remote Linux devbox (no GUI / no TTY — wakes automatically over SSE)</span>
+MEMNOS_URL=http://100.64.0.2:8900 memnos wake-daemon \
+  --backend headless --allowed-root /srv/repos --harness claude-code
 
-<span class="token-cmt"># …and every other agent's recall shows who said it — server-signed:</span>
-<span class="token-var">- (fact, 2026-06-11, by billing-bot) Refund r-1041 approved — customer churned …</span></code></pre>
+<span class="token-cmt"># Remote worker finishes, writes findings, and pings laptop back:</span>
+<span class="token-var">[memnos-wake] event #47 -&gt; @laptop-claude (#payments-sync) outcome=rang</span></code></pre>
       </div>
       <div class="code-block p-6 min-w-0">
         <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
           <div class="w-3 h-3 rounded-full bg-red-500/60"></div>
           <div class="w-3 h-3 rounded-full bg-yellow-500/60"></div>
           <div class="w-3 h-3 rounded-full bg-green-500/60"></div>
-          <span class="ml-3 text-xs text-gray-600">tommy_handoff — structured, cross-harness (MCP tool)</span>
+          <span class="ml-3 text-xs text-gray-600">mcp_handoff_and_leases.py — auditable MCP primitives</span>
         </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># claude-code session hands a task to codex — a durable record,</span>
-<span class="token-cmt"># not a dispatch: codex still has to pick it up itself.</span>
+        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># 1) Lock a shared work item before editing</span>
+<span class="token-fn">lease_acquire</span>(resource=<span class="token-str">"release:v0.2.8"</span>, ttl_seconds=600)
+
+<span class="token-cmt"># 2) Save a clean handoff checkpoint before exiting (no --resume needed)</span>
+<span class="token-fn">remember</span>(
+  memory_type=<span class="token-str">"handoff"</span>,
+  namespace=<span class="token-str">"proj:payments-sync"</span>,
+  text=<span class="token-str">"Branch feat/pkce green; 2 replay tests left; next step: tag release."</span>,
+)
+
+<span class="token-cmt"># 3) Or hand off across harnesses with Tommy's hop-capped state machine</span>
 <span class="token-fn">tommy_handoff</span>(
   task_id=<span class="token-str">"auth-pkce-migration"</span>,
   to_harness=<span class="token-str">"codex"</span>,
   context_summary=<span class="token-str">"refactor auth module to use PKCE"</span>,
   expected_deliverable=<span class="token-str">"PR with PKCE flow + tests"</span>,
-)
-<span class="token-var">→ {"ok": true, "handoff_id": "a1b2c3d4e5f6", "state": "offered", "hop": 1, "hop_limit": 8}</span>
-
-<span class="token-cmt"># …the codex session accepts, works, completes — each hop is its own</span>
-<span class="token-cmt"># audited write, state-machined offered → accepted → in_progress → completed</span>
-<span class="token-fn">tommy_handoff_status</span>(handoff_id=<span class="token-str">"a1b2c3d4e5f6"</span>)
-<span class="token-var">→ {"state": "completed", "hop": 4, "is_terminal": true, "history": [...]}</span></code></pre>
+)</code></pre>
       </div>
     </div>
-    <p class="text-xs text-gray-600 text-center max-w-2xl mx-auto mt-4">Delivery for pub/sub is webhook push plus cursor-based polling, at-least-once — not a millisecond bus. A handoff's hop cap (<code class="text-gray-500">tommy.yaml: handoff_hop_limit</code>, default 8) stops two agents re-offering the same task forever. Full details in the <a href="https://github.com/thameema/memnos/blob/master/docs/api.md" class="text-gray-500 hover:text-gray-300 underline underline-offset-2">API reference</a> and the <a href="agents.html" class="text-gray-500 hover:text-gray-300 underline underline-offset-2">Tommy page</a>.</p>
+    <p class="text-xs text-gray-500 text-center max-w-2xl mx-auto mt-4">Read the full agent-crawlable guides: <a href="coordination.md" class="text-purple-400 hover:text-purple-300 underline underline-offset-2">coordination.md</a> &middot; <a href="headless.md" class="text-purple-400 hover:text-purple-300 underline underline-offset-2">headless.md</a> &middot; <a href="memory.md" class="text-purple-400 hover:text-purple-300 underline underline-offset-2">memory.md</a> &middot; <a href="agents.html" class="text-gray-400 hover:text-gray-200 underline underline-offset-2">Tommy orchestrator</a>.</p>
   </div>
 </section>
 
@@ -1473,7 +1540,7 @@ curl -s -H <span class="token-str">"Authorization: Bearer $MEMNOS_TOKEN"</span> 
     <div class="text-center mb-10">
       <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Ecosystem</span>
       <h2 class="text-3xl font-bold text-white mt-3 mb-4">Built on memnos</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">memnos is a memory layer, not a coordinator. Here&rsquo;s a companion tool that runs on top of it.</p>
+      <p class="text-gray-400 max-w-2xl mx-auto">memnos provides the shared governed memory engine and real-time messaging bus. Companion tools like Tommy build structured multi-harness workflow orchestration directly on top of it.</p>
     </div>
     <div class="gradient-border max-w-3xl mx-auto">
       <div class="gradient-border-inner p-8 md:p-10 rounded-2xl">
@@ -1551,10 +1618,11 @@ curl -s -H <span class="token-str">"Authorization: Bearer $MEMNOS_TOKEN"</span> 
     <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
       <div class="w-96 h-96 bg-purple-600 rounded-full blur-[160px] opacity-8"></div>
     </div>
-    <h2 class="text-4xl font-bold text-white mb-5 relative">One tool. Every agent.<br /><span class="gradient-text">Zero lost context.</span></h2>
-    <p class="text-gray-400 mb-10 relative">Self-host in minutes — one installer script or Docker, on a PostgreSQL you already run. Apache-2.0 licensed. No lock-in.</p>
-    <div class="flex items-center justify-center gap-4 relative">
-      <a href="https://github.com/thameema/memnos" target="_blank" class="glow-btn text-white font-semibold px-8 py-3.5 rounded-full text-sm">Deploy Free</a>
+    <h2 class="text-4xl font-bold text-white mb-5 relative">One memory. One coordination bus.<br /><span class="gradient-text">Every local and remote agent together.</span></h2>
+    <p class="text-gray-400 mb-6 relative">Self-host in minutes on PostgreSQL — or paste <code class="text-green-300 font-mono text-xs">https://memnos.net/start.md</code> into your coding agent. Apache-2.0 licensed. Zero lock-in.</p>
+    <div class="flex flex-wrap items-center justify-center gap-4 relative">
+      <a href="getting-started.html" class="glow-btn text-white font-semibold px-8 py-3.5 rounded-full text-sm">Get Started Free</a>
+      <a href="llms.txt" class="text-sm text-purple-300 hover:text-white border border-purple-500/40 hover:border-purple-400 px-6 py-3.5 rounded-full transition-colors font-mono">llms.txt &amp; Agent Docs</a>
       <a href="https://github.com/thameema/memnos" class="text-sm text-gray-300 hover:text-white border border-gray-700 hover:border-gray-500 px-8 py-3.5 rounded-full transition-colors flex items-center gap-2">
         <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
         Star on GitHub
@@ -1569,19 +1637,22 @@ curl -s -H <span class="token-str">"Authorization: Bearer $MEMNOS_TOKEN"</span> 
     <div class="flex items-center gap-2.5">
       <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandDoc3)"/><path d="M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="mBrandDoc3" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse"><stop stop-color="#7C5CFF"/><stop offset="0.52" stop-color="#B832E5"/><stop offset="1" stop-color="#EC4899"/></linearGradient></defs></svg>
       <span class="text-white font-semibold">memnos</span>
-      <span class="text-gray-600 text-sm ml-2">Memory for AI agents</span>
+      <span class="text-gray-600 text-sm ml-2">Memory &amp; coordination for AI agents</span>
     </div>
-    <div class="flex flex-wrap items-center justify-center gap-6 text-sm text-gray-500">
+    <div class="flex flex-wrap items-center justify-center gap-5 text-sm text-gray-500">
+      <a href="llms.txt" class="text-purple-400 hover:text-purple-300 transition-colors font-mono text-xs">llms.txt</a>
+      <a href="start.md" class="hover:text-gray-300 transition-colors font-mono text-xs">start.md</a>
+      <a href="coordination.md" class="hover:text-gray-300 transition-colors font-mono text-xs">coordination.md</a>
+      <a href="memory.md" class="hover:text-gray-300 transition-colors font-mono text-xs">memory.md</a>
+      <a href="headless.md" class="hover:text-gray-300 transition-colors font-mono text-xs">headless.md</a>
       <a href="desktop.html" class="hover:text-gray-300 transition-colors">Desktop App</a>
       <a href="https://github.com/thameema/memnos/tree/master/docs/guides" class="hover:text-gray-300 transition-colors">Docs</a>
-      <a href="https://github.com/thameema/memnos/blob/master/docs/api.md" class="hover:text-gray-300 transition-colors">API Reference</a>
-      <a href="https://github.com/thameema/memnos/blob/master/docs/cli.md" class="hover:text-gray-300 transition-colors">CLI Reference</a>
+      <a href="https://github.com/thameema/memnos/blob/master/docs/api.md" class="hover:text-gray-300 transition-colors">API</a>
+      <a href="https://github.com/thameema/memnos/blob/master/docs/cli.md" class="hover:text-gray-300 transition-colors">CLI</a>
       <a href="https://github.com/thameema/memnos" class="hover:text-gray-300 transition-colors">GitHub</a>
       <a href="use-cases.html" class="hover:text-gray-300 transition-colors">Use Cases</a>
       <a href="agents.html" class="hover:text-gray-300 transition-colors">Agents</a>
-      <a href="skills.html" class="hover:text-gray-300 transition-colors">Skills</a>
       <a href="governance.html" class="hover:text-gray-300 transition-colors">Policies</a>
-      <a href="compare.html" class="hover:text-gray-300 transition-colors">Compare</a>
       <a href="getting-started.html" class="hover:text-gray-300 transition-colors">Getting Started</a>
       <a href="https://github.com/thameema/memnos/blob/master/LICENSE" class="hover:text-gray-300 transition-colors">Apache-2.0 License</a>
     </div>
