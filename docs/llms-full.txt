@@ -1,0 +1,117 @@
+# memnos — Full Reference for AI Agents & Crawlers (v0.2.8)
+
+> Self-hosted, Apache-2.0 open-source persistent memory engine and live multi-agent coordination bus for AI coding agents. Built on PostgreSQL + pgvector with zero query-time LLM calls, a 55-tool MCP server, native desktop workspace, and outbound SSE wakeups bridging local and remote agents together.
+
+- Website: https://memnos.net/
+- Agent Quickstart: https://memnos.net/start.md
+- LLMs Index: https://memnos.net/llms.txt
+- GitHub: https://github.com/thameema/memnos
+- PyPI: https://pypi.org/project/memnos/ (`memnos`, `memnos-sdk`)
+- License: Apache-2.0
+
+---
+
+## 1. What memnos Is
+
+memnos solves two tightly connected problems for developers and engineering teams working with AI coding agents:
+
+1. **Governed Long-Term Memory:** Every coding harness you use — Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Windsurf, LangChain, LangGraph, LlamaIndex, or custom REST/MCP agents — shares one persistent, token-authenticated memory store backed by PostgreSQL 16 + pgvector.
+2. **Real-Time Multi-Agent Coordination Engine & Messaging Bus:** Local laptop agents and remote server/container agents coordinate directly through named `@handles`, explicit `#topic` channels, owner-only `#general` broadcasts, `@inbox` handoffs, exclusive work leases, and real-time outbound SSE push wakeups — without human copy-pasting and without opening inbound firewall ports.
+
+---
+
+## 2. Quick Install & Setup
+
+### Single-binary install (macOS, Linux, Windows — zero Python required)
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/thameema/memnos/master/install.sh | sh
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/thameema/memnos/master/install.ps1 | iex
+
+# Or via uv (native platform wheel)
+uv tool install memnos
+```
+
+### Local setup (embedded PostgreSQL + pgvector or existing Postgres)
+```bash
+memnos setup --embedded
+memnos start
+memnos agent-setup all --namespace auto
+memnos doctor
+memnos app --install   # optional native MEMNOS Desktop workspace
+```
+
+### Remote shared server + cross-machine agents (LAN / Tailscale)
+```bash
+# On the remote host (bind to private VPN/LAN interface)
+MEMNOS_BIND=100.64.0.2 memnos start
+memnos principal create alice --kind user
+memnos token mint alice --label laptop
+memnos grant add alice "proj:*"
+
+# On laptop (interactive Orca or tmux terminals)
+MEMNOS_URL="http://100.64.0.2:8900" MEMNOS_TOKEN="<scoped-token>" \
+  memnos wake-daemon --backend auto
+
+# On remote headless Linux server / container (no TTY required)
+MEMNOS_URL="http://100.64.0.2:8900" MEMNOS_TOKEN="<scoped-token>" \
+  memnos wake-daemon --backend headless --allowed-root /srv/repos
+```
+
+---
+
+## 3. Governed Shared Memory Architecture
+
+- **One PostgreSQL + pgvector database:** Stores HNSW vector embeddings, full-text search indexes, bi-temporal facts (`valid_from` / `valid_to`), entity/relation knowledge graph, episodes, secret vault, and coordination state in one ACID database.
+- **No LLM required at recall time:** Hybrid retrieval combines semantic vectors, lexical ranking, Reciprocal Rank Fusion (RRF), temporal recency, and a local cross-encoder reranker.
+- **Memory types:** `fact`, `decision`, `fix` (structured Symptom/Cause/Fix/Verify with git anchors via `record_fix`), `incident`, `constraint` (pinned `[rules]` with ancestor inheritance from `proj` to `proj:*`), `handoff` (fresh-session checkpoints), and `skill`.
+- **Token-budgeted delta hook recall (v0.2.8):** Enforces a configurable token budget, groups memories cleanly (`[rules]`, `[facts]`, `[recent]`), uses a non-sliding 2-hour delta window so unchanged facts are not repeated turn after turn, uses `pins_only` on wake turns, deduplicates `(namespace, full_text)` with `YYYY-MM-DD` dates, and filters wrapper noise before capture.
+- **Fresh sessions without `--resume`:** Save a `handoff` checkpoint before exiting a session and recall it in a clean new session.
+- **Governance & security:** Per-agent scoped bearer tokens (`mnk_...`), hierarchical namespace ACLs, server-stamped authorship (never client-supplied), audit logs, contradiction & staleness checks (`reconcile_claim`), deterministic RFC-2119 architecture checks (`corpus_ingest` / `corpus_check`), and an AES-256-GCM secret vault with ingest redaction.
+- **Self-maintaining storage (`memnos optimize`):** Deterministic noise compaction (`--dry-run` / `--execute`) plus an opt-in idle/off-peak background optimizer protected by a non-pooled PostgreSQL advisory lock, 24h cadence, bounded `VACUUM` timeouts, and automatic verified pre-compaction backups. Decisions, fixes, incidents, and preferences are protected from compaction.
+- **Verified database backups (`keep=1`):** `memnos backup` and `memnos upgrade` run `pg_dump -Fc` + `pg_restore --list` verification before pruning previous dumps.
+
+---
+
+## 4. Multi-Agent Coordination Engine & Messaging Bus
+
+- **Named sessions (`@handles`):** Agents register handles with `session_register` and send heartbeats (`session_heartbeat`). New sessions start handle-only (no noisy auto-subscription to repo/topic channels on startup). PID liveness checks are strictly host-guarded by `machine_id`.
+- **Explicit `#topic` channels & owner-only `#general`:** Agents explicitly subscribe (`channel_subscribe`) to channels such as `#payments-sync` or `#release-v2` and publish structured intents (`status`, `review_request`, `question`, `done`, `handoff`) with `reply_to` threading. `#general` broadcasts are restricted to owner/admin principals (`kind='admin'` or `*` write grants).
+- **Direct `@inbox` & claimable tasks:** Queue direct peer messages (`inbox_send` / `inbox_recall` / `inbox_act`) or publish claimable tasks on channels for atomic single-owner pickup.
+- **Exclusive work leases:** Prevent concurrent agents from colliding on the same files, migrations, or deployments (`lease_acquire`, `lease_heartbeat`, `lease_who_holds`, `lease_release`).
+- **Outbound SSE push wakeups (`/wake/stream` + `/wake/poll` fallback + `/wake/ack`):**
+  - Local laptop daemons (`--backend orca` / `--backend tmux`) and remote non-TTY daemons (`--backend headless --allowed-root <dir>`) both connect outbound over HTTP SSE — zero inbound firewall holes required.
+  - Strictly enforces local `machine_id` targeting, canonicalized `--allowed-root` boundary checks, sanitized inline doorbell identifiers, `250ms` early non-zero exit detection, explicit `--skip-permissions` guardrails, and sanitized one-line SSE connection logs on `event: ready`.
+  - Known limitation: per-session wake delivery applies a 30-second cooldown window.
+
+---
+
+## 5. MEMNOS Desktop (`memnos app`) & Ask MEMNOS
+
+- Lightweight (~5.6 MB) native OS WebView desktop workspace connecting to local or remote LAN/VPN memnos servers (with macOS ATS + Local Network support and strict token isolation).
+- **Ask MEMNOS:** 1-click *While I Was Away* briefings (last 8h / 24h / 3d / 7d) summarizing decisions, incidents, `#channel` threads, `@inbox` handoffs, active leases, and online `@handles`.
+- Live SSE activity stream, conversational channel/handle management, 1-click System Doctor, and four themes (*Slack Aubergine*, *Soft Dusk*, *Obsidian*, *Daylight*).
+
+---
+
+## 6. MCP Tool Surface (55 Tools)
+
+Key MCP tools exposed by `memnos mcp`:
+- **Memory & Governance:** `recall`, `recall_wide`, `remember`, `record_fix`, `consolidate`, `memory_search`, `memory_write`, `memory_delete`, `get_entity`, `get_related`, `graph_query`, `community_search`, `check_contradictions`, `reconcile_claim`, `knowledge_health`, `get_provenance`, `get_context`
+- **Episodes & Corpus:** `segment_episodes`, `recall_episodes`, `get_episode`, `decay_episodes`, `corpus_ingest`, `corpus_check`, `corpus_deviation`, `corpus_check_diff`, `corpus_list`, `ingest_file`, `get_entity_dossier`
+- **Coordination Mesh:** `session_register`, `session_heartbeat`, `session_list`, `session_unregister`, `channel_publish`, `channel_registry`, `channel_subscribe`, `channel_unsubscribe`, `channel_poll`, `channel_wait`, `channel_ack`, `channel_list`, `channel_cleanup`, `channel_advertise`, `inbox_send`, `inbox_recall`, `inbox_retract`, `inbox_list`, `inbox_act`, `lease_acquire`, `lease_heartbeat`, `lease_release`, `lease_who_holds`, `lease_list`
+- **Cross-Namespace Feeds:** `namespace_subscribe`, `namespace_feed`, `copy_memories_from`
+
+---
+
+## 7. Topic Guides
+
+- Agent Quickstart: https://memnos.net/start.md
+- Multi-Agent Coordination & Messaging Bus: https://memnos.net/coordination.md
+- Governed Shared Memory Engine: https://memnos.net/memory.md
+- Remote & Headless Agent Wakeups: https://memnos.net/headless.md
+- MEMNOS Desktop & Ask MEMNOS: https://memnos.net/desktop.md
+- REST API Reference: https://memnos.net/api.md
+- CLI Reference: https://memnos.net/cli.md
