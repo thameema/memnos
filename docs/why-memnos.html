@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Why Memnos — How Memnos keeps agent memory current</title>
+  <meta name="description" content="Five common ways teams give AI agents memory today, where each one breaks down, and how Memnos combines accurate memory with live multi-tool coordination." />
+  <link rel="icon" href="media/memnos-logo.svg" type="image/svg+xml" />
+  <link rel="alternate" type="text/markdown" href="/llms.txt" title="Memnos documentation index for AI agents" />
+  <link rel="stylesheet" href="site.css" />
+</head>
+<body>
+  <div id="site-header-mount"></div>
+
+  <main>
+    <section class="band band-light band-hero">
+      <div class="wrap">
+        <span class="eyebrow-label">Why Memnos</span>
+        <h1 class="t-hero" style="max-width: 20ch; margin-bottom: 14px;">How Memnos keeps agent memory current.</h1>
+        <p class="t-lead">
+          Five ways teams handle agent memory today, what each gets right, where each hits a ceiling as projects and teams scale, and why Memnos is built differently.
+        </p>
+      </div>
+    </section>
+
+    <section class="band band-subtle">
+      <div class="wrap" style="display: flex; flex-direction: column; gap: 18px;">
+
+        <article class="surface-card">
+          <h2 class="t-h3" style="font-size: 20px; margin-bottom: 14px;">1. Flat notes files</h2>
+          <div class="cols-3">
+            <div class="point">
+              <h3>What works</h3>
+              <p>Simple, human-readable, and easy to version alongside your project files.</p>
+            </div>
+            <div class="point">
+              <h3>Where it breaks down</h3>
+              <p>Files only grow. Old and new rules sit side by side, concurrent agents overwrite each other, and one file cannot separate private teams or end-users.</p>
+            </div>
+            <div class="point">
+              <h3>What Memnos does</h3>
+              <p>Stores decisions individually, retires replaced rules automatically, and keeps every team, project, and customer cleanly separated.</p>
+            </div>
+          </div>
+        </article>
+
+        <article class="surface-card">
+          <h2 class="t-h3" style="font-size: 20px; margin-bottom: 14px;">2. Search over documents</h2>
+          <div class="cols-3">
+            <div class="point">
+              <h3>What works</h3>
+              <p>Finds topically related passages across large collections of documents and past transcripts.</p>
+            </div>
+            <div class="point">
+              <h3>Where it breaks down</h3>
+              <p>Similar text is not current truth. Document search resurfaces outdated choices and misses exact names, policies, and pinned rules.</p>
+            </div>
+            <div class="point">
+              <h3>What Memnos does</h3>
+              <p>Balances meaning, exact wording, relationships, and timelines so agents receive the current truth without extra model calls on recall.</p>
+            </div>
+          </div>
+        </article>
+
+        <article class="surface-card">
+          <h2 class="t-h3" style="font-size: 20px; margin-bottom: 14px;">3. Long conversations and compaction</h2>
+          <div class="cols-3">
+            <div class="point">
+              <h3>What works</h3>
+              <p>Full context stays visible inside one unbroken session until the window fills up.</p>
+            </div>
+            <div class="point">
+              <h3>Where it breaks down</h3>
+              <p>Automatic summaries quietly drop nuanced rules and debugging fixes, token bills climb on every turn, and another tool never sees what happened.</p>
+            </div>
+            <div class="point">
+              <h3>What Memnos does</h3>
+              <p>Keeps decisions, fixes, and handoff checkpoints outside any single session or vendor so turn 500 stays as accurate as turn 1.</p>
+            </div>
+          </div>
+        </article>
+
+        <article class="surface-card">
+          <h2 class="t-h3" style="font-size: 20px; margin-bottom: 14px;">4. Single-agent cloud memory tools</h2>
+          <div class="cols-3">
+            <div class="point">
+              <h3>What works</h3>
+              <p>Quick to add basic preference storage to a single standalone chatbot.</p>
+            </div>
+            <div class="point">
+              <h3>Where it breaks down</h3>
+              <p>Closed cloud platforms lock in your data, opaque credit meters and extra model calls inflate bills, and none of them coordinate active agents across different tools and machines.</p>
+            </div>
+            <div class="point">
+              <h3>What Memnos does</h3>
+              <p>Gives you full ownership (Cloud or self-hosted), predictable flat pricing with no extra model calls on recall, and live channels, task claims, and wake-ups across tools.</p>
+            </div>
+          </div>
+        </article>
+
+        <article class="surface-card">
+          <h2 class="t-h3" style="font-size: 20px; margin-bottom: 14px;">5. Building your own</h2>
+          <div class="cols-3">
+            <div class="point">
+              <h3>What works</h3>
+              <p>Fits your internal workflow directly during the first week.</p>
+            </div>
+            <div class="point">
+              <h3>Where it breaks down</h3>
+              <p>Rule replacement, deduplication, credential protection, access controls, audit history, and multi-agent locks quickly become months of maintenance.</p>
+            </div>
+            <div class="point">
+              <h3>What Memnos does</h3>
+              <p>Delivers complete shared memory, built-in privacy controls, and live agent coordination ready to plug into your tools and products.</p>
+            </div>
+          </div>
+        </article>
+
+      </div>
+    </section>
+
+    <section class="band band-light" style="border-bottom: none;">
+      <div class="wrap">
+        <h2 class="t-h2" style="margin-bottom: 20px;">How the approaches compare.</h2>
+        <div style="overflow-x: auto; margin-bottom: 36px;">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>Requirement</th>
+                <th>Notes file</th>
+                <th>Document search</th>
+                <th>Single-agent memory</th>
+                <th>Memnos</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Stays current as rules change</td>
+                <td>Manual edits</td>
+                <td>Returns stale text</td>
+                <td>Varies by tier</td>
+                <td class="col-memnos">Retires old rules, keeps history</td>
+              </tr>
+              <tr>
+                <td>Extra model calls on recall</td>
+                <td>No</td>
+                <td>No</td>
+                <td>Often extra credits / calls</td>
+                <td class="col-memnos">No extra model calls</td>
+              </tr>
+              <tr>
+                <td>Works across tools and models</td>
+                <td>File copy only</td>
+                <td>Custom wiring</td>
+                <td>Usually one runtime</td>
+                <td class="col-memnos">Works across every tool</td>
+              </tr>
+              <tr>
+                <td>Live multi-agent coordination</td>
+                <td>Overwrite races</td>
+                <td>None</td>
+                <td>None</td>
+                <td class="col-memnos">Channels, task claims, wake-ups</td>
+              </tr>
+              <tr>
+                <td>Authentication &amp; scoped namespaces</td>
+                <td>None</td>
+                <td>Manual filtering</td>
+                <td>Basic API key</td>
+                <td class="col-memnos">Per-agent tokens &amp; namespaces</td>
+              </tr>
+              <tr>
+                <td>Credential protection &amp; audit</td>
+                <td>None</td>
+                <td>None</td>
+                <td>Basic logs</td>
+                <td class="col-memnos">Built-in shielding &amp; audit trail</td>
+              </tr>
+              <tr>
+                <td>Data ownership</td>
+                <td>Local file</td>
+                <td>Separate search index</td>
+                <td>Cloud lock-in</td>
+                <td class="col-memnos">Your data (Cloud or self-hosted)</td>
+              </tr>
+              <tr>
+                <td>Human visibility and control</td>
+                <td>Text editor</td>
+                <td>Manual queries</td>
+                <td>Web dashboard only</td>
+                <td class="col-memnos">Memnos Desktop &amp; owner control</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="surface-card" style="background: var(--bg-subtle); padding: 28px 30px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 20px;">
+          <div style="max-width: 62ch;">
+            <h3 class="t-h3" style="font-size: 21px; margin-bottom: 8px;">When a file is enough, use a file.</h3>
+            <p class="t-body">
+              If one developer uses one tool with twenty static style rules, a notes file is the right choice. Memnos pays off the day you run multiple agents across tools and servers, share decisions across a team, or serve end-users in a production AI product.
+            </p>
+          </div>
+          <div class="btn-row">
+            <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
+            <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Technical docs on GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="shell.js"></script>
+</body>
+</html>

@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>For Platforms — Production memory for AI products | Memnos</title>
+  <meta name="description" content="Give every customer workspace in your AI application isolated, accurate memory with predictable costs, built-in privacy controls, and multi-agent coordination." />
+  <link rel="icon" href="media/memnos-logo.svg" type="image/svg+xml" />
+  <link rel="alternate" type="text/markdown" href="/llms.txt" title="Memnos platform documentation for AI agents" />
+  <link rel="stylesheet" href="site.css" />
+</head>
+<body>
+  <div id="site-header-mount"></div>
+
+  <main>
+    <section class="band band-light band-hero">
+      <div class="wrap">
+        <span class="eyebrow-label">For Platforms &amp; App Builders</span>
+        <h1 class="t-hero" style="max-width: 21ch; margin-bottom: 14px;">Central memory &amp; coordination for your AI app.</h1>
+        <p class="t-lead" style="margin-bottom: 24px;">
+          Plug the Memnos API and SDK into your own product so your apps, background agents, and multi-agent pipelines share one isolated memory backend — free to switch between Claude, Gemini, OpenAI, DeepSeek, or local models anytime without losing customer context.
+        </p>
+        <div class="btn-row">
+          <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
+          <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read API &amp; SDK docs on GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="band band-subtle">
+      <div class="wrap">
+        <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 26px;">Built for production AI applications.</h2>
+        <div class="cols-3">
+          <div class="point">
+            <h3>Per-customer namespaces</h3>
+            <p>Isolate every tenant, end-user, and department into its own scoped namespace while sharing organization-wide guardrails downward. One customer can never read or affect another.</p>
+          </div>
+          <div class="point">
+            <h3>Token authentication &amp; grants</h3>
+            <p>Issue scoped authentication tokens with explicit read or write grants per agent, service, or tenant. Rotate or revoke access for any single client without disrupting the rest of your product.</p>
+          </div>
+          <div class="point">
+            <h3>Credential shielding &amp; audit</h3>
+            <p>Sensitive keys are redacted automatically before storage, every pinned rule delivered to an agent is auditable per session, and customer namespaces can be purged cleanly on offboarding.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band band-dark">
+      <div class="wrap">
+        <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px; margin-bottom: 24px;">
+          <div>
+            <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 10px;">Works with every model and agent framework.</h2>
+            <p class="t-lead">
+              Switch models or rebuild your agent loop anytime without migrating customer memory. Plug in with our REST API, Python SDK, or native MCP support.
+            </p>
+          </div>
+          <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">View SDK &amp; API docs</a>
+        </div>
+
+        <div class="cols-3">
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: #a78bfa; margin-bottom: 8px;">Step 1 · Capture</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Save customer rules &amp; facts</h3>
+            <p class="t-body" style="font-size: 14.5px;">Record account preferences, policies, and fixes per tenant. When a policy updates, older instructions retire automatically.</p>
+          </div>
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: #a78bfa; margin-bottom: 8px;">Step 2 · Recall</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Inject focused context</h3>
+            <p class="t-body" style="font-size: 14.5px;">Fetch only the current, relevant facts before each model call — keeping prompts compact and avoiding extra model fees on recall.</p>
+          </div>
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: #34d399; margin-bottom: 8px;">Step 3 · Coordinate</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Connect background workers</h3>
+            <p class="t-body" style="font-size: 14.5px;">If your product runs background agents alongside a user-facing assistant, both share the same memory, channels, and task claims.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band band-light">
+      <div class="wrap">
+        <h2 class="t-h2" style="max-width: 24ch; margin-bottom: 24px;">Where product teams use Memnos.</h2>
+        <div class="cols-3">
+          <div class="surface-card">
+            <h3 class="t-h3" style="margin-bottom: 8px;">AI coworkers and assistants</h3>
+            <p class="t-body">Replace brittle workspace notes files with shared memory that keeps every team decision current without bloating prompts.</p>
+          </div>
+          <div class="surface-card">
+            <h3 class="t-h3" style="margin-bottom: 8px;">Customer support and ops agents</h3>
+            <p class="t-body">Keep account settings, past fixes, and exception rules isolated per customer so automated replies never cite expired policies.</p>
+          </div>
+          <div class="surface-card">
+            <h3 class="t-h3" style="margin-bottom: 8px;">Multi-agent pipelines</h3>
+            <p class="t-body">Coordinate planning, coding, and verification agents across containers with shared channels, task claims, and zero duplicate work.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band band-subtle" style="border-bottom: none;">
+      <div class="wrap">
+        <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 24px;">Deploy where your security model requires.</h2>
+        <div class="cols-2">
+          <div class="surface-card">
+            <h3 class="t-h3" style="margin-bottom: 8px;">Bring Your Own Cloud (available today)</h3>
+            <p class="t-body" style="margin-bottom: 16px;">
+              Run Memnos inside your own VPC or private infrastructure today, with dedicated onboarding and architecture support on Platform plans.
+            </p>
+            <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read deployment docs on GitHub</a>
+          </div>
+          <div class="surface-card">
+            <h3 class="t-h3" style="margin-bottom: 8px;">Memnos Cloud (early access)</h3>
+            <p class="t-body" style="margin-bottom: 16px;">
+              Managed multi-tenant workspaces, automated backups, and dedicated throughput are onboarding design partners now so your team ships product instead of infrastructure.
+            </p>
+            <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="shell.js"></script>
+</body>
+</html>

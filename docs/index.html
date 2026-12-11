@@ -1,1791 +1,833 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <!-- Google tag (gtag.js) -->
-  <script async src="https://www.googletagmanager.com/gtag/js?id=G-K7M6RWTW1P"></script>
-  <script>
-    window.dataLayer = window.dataLayer || [];
-    function gtag(){dataLayer.push(arguments);}
-    gtag('js', new Date());
-    gtag('config', 'G-K7M6RWTW1P');
-  </script>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>memnos — persistent memory &amp; live multi-agent coordination engine | self-hosted, open source</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='8' fill='url(%23g)'/%3E%3Cpath d='M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8' stroke='%23fff' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cdefs%3E%3ClinearGradient id='g' x1='2' y1='2' x2='30' y2='30' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%237C5CFF'/%3E%3Cstop offset='.52' stop-color='%23B832E5'/%3E%3Cstop offset='1' stop-color='%23EC4899'/%3E%3C/linearGradient%3E%3C/defs%3E%3C/svg%3E" />
-  <meta name="description" content="memnos v0.2.8 is a self-hosted persistent memory engine and live multi-agent coordination bus. Connect local and remote coding agents across Claude Code, Codex, Cursor, Antigravity, Gemini CLI, and headless servers with governed memory, #channels, work leases, outbound SSE wakeups, and MEMNOS Desktop. Apache-2.0 open source on PostgreSQL." />
-  <meta name="keywords" content="persistent memory AI agents, multi-agent coordination engine, agent messaging bus, headless agent wakeups, SSE wake daemon, LLM memory, MCP server, Claude Code memory, Cursor AI memory, Codex memory, Antigravity memory, MEMNOS Desktop, Ask MEMNOS, agent context persistence, self-hosted AI memory, governed AI memory, PostgreSQL pgvector, cross-machine agent coordination, llms.txt" />
-  <link rel="canonical" href="https://memnos.net/" />
-  <link rel="alternate" type="text/markdown" title="memnos Index for AI Agents &amp; LLMs" href="https://memnos.net/llms.txt" />
-  <link rel="alternate" type="text/markdown" title="memnos Agent Quickstart" href="https://memnos.net/start.md" />
-  <!-- Open Graph -->
+  <title>Memnos — Shared memory and live coordination for AI agents</title>
+  <meta name="description" content="Memnos remembers what your AI agents learn across tools and machines, and keeps them working together through shared channels, task claims, and live wake-ups." />
+  <link rel="icon" href="media/memnos-logo.svg" type="image/svg+xml" />
+  <link rel="alternate" type="text/markdown" href="/llms.txt" title="Memnos documentation index for AI agents" />
+  <link rel="alternate" type="text/markdown" href="/start.md" title="Memnos setup guide for AI agents" />
+    <link rel="canonical" href="https://memnos.net/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://memnos.net/" />
-  <meta property="og:title" content="memnos — persistent memory &amp; live coordination bus for local and remote AI agents" />
-  <meta property="og:description" content="One governed memory engine and real-time messaging bus uniting laptop terminals and remote headless AI agents over PostgreSQL + outbound SSE. Apache-2.0 open source." />
+  <meta property="og:title" content="Memnos — Keep your subscriptions. Take your memory anywhere." />
+  <meta property="og:description" content="Central memory and live coordination across Claude Code, Gemini, Codex, DeepSeek, commercial and local LLMs — plus REST API and SDK for app builders." />
   <meta property="og:image" content="https://memnos.net/og-image.png" />
-  <meta property="og:site_name" content="memnos" />
-  <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="memnos — persistent memory &amp; live coordination bus for local and remote AI agents" />
-  <meta name="twitter:description" content="One governed memory engine and real-time messaging bus uniting laptop terminals and remote headless AI agents over PostgreSQL + outbound SSE. Apache-2.0 open source." />
-  <meta name="twitter:image" content="https://memnos.net/og-image.png" />
-  <!-- Structured data -->
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "SoftwareApplication",
-    "name": "memnos",
-    "softwareVersion": "0.2.8",
-    "description": "Self-hosted persistent memory engine and live multi-agent coordination messaging bus uniting local and remote AI agents across Claude Code, Codex, Cursor, Antigravity, Gemini CLI, headless servers, and LangChain/LangGraph. Includes outbound SSE push wakeups, work leases, #channels, token-budgeted delta recall, memory compaction, and MEMNOS Desktop on PostgreSQL + pgvector.",
-    "url": "https://memnos.net",
-    "applicationCategory": "DeveloperApplication",
-    "operatingSystem": "Linux, macOS, Windows",
-    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-    "codeRepository": "https://github.com/thameema/memnos",
-    "softwareHelp": "https://memnos.net/llms.txt",
-    "keywords": "persistent memory, multi-agent coordination, agent messaging bus, headless wake daemon, AI agents, MEMNOS Desktop, Ask MEMNOS, MCP server, Claude Code, Codex, Cursor, PostgreSQL pgvector"
-  }
-  </script>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          fontFamily: { sans: ['Inter', 'sans-serif'], mono: ['JetBrains Mono', 'monospace'] },
-          colors: {
-            brand: { purple: '#7c5cfc', blue: '#4f9cf9', cyan: '#00d2ff', dim: '#1a1a2e' },
-          },
-        }
-      }
-    }
-  </script>
-  <style>
-    :root { --bg: #09090f; --surface: #111118; --border: #1e1e2e; --muted: #6b7280; }
-    body { background: var(--bg); font-family: 'Inter', sans-serif; color: #e5e7eb; }
-    .hero-display { font-family: 'Space Grotesk', 'Inter', sans-serif; letter-spacing: -0.02em; }
-    .gradient-text {
-      background: linear-gradient(135deg, #a78bfa 0%, #60a5fa 50%, #34d399 100%);
-      -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;
-    }
-    .glow-btn {
-      background: linear-gradient(135deg, #7c5cfc, #4f9cf9);
-      box-shadow: 0 0 20px rgba(124, 92, 252, 0.4);
-      transition: box-shadow 0.3s, transform 0.2s;
-    }
-    .glow-btn:hover { box-shadow: 0 0 35px rgba(124, 92, 252, 0.65); transform: translateY(-1px); }
-    .glass {
-      background: rgba(255,255,255,0.03);
-      border: 1px solid rgba(255,255,255,0.07);
-      backdrop-filter: blur(12px);
-      transition: border-color 0.3s, transform 0.2s, box-shadow 0.3s;
-    }
-    .glass:hover {
-      border-color: rgba(124,92,252,0.35);
-      transform: translateY(-2px);
-      box-shadow: 0 8px 32px rgba(124,92,252,0.12);
-    }
-    body::before {
-      content: '';
-      position: fixed; inset: 0; pointer-events: none; z-index: 0;
-      background-image: radial-gradient(circle, rgba(255,255,255,0.06) 1px, transparent 1px);
-      background-size: 28px 28px;
-    }
-    .code-block {
-      background: #0d0d1a;
-      border: 1px solid #1e1e3f;
-      border-radius: 12px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.8rem;
-      line-height: 1.7;
-    }
-    .token-fn   { color: #7dd3fc; }
-    .token-str  { color: #86efac; }
-    .token-kw   { color: #c084fc; }
-    .token-cmt  { color: #4b5563; }
-    .token-num  { color: #fb923c; }
-    .token-var  { color: #e5e7eb; }
-    @keyframes pulse-dot { 0%,100%{opacity:1} 50%{opacity:0.4} }
-    .pulse-dot { animation: pulse-dot 2s ease-in-out infinite; }
-    .fade-in { opacity: 0; transform: translateY(24px); transition: opacity 0.6s ease, transform 0.6s ease; }
-    .fade-in.visible { opacity: 1; transform: translateY(0); }
-    nav { backdrop-filter: blur(20px); background: rgba(9,9,15,0.8); border-bottom: 1px solid var(--border); }
-    .step-line { background: linear-gradient(to bottom, #7c5cfc, transparent); }
-    .gradient-border {
-      position: relative; border-radius: 16px; padding: 1px;
-      background: linear-gradient(135deg, rgba(124,92,252,0.4), rgba(79,156,249,0.2), rgba(0,210,255,0.1));
-    }
-    .gradient-border-inner { background: var(--surface); border-radius: 15px; }
-    .check-green { color: #4ade80; font-weight: 700; }
-    .check-red   { color: #f87171; font-weight: 700; }
-    .check-yellow{ color: #facc15; font-weight: 700; }
-    .compare-table th { background: rgba(124,92,252,0.1); color: #a78bfa; font-size: 0.75rem; font-weight: 600; padding: 10px 14px; }
-    .compare-table td { padding: 10px 14px; font-size: 0.8rem; border-top: 1px solid rgba(255,255,255,0.05); text-align: center; }
-    .compare-table td:first-child { text-align: left; color: #d1d5db; }
-    .compare-table tr:hover td { background: rgba(255,255,255,0.02); }
-    /* Hero slides: stacked in the same grid cell so the container's height is the
-       max of both slides — crossfading via opacity/visibility (not display/hidden)
-       means a slide still occupies layout space while inactive, so switching never
-       jumps the page height. */
-    .hero-slides { display: grid; }
-    /* min-width:0 overrides a grid item's default min-width:auto, which otherwise lets a
-       long unbreakable string (whitespace-nowrap buttons, a mono-font namespace label)
-       force this slide's intrinsic content width onto the shared .hero-slides track —
-       stretching the whole hero section past the viewport at narrow widths. */
-    .hero-slide { grid-area: 1 / 1; min-width: 0; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity 0.5s ease; }
-    .hero-slide.active { opacity: 1; visibility: visible; pointer-events: auto; }
-    .hero-dot {
-      width: 8px; height: 8px; border-radius: 9999px; border: none; cursor: pointer;
-      background: rgba(255,255,255,0.2); transition: background 0.3s, transform 0.3s; padding: 0;
-    }
-    .hero-dot[aria-current="true"] { background: #a78bfa; transform: scale(1.35); }
-    /* Nav "Resources" dropdown (desktop). Positioned off the trigger's own wrapper,
-       not the whole nav, so it never shifts other links when it opens. */
-    .nav-dropdown-panel {
-      position: absolute; top: calc(100% + 0.6rem); left: 0; min-width: 170px;
-      background: rgba(15,15,22,0.98); backdrop-filter: blur(20px);
-      border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 0.4rem;
-      opacity: 0; visibility: hidden; transform: translateY(-6px); pointer-events: none;
-      transition: opacity 0.15s ease, transform 0.15s ease, visibility 0.15s;
-      box-shadow: 0 12px 32px rgba(0,0,0,0.45);
-    }
-    .nav-dropdown-panel.open { opacity: 1; visibility: visible; transform: translateY(0); pointer-events: auto; }
-    .nav-dropdown-panel a { display: block; padding: 0.55rem 0.75rem; border-radius: 8px; font-size: 0.8125rem; color: #9ca3af; transition: background 0.15s, color 0.15s; }
-    .nav-dropdown-panel a:hover { background: rgba(255,255,255,0.06); color: #fff; }
-  </style>
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-K7M6RWTW1P"></script>
+  <script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-K7M6RWTW1P');</script>
+  <link rel="stylesheet" href="site.css" />
 </head>
-<body class="antialiased overflow-x-hidden">
+<body>
+  <div id="site-header-mount"></div>
 
-<!-- ── NAV ─────────────────────────────────────────────────────────── -->
-<nav class="fixed top-0 left-0 right-0 z-50">
-  <div class="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
-    <a href="index.html" class="flex items-center gap-2.5">
-      <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandDoc1)"/><path d="M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="mBrandDoc1" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse"><stop stop-color="#7C5CFF"/><stop offset="0.52" stop-color="#B832E5"/><stop offset="1" stop-color="#EC4899"/></linearGradient></defs></svg>
-      <span class="text-white font-semibold text-lg tracking-tight">memnos</span>
-    </a>
-    <!-- Desktop links -->
-    <div class="hidden md:flex items-center gap-7">
-      <a href="getting-started.html" class="text-sm text-gray-400 hover:text-white transition-colors">Getting Started</a>
-      <a href="desktop.html" class="text-sm text-purple-300 hover:text-white transition-colors font-medium">Desktop App</a>
-      <a href="#features" class="text-sm text-gray-400 hover:text-white transition-colors">Features</a>
-      <a href="agents.html" class="text-sm text-gray-400 hover:text-white transition-colors">Agents</a>
-      <a href="skills.html" class="text-sm text-gray-400 hover:text-white transition-colors">Skills</a>
-      <div class="relative">
-        <button type="button" id="nav-resources-trigger" class="flex items-center gap-1 text-sm text-gray-400 hover:text-white transition-colors" aria-expanded="false" aria-haspopup="true">
-          Resources
-          <svg id="nav-resources-chevron" class="w-3 h-3 transition-transform duration-200" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg>
-        </button>
-        <div id="nav-resources-panel" class="nav-dropdown-panel" role="menu" aria-label="Resources">
-          <a href="use-cases.html" role="menuitem">Use Cases</a>
-          <a href="#sdk" role="menuitem">SDK</a>
-          <a href="benchmarks.html" role="menuitem">Benchmarks</a>
-          <a href="compare.html" role="menuitem">Compare</a>
-          <a href="governance.html" role="menuitem">Policies</a>
-          <a href="https://github.com/thameema/memnos/tree/master/docs/guides" role="menuitem">Docs</a>
+  <main>
+    <!-- HERO -->
+    <section class="band band-light band-hero">
+      <div class="wrap">
+        <span class="eyebrow-label">Central memory &amp; live coordination across every AI you use</span>
+        <h1 class="t-hero" style="max-width: 19ch; margin-bottom: 14px;">Keep your subscriptions. Take your memory anywhere.</h1>
+        <p class="t-lead" style="margin-bottom: 24px;">
+          Use the AI subscriptions and models you already pay for — Claude Code, Gemini, Codex, DeepSeek, commercial or local LLMs — backed by one portable memory. Switch subscriptions anytime without losing your knowledge, run multiple agents together, or embed our API and SDK into your own AI apps.
+        </p>
+        <div class="btn-row" style="margin-bottom: 10px;">
+          <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
+          <a href="#explainer" class="btn-secondary">Watch interactive demo</a>
+          <a href="https://github.com/thameema/memnos#readme" class="text-link" style="margin-left: 6px;">API &amp; SDK docs on GitHub</a>
         </div>
-      </div>
-      <a href="https://github.com/thameema/memnos" class="text-sm text-gray-400 hover:text-white transition-colors flex items-center gap-1.5">
-        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
-        GitHub
-      </a>
-    </div>
-    <!-- Right: CTA + hamburger -->
-    <div class="flex items-center gap-3">
-      <a href="https://github.com/thameema/memnos" target="_blank" class="glow-btn text-white text-sm font-medium px-5 py-2 rounded-full hidden md:inline-flex">Deploy Free</a>
-      <button id="nav-toggle" onclick="toggleMobileNav()" class="md:hidden flex flex-col justify-center items-center w-9 h-9 rounded-lg border border-gray-700 bg-gray-900/60 gap-1.5 px-2">
-        <span id="ham-1" class="block w-4 h-0.5 bg-gray-300 transition-all duration-300 origin-center"></span>
-        <span id="ham-2" class="block w-4 h-0.5 bg-gray-300 transition-all duration-300"></span>
-        <span id="ham-3" class="block w-4 h-0.5 bg-gray-300 transition-all duration-300 origin-center"></span>
-      </button>
-    </div>
-  </div>
-  <!-- Mobile menu -->
-  <div id="mobile-nav" class="hidden md:hidden border-t border-gray-800 bg-gray-950/95 backdrop-blur-xl">
-    <div class="max-w-6xl mx-auto px-6 py-5 flex flex-col gap-1">
-      <a href="getting-started.html" class="text-sm text-gray-300 hover:text-white transition-colors py-2.5 border-b border-gray-900">Getting Started</a>
-      <a href="desktop.html" class="text-sm text-purple-300 hover:text-white transition-colors py-2.5 border-b border-gray-900 font-medium">Desktop App</a>
-      <a href="#features" onclick="toggleMobileNav()" class="text-sm text-gray-300 hover:text-white transition-colors py-2.5 border-b border-gray-900">Features</a>
-      <a href="agents.html" class="text-sm text-gray-300 hover:text-white transition-colors py-2.5 border-b border-gray-900">Agents</a>
-      <a href="skills.html" class="text-sm text-gray-300 hover:text-white transition-colors py-2.5 border-b border-gray-900">Skills</a>
-      <button type="button" id="mobile-resources-trigger" onclick="toggleMobileResources()" class="flex items-center justify-between w-full text-left text-sm text-gray-300 hover:text-white transition-colors py-2.5 border-b border-gray-900" aria-expanded="false">
-        <span>Resources</span>
-        <svg id="mobile-resources-chevron" class="w-3.5 h-3.5 transition-transform duration-200" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg>
-      </button>
-      <div id="mobile-resources-panel" class="hidden flex flex-col pl-4">
-        <a href="use-cases.html" class="text-sm text-gray-400 hover:text-white transition-colors py-2.5 border-b border-gray-900">Use Cases</a>
-        <a href="#sdk" onclick="toggleMobileNav()" class="text-sm text-gray-400 hover:text-white transition-colors py-2.5 border-b border-gray-900">SDK</a>
-        <a href="benchmarks.html" class="text-sm text-gray-400 hover:text-white transition-colors py-2.5 border-b border-gray-900">Benchmarks</a>
-        <a href="compare.html" class="text-sm text-gray-400 hover:text-white transition-colors py-2.5 border-b border-gray-900">Compare</a>
-        <a href="governance.html" class="text-sm text-gray-400 hover:text-white transition-colors py-2.5 border-b border-gray-900">Policies</a>
-        <a href="https://github.com/thameema/memnos/tree/master/docs/guides" class="text-sm text-gray-400 hover:text-white transition-colors py-2.5 border-b border-gray-900">Docs</a>
-      </div>
-      <a href="https://github.com/thameema/memnos" class="text-sm text-gray-300 hover:text-white transition-colors py-2.5 border-b border-gray-900 flex items-center gap-2">
-        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
-        GitHub
-      </a>
-      <a href="https://github.com/thameema/memnos" target="_blank" class="glow-btn text-white text-sm font-medium px-5 py-2.5 rounded-full text-center mt-3">Deploy Free</a>
-    </div>
-  </div>
-</nav>
+        <p class="t-caption">Open-source edition runs today. Memnos Cloud is onboarding early-access workspaces (30-day free trial, then $9.99/mo).</p>
 
-<!-- ── HERO ─────────────────────────────────────────────────────────── -->
-<section id="hero" class="relative min-h-screen flex items-center pt-16 overflow-hidden">
-  <div class="absolute top-1/4 left-1/4 w-96 h-96 bg-purple-600 rounded-full blur-[140px] opacity-10 pointer-events-none"></div>
-  <div class="absolute bottom-1/4 right-1/4 w-80 h-80 bg-blue-500 rounded-full blur-[120px] opacity-8 pointer-events-none"></div>
-
-  <div class="relative z-10 max-w-6xl mx-auto px-6 w-full py-14">
-  <div class="hero-slides">
-
-    <!-- SLIDE 1 — memory + coordination -->
-    <div class="hero-slide active grid md:grid-cols-2 gap-16 items-center">
-    <!-- Left -->
-    <div>
-      <div class="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-full px-4 py-1.5 text-sm text-purple-300 mb-8">
-        <span class="w-1.5 h-1.5 bg-purple-400 rounded-full pulse-dot"></span>
-        v0.2.8 &middot; Memory Engine + Live Agent Coordination Bus &middot; Apache-2.0
-      </div>
-      <h1 class="hero-display text-5xl md:text-6xl font-bold text-white leading-[1.05] mb-6">
-        Shared memory.<br />
-        <span class="gradient-text">Live coordination across every agent.</span>
-      </h1>
-      <p class="text-gray-400 text-lg leading-relaxed mb-5 max-w-lg">
-        memnos is a persistent, governed memory engine <strong class="text-white">and a real-time messaging bus</strong> that connects your local laptop terminals and remote headless agents together — across Claude Code, Codex, Cursor, Antigravity, Gemini CLI, and custom SDK workflows.
-      </p>
-      <p class="text-gray-300 text-base leading-relaxed mb-6 max-w-lg">
-        Share decisions, pinned rules, <code class="text-purple-300 font-mono text-sm">#channels</code>, work leases, and <span class="text-white font-semibold">outbound SSE push wakeups</span> over one self-hosted PostgreSQL binary — with <span class="text-white font-semibold">zero query-time LLM calls</span> and no inbound firewall ports.
-      </p>
-      <!-- One-prompt agent setup banner -->
-      <div class="code-block px-4 py-2.5 mb-7 flex items-center justify-between gap-3 max-w-lg border-purple-500/30">
-        <div class="truncate text-xs">
-          <span class="text-purple-400 font-semibold mr-2">AI Agent Setup:</span>
-          <span class="text-green-300">Read https://memnos.net/start.md and set me up on memnos</span>
-        </div>
-        <a href="start.md" class="text-[11px] text-purple-300 hover:text-white underline underline-offset-2 whitespace-nowrap">start.md</a>
-      </div>
-      <div class="flex flex-wrap items-center gap-3">
-        <a href="getting-started.html" class="glow-btn text-white font-semibold px-6 py-3 rounded-full text-sm whitespace-nowrap">Get started free</a>
-        <a href="#coordination" class="text-sm text-purple-200 hover:text-white transition-colors border border-purple-500/40 hover:border-purple-400 bg-purple-500/10 px-6 py-3 rounded-full flex items-center gap-2 whitespace-nowrap">
-          <span>⚡</span> Coordination Bus
-        </a>
-        <a href="desktop.html" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full flex items-center gap-2 whitespace-nowrap">
-          <span>✦</span> Desktop App
-        </a>
-      </div>
-      <!-- Stats row -->
-      <div class="mt-12 grid grid-cols-2 gap-x-8 gap-y-6 border-t border-gray-800 pt-8">
-        <div>
-          <div class="text-2xl font-bold text-white">Local + Remote</div>
-          <div class="text-xs text-gray-500 mt-0.5">outbound SSE push wakes laptop terminals (Orca/tmux) &amp; remote headless CLI agents together</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">64–65% / 78.4%</div>
-          <div class="text-xs text-gray-500 mt-0.5">LoCoMo (full 10) &amp; LongMemEval (500q) — zero LLM calls at query time; predictions published</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Token-Smart</div>
-          <div class="text-xs text-gray-500 mt-0.5">2-hour delta recall, pinned [rules], fresh-session checkpoints &amp; self-maintaining compaction</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Governed</div>
-          <div class="text-xs text-gray-500 mt-0.5">scoped tokens · namespace ACLs · owner-only #general · AES-256 vault · verified backups</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Right — live memory widget -->
-    <div class="relative">
-      <div class="glass rounded-2xl p-5 space-y-3 max-w-md ml-auto">
-        <div class="flex items-center justify-between mb-4">
-          <span class="text-xs text-gray-500 font-mono">namespace: org:acme:engineering</span>
-          <span class="text-xs text-gray-500">recent</span>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-purple-500/20 text-purple-300 px-2 py-0.5 rounded-full font-mono">fact</span>
-            <span class="text-xs text-gray-500">2h ago</span>
-          </div>
-          <p class="text-sm text-gray-200">Chose one PostgreSQL + pgvector over a separate graph + vector DB — simpler ops, ACID, bi-temporal facts.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-red-500/20 text-red-300 px-2 py-0.5 rounded-full font-mono">fact</span>
-            <span class="text-xs text-gray-500">6h ago</span>
-          </div>
-          <p class="text-sm text-gray-200">Redis OOM on prod-02. Resolved by setting maxmemory-policy=allkeys-lru.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-orange-500/20 text-orange-300 px-2 py-0.5 rounded-full font-mono">constraint</span>
-            <span class="text-xs text-gray-500">corpus: security-arch.md</span>
-          </div>
-          <p class="text-sm text-gray-200">CONSTRAINT: All database queries must go through the ORM layer. Direct SQL is prohibited.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-blue-500/20 text-blue-300 px-2 py-0.5 rounded-full font-mono">fact</span>
-            <span class="text-xs text-gray-500">superseded · as-of queryable</span>
-          </div>
-          <p class="text-sm text-gray-200">Alex moved to Seattle — the earlier "lives in Austin" fact is closed with <code class="text-blue-300 font-mono text-xs bg-blue-950/50 px-1 rounded">valid_to</code>, not deleted.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-yellow-500/20 text-yellow-300 px-2 py-0.5 rounded-full font-mono">constraint</span>
-            <span class="text-xs text-gray-500">corpus: arch-docs.md</span>
-          </div>
-          <p class="text-sm text-gray-200">CONSTRAINT: All PHI data MUST be encrypted at rest using AES-256. Direct database access from service layers is PROHIBITED.</p>
-        </div>
-      </div>
-    </div>
-    </div>
-    <!-- /SLIDE 1 -->
-
-    <!-- SLIDE 2 — namespaces + authentication -->
-    <div class="hero-slide grid md:grid-cols-2 gap-16 items-center">
-    <div>
-      <div class="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-full px-4 py-1.5 text-sm text-purple-300 mb-8">
-        <span class="w-1.5 h-1.5 bg-purple-400 rounded-full pulse-dot"></span>
-        Namespaces &middot; per-agent tokens &middot; server-stamped authorship
-      </div>
-      <h2 class="hero-display text-5xl md:text-6xl font-bold text-white leading-[1.05] mb-6">
-        Shared memory,<br />
-        <span class="gradient-text">governed.</span>
-      </h2>
-      <p class="text-gray-400 text-lg leading-relaxed mb-6 max-w-lg">
-        Every memory lives in a namespace. Every person and every agent gets its own token, and a token reaches only the namespaces it was granted &mdash; read, write, or both &mdash; checked on the server, not suggested in a prompt.
-      </p>
-      <p class="text-gray-300 text-base leading-relaxed mb-8 max-w-lg">
-        Authorship is stamped from the authenticated token, so a client can&rsquo;t claim to be someone else. Add an audit log and an encrypted secret vault &mdash; all in the open-source build, on your own Postgres (embedded by default, no Docker).
-      </p>
-      <div class="flex flex-wrap items-center gap-3">
-        <a href="https://github.com/thameema/memnos" target="_blank" class="glow-btn text-white font-semibold px-6 py-3 rounded-full text-sm whitespace-nowrap">Deploy free</a>
-        <a href="governance.html" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full whitespace-nowrap">How governance works &rarr;</a>
-        <a href="compare.html#vs-mem0" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full whitespace-nowrap">Compare with mem0</a>
-      </div>
-      <div class="mt-14 grid grid-cols-2 gap-x-8 gap-y-6 border-t border-gray-800 pt-8">
-        <div>
-          <div class="text-2xl font-bold text-white">Per-namespace</div>
-          <div class="text-xs text-gray-500 mt-0.5">read / write grants per principal, enforced server-side</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Server-stamped</div>
-          <div class="text-xs text-gray-500 mt-0.5">author comes from the token; an <code>author</code> field in the request is ignored</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Revocable</div>
-          <div class="text-xs text-gray-500 mt-0.5">tokens are individual, scoped, and can be revoked one at a time</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">No LLM</div>
-          <div class="text-xs text-gray-500 mt-0.5">at recall time &mdash; fast, cheap, deterministic</div>
-        </div>
-      </div>
-    </div>
-    <div class="relative">
-      <div class="glass rounded-2xl p-5 space-y-3 max-w-md ml-auto">
-        <div class="flex items-center justify-between mb-4">
-          <span class="text-xs text-gray-500 font-mono">namespace: team:eng</span>
-          <span class="text-xs text-gray-500">example</span>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-green-500/20 text-green-300 px-2 py-0.5 rounded-full font-mono">read + write</span>
-            <span class="text-xs text-gray-500">dev-alice&rsquo;s token</span>
-          </div>
-          <p class="text-sm text-gray-200">Decides the auth approach and saves it. Stored as <span class="font-mono text-xs">by dev-alice</span>.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-green-500/20 text-green-300 px-2 py-0.5 rounded-full font-mono">read + write</span>
-            <span class="text-xs text-gray-500">dev-bob&rsquo;s token</span>
-          </div>
-          <p class="text-sm text-gray-200">A fresh agent that never saw Alice&rsquo;s session recalls her decision, attributed to her, and adds a constraint.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-blue-500/20 text-blue-300 px-2 py-0.5 rounded-full font-mono">read only</span>
-            <span class="text-xs text-gray-500">a CI agent&rsquo;s token</span>
-          </div>
-          <p class="text-sm text-gray-200">Can recall the team&rsquo;s decisions. It was never granted write, so it can&rsquo;t change them.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-purple-500/20 text-purple-300 px-2 py-0.5 rounded-full font-mono">audit log</span>
-            <span class="text-xs text-gray-500">every call</span>
-          </div>
-          <p class="text-sm text-gray-200">Who read or wrote what, and when &mdash; recorded by the server, not by the client.</p>
-        </div>
-      </div>
-    </div>
-    </div>
-    <!-- /SLIDE 2 -->
-
-    <!-- SLIDE 3 — cross-harness handoffs -->
-    <!-- SLIDE 3 — Live Coordination Engine & Messaging Bus -->
-    <div class="hero-slide grid md:grid-cols-2 gap-16 items-center">
-    <!-- Left -->
-    <div>
-      <div class="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-full px-4 py-1.5 text-sm text-purple-300 mb-8">
-        <span class="w-1.5 h-1.5 bg-purple-400 rounded-full pulse-dot"></span>
-        New in v0.2.8 &middot; Local + Remote Coordination Bus &middot; Outbound SSE Wakeups
-      </div>
-      <h2 class="hero-display text-5xl md:text-6xl font-bold text-white leading-[1.05] mb-6">
-        Laptop terminals. Remote servers.<br />
-        <span class="gradient-text">One live messaging bus.</span>
-      </h2>
-      <p class="text-gray-400 text-lg leading-relaxed mb-6 max-w-lg">
-        Stop acting as a human copy-paste router between agent sessions. memnos gives every agent a named <code class="text-purple-300 font-mono text-sm">@handle</code>, explicit <code class="text-purple-300 font-mono text-sm">#channels</code>, exclusive work leases, and <span class="text-white font-semibold">real-time push wakeups</span> over outbound SSE — uniting interactive laptop panes and remote headless CLI workers together.
-      </p>
-      <p class="text-gray-300 text-base leading-relaxed mb-8 max-w-lg">
-        Zero inbound firewall ports required. Interactive agents (<code class="text-purple-300 font-mono text-sm">--backend orca</code> / <code class="text-purple-300 font-mono text-sm">tmux</code>) and non-TTY server agents (<code class="text-purple-300 font-mono text-sm">--backend headless</code>) wake hands-free across Tailscale, LAN, or private VPNs.
-      </p>
-      <div class="flex flex-wrap items-center gap-3">
-        <a href="#coordination" class="glow-btn text-white font-semibold px-6 py-3 rounded-full text-sm whitespace-nowrap">See Coordination Bus &rarr;</a>
-        <a href="coordination.md" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full whitespace-nowrap">Read coordination.md</a>
-        <a href="headless.md" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full whitespace-nowrap">Headless Guide</a>
-      </div>
-      <!-- Stats row -->
-      <div class="mt-14 grid grid-cols-2 gap-x-8 gap-y-6 border-t border-gray-800 pt-8">
-        <div>
-          <div class="text-2xl font-bold text-white">Zero Ports</div>
-          <div class="text-xs text-gray-500 mt-0.5">outbound SSE (/wake/stream + /wake/poll fallback) crosses NAT, LAN &amp; Tailscale safely</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Headless Ready</div>
-          <div class="text-xs text-gray-500 mt-0.5">--backend headless wakes non-TTY CLI agents inside a strict --allowed-root sandbox</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Work Leases</div>
-          <div class="text-xs text-gray-500 mt-0.5">exclusive TTL locks stop concurrent agents from colliding on the same migration or branch</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Owner-Safe</div>
-          <div class="text-xs text-gray-500 mt-0.5">owner-only #general broadcasts, handle-only startup &amp; sanitized low-token wake prompts</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Right — live cross-machine coordination widget -->
-    <div class="relative">
-      <div class="glass rounded-2xl p-5 space-y-3 max-w-md ml-auto">
-        <div class="flex items-center justify-between mb-4">
-          <span class="text-xs text-gray-500 font-mono">#payments-sync &middot; laptop &harr; devbox</span>
-          <span class="text-xs text-emerald-400 font-mono">&bull; SSE live</span>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-purple-500/20 text-purple-300 px-2 py-0.5 rounded-full font-mono">@laptop-claude</span>
-            <span class="text-xs text-gray-500">macOS &middot; orca</span>
-          </div>
-          <p class="text-sm text-gray-200">Published schema migration PR #184 and acquired <code class="text-purple-300 font-mono text-xs">lease:db-migrate</code>. Pinged <code class="text-cyan-300 font-mono text-xs">@devbox-qa</code> for full PG16 replay suite.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-cyan-500/20 text-cyan-300 px-2 py-0.5 rounded-full font-mono">SSE push</span>
-            <span class="text-xs text-gray-500">devbox &middot; --backend headless</span>
-          </div>
-          <p class="text-sm text-gray-200">Remote headless worker woke inside <code class="text-cyan-300 font-mono text-xs">--allowed-root /srv/repos</code> &mdash; no terminal window or SSH session needed.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-blue-500/20 text-blue-300 px-2 py-0.5 rounded-full font-mono">@devbox-qa</span>
-            <span class="text-xs text-gray-500">headless &middot; completed</span>
-          </div>
-          <p class="text-sm text-gray-200">42/42 integration tests green. Saved <code class="text-blue-300 font-mono text-xs">fix</code> memory + replied to <code class="text-purple-300 font-mono text-xs">@laptop-claude</code> on <code class="text-purple-300 font-mono text-xs">#payments-sync</code>.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-green-500/20 text-green-300 px-2 py-0.5 rounded-full font-mono">outcome=rang</span>
-            <span class="text-xs text-gray-500">laptop &middot; &lt;1s</span>
-          </div>
-          <p class="text-sm text-gray-200">Laptop wake-daemon rang <code class="text-green-300 font-mono text-xs">@laptop-claude</code> automatically with sanitized inline context &mdash; zero manual copy-paste.</p>
-        </div>
-      </div>
-    </div>
-    </div>
-    <!-- /SLIDE 3 -->
-
-    <!-- SLIDE 4 — Native MEMNOS Desktop & Ask MEMNOS Copilot -->
-    <div class="hero-slide grid md:grid-cols-2 gap-16 items-center">
-    <div>
-      <div class="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-full px-4 py-1.5 text-sm text-purple-300 mb-8">
-        <span class="w-1.5 h-1.5 bg-purple-400 rounded-full pulse-dot"></span>
-        v0.2.8 &middot; Native MEMNOS Desktop (<code class="font-mono text-xs">memnos app</code>) &amp; Remote LAN/VPN Support
-      </div>
-      <h2 class="hero-display text-5xl md:text-6xl font-bold text-white leading-[1.05] mb-6">
-        Sleep while agents ship.<br />
-        <span class="gradient-text">Catch up in one click.</span>
-      </h2>
-      <p class="text-gray-400 text-lg leading-relaxed mb-6 max-w-lg">
-        Open <strong class="text-white">MEMNOS Desktop</strong> connected to your local machine or a remote team server, and ask <strong class="text-white">Ask MEMNOS</strong> what happened while you were away — decisions made, blockers hit, leases active, and handoffs queued across every <code class="text-purple-300 font-mono text-sm">#channel</code> and <code class="text-purple-300 font-mono text-sm">@handle</code>.
-      </p>
-      <p class="text-gray-300 text-base leading-relaxed mb-8 max-w-lg">
-        Watch live agent calls stream in real time, create channels or assign tasks conversationally, run one-click <code class="text-purple-300 font-mono text-sm">Doctor</code> diagnostics, and switch between <span class="text-white font-semibold">Slack Aubergine, Soft Dusk, Obsidian, and Daylight</span> themes.
-      </p>
-      <div class="flex flex-wrap items-center gap-3">
-        <a href="desktop.html" class="glow-btn text-white font-semibold px-6 py-3 rounded-full text-sm whitespace-nowrap">Interactive Desktop Tour &rarr;</a>
-        <a href="#desktop" class="text-sm text-gray-300 hover:text-white transition-colors border border-gray-700 hover:border-gray-500 px-6 py-3 rounded-full whitespace-nowrap">See Ask MEMNOS</a>
-      </div>
-      <div class="mt-14 grid grid-cols-2 gap-x-8 gap-y-6 border-t border-gray-800 pt-8">
-        <div>
-          <div class="text-2xl font-bold text-white">~5.6 MB</div>
-          <div class="text-xs text-gray-500 mt-0.5">native OS WebView executable &mdash; zero Electron or Python runtime bloat</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Local &amp; Remote</div>
-          <div class="text-xs text-gray-500 mt-0.5">connects seamlessly to localhost or remote LAN/Tailscale servers with isolated tokens</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Live SSE</div>
-          <div class="text-xs text-gray-500 mt-0.5">real-time bottom activity ticker &amp; stream for every MCP / REST call</div>
-        </div>
-        <div>
-          <div class="text-2xl font-bold text-white">Doctor + Optimize</div>
-          <div class="text-xs text-gray-500 mt-0.5">version sync, pgvector health, verified backups &amp; safe noise compaction</div>
-        </div>
-      </div>
-    </div>
-    <div class="relative">
-      <div class="glass rounded-2xl p-5 space-y-3 max-w-md ml-auto" style="background: rgba(40, 32, 56, 0.72); border-color: rgba(196, 181, 253, 0.2);">
-        <div class="flex items-center justify-between mb-3">
-          <span class="text-xs text-purple-200 font-semibold">✦ Ask MEMNOS &middot; v0.2.8</span>
-          <span class="text-[11px] font-mono text-emerald-300">&bull; 100.64.0.2:8900</span>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-purple-500/25 text-purple-200 px-2 py-0.5 rounded-full font-mono">🌙 While I Was Away</span>
-            <span class="text-xs text-gray-400">Last 8h</span>
-          </div>
-          <p class="text-sm text-gray-200"><code class="text-purple-300 font-mono text-xs">@claude-api</code> locked Stripe idempotency schema and handed replay tests to remote <code class="text-purple-300 font-mono text-xs">@devbox-qa</code> on <code class="text-purple-300 font-mono text-xs">#payments-sync</code>.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full font-mono">◉ Live Stream</span>
-            <span class="text-xs text-gray-400">18 ms</span>
-          </div>
-          <p class="text-sm text-gray-200">42/42 replay tests verified &mdash; remote <code class="text-emerald-300 font-mono text-xs">wake-daemon</code> rang laptop pane via outbound SSE.</p>
-        </div>
-        <div class="glass rounded-xl p-3.5 space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs bg-cyan-500/20 text-cyan-300 px-2 py-0.5 rounded-full font-mono">✚ Doctor</span>
-            <span class="text-xs text-gray-400">8/8 checks OK</span>
-          </div>
-          <p class="text-sm text-gray-200">App &amp; Server <code class="text-cyan-300 font-mono text-xs">v0.2.8</code> in sync &middot; HNSW indexes healthy &middot; verified backup on disk.</p>
-        </div>
-      </div>
-    </div>
-    </div>
-    <!-- /SLIDE 4 -->
-
-  </div>
-  <!-- Slide dots -->
-  <div class="flex items-center justify-center gap-2 mt-10">
-    <button type="button" class="hero-dot" data-hero-dot="0" aria-label="Show the persistent-memory and coordination slide" aria-current="true"></button>
-    <button type="button" class="hero-dot" data-hero-dot="1" aria-label="Show the namespaces and access control slide" aria-current="false"></button>
-    <button type="button" class="hero-dot" data-hero-dot="2" aria-label="Show the local and remote coordination bus slide" aria-current="false"></button>
-    <button type="button" class="hero-dot" data-hero-dot="3" aria-label="Show the MEMNOS Desktop and Ask MEMNOS slide" aria-current="false"></button>
-  </div>
-  </div>
-</section>
-
-<!-- ── PROBLEM ──────────────────────────────────────────────────────── -->
-<!-- ── PROOF STRIP ─────────────────────────────────────────────────── -->
-<section class="relative z-10 py-6 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="glass rounded-2xl px-8 py-4 text-center">
-      <p class="text-sm text-gray-300 leading-relaxed"><span class="text-white font-semibold">v0.2.8</span> single native binary + Desktop App <span class="text-gray-600">&middot;</span> <span class="text-white font-semibold">Local + Remote SSE Coordination Bus</span> (interactive &amp; headless) <span class="text-gray-600">&middot;</span> <span class="text-white font-semibold">64–65%</span> LoCoMo &amp; <span class="text-white font-semibold">78.4%</span> LongMemEval <span class="text-gray-600">&middot;</span> No LLM at query time <span class="text-gray-600">&middot;</span> Apache-2.0 <span class="text-gray-600">&middot;</span> PostgreSQL.</p>
-    </div>
-  </div>
-</section>
-
-<!-- ── DEMO (two agents, one shared brain) ─────────────────────────── -->
-<section class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">See it work</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">Two agents. One shared brain.</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">Two real Claude Code agents — separate processes, separate tokens, same team namespace. Dev Alice&rsquo;s agent makes a decision. Dev Bob&rsquo;s agent, in a fresh session that never saw hers, recalls it — attributed to dev-alice — and adds a constraint her next turn picks up. No one re-explained anything. memnos is the shared memory underneath.</p>
-    </div>
-    <div class="glass rounded-2xl p-2 max-w-4xl mx-auto">
-      <img src="assets/cc-team-memory.gif" alt="Two Claude Code agents sharing memory through memnos — Dev Bob's agent recalls Dev Alice's decision, attributed by dev-alice" class="rounded-xl w-full" loading="lazy" />
-    </div>
-    <p class="text-xs text-gray-600 text-center max-w-2xl mx-auto mt-4">Recorded live · attribution is server-stamped from each agent&rsquo;s token, not client-claimed · runs on your own Postgres.</p>
-  </div>
-</section>
-
-<!-- ── DESKTOP WORKSPACE & ASK MEMNOS SPOTLIGHT ─────────────────────── -->
-<section id="desktop" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="gradient-border">
-      <div class="gradient-border-inner p-8 md:p-12 rounded-2xl">
-        <div class="grid lg:grid-cols-12 gap-10 items-center">
-          <div class="lg:col-span-5">
-            <div class="inline-flex items-center gap-2 bg-purple-500/15 border border-purple-500/30 rounded-full px-3.5 py-1 text-xs text-purple-300 mb-4">
-              <span>✦</span> v0.2.8 &middot; <code class="font-mono">memnos app</code> &middot; Local &amp; Remote
-            </div>
-            <h2 class="text-3xl font-bold text-white mb-4 leading-tight">Meet MEMNOS Desktop &amp; <span class="gradient-text">Ask MEMNOS</span></h2>
-            <p class="text-gray-400 text-sm leading-relaxed mb-5">
-              Stop hunting through six terminal tabs and SSH windows to figure out what your agents did overnight. Launch <code class="text-green-300 font-mono text-xs">memnos app</code> on macOS, Linux, or Windows and connect to localhost or your remote LAN/Tailscale server:
-            </p>
-            <ul class="space-y-2.5 text-sm text-gray-300 mb-7">
-              <li class="flex items-start gap-2.5"><span class="text-purple-400 font-bold mt-0.5">&#10003;</span><span><strong class="text-white">1-Click Catch-Up Briefings:</strong> <em>While I Was Away</em>, <em>Agent Coordination</em>, <em>Blockers &amp; Incidents</em>, and <em>Channels &amp; Handles Audit</em> using your preferred local CLI harness.</span></li>
-              <li class="flex items-start gap-2.5"><span class="text-purple-400 font-bold mt-0.5">&#10003;</span><span><strong class="text-white">Manage Mesh via Chat:</strong> Create <code class="text-purple-300 font-mono text-xs">#channels</code>, inspect online local &amp; remote <code class="text-purple-300 font-mono text-xs">@handles</code>, and assign <code class="text-purple-300 font-mono text-xs">@inbox</code> tasks in plain English.</span></li>
-              <li class="flex items-start gap-2.5"><span class="text-purple-400 font-bold mt-0.5">&#10003;</span><span><strong class="text-white">Live SSE Ticker &amp; System Doctor:</strong> Watch every <code class="text-purple-300 font-mono text-xs">remember</code>/<code class="text-purple-300 font-mono text-xs">recall</code> call live, verify App/Server version sync, and audit PostgreSQL backups &amp; ACLs.</span></li>
-            </ul>
-            <div class="flex flex-wrap items-center gap-3">
-              <a href="desktop.html" class="glow-btn text-white font-semibold px-5 py-2.5 rounded-full text-sm">Try Interactive Preview &rarr;</a>
-              <span class="code-block px-3.5 py-2 text-xs text-green-300">$ memnos app --install</span>
+        <!-- Crystal-clear Visual Diagram: Keep Your Subscriptions -> Memnos Hub -> Every Agent + Your App -->
+        <div class="hero-stage" aria-label="How Memnos connects your AI subscriptions and custom apps into one portable memory and coordination hub">
+          <div class="hero-stage-head">
+            <div style="font-size: 14px; font-weight: 600; color: var(--ink);">One portable memory across every subscription, model, and app</div>
+            <div class="hero-toggle" role="tablist" aria-label="Compare with and without Memnos">
+              <button type="button" class="hero-toggle-btn active" onclick="toggleHeroMode('with', this)">With Memnos</button>
+              <button type="button" class="hero-toggle-btn" onclick="toggleHeroMode('without', this)">Without Memnos</button>
             </div>
           </div>
 
-          <!-- Compact Slack-Aubergine Window Preview -->
-          <div class="lg:col-span-7 rounded-2xl overflow-hidden border" style="background: #221d2f; border-color: rgba(196,181,253,0.18); box-shadow: 0 20px 60px rgba(0,0,0,0.55);">
-            <div class="px-4 py-2.5 flex items-center justify-between border-b" style="background: #1c1628; border-color: rgba(196,181,253,0.14);">
-              <div class="flex items-center gap-2">
-                <span class="w-2.5 h-2.5 rounded-full bg-red-400/80"></span>
-                <span class="w-2.5 h-2.5 rounded-full bg-yellow-400/80"></span>
-                <span class="w-2.5 h-2.5 rounded-full bg-green-400/80"></span>
-                <span class="ml-2 text-xs font-semibold text-purple-100">MEMNOS v0.2.8 &middot; 100.64.0.2:8900</span>
-              </div>
-              <span class="text-[11px] font-mono text-purple-200/80">✦ Slack Aubergine &middot; Soft Dusk &middot; Daylight</span>
-            </div>
-            <div class="p-5 space-y-3 text-xs text-purple-50">
-              <div class="flex flex-wrap gap-2">
-                <span class="px-2.5 py-1 rounded-lg font-medium" style="background:#302843; border:1px solid rgba(196,181,253,0.16);">🌙 While I Was Away</span>
-                <span class="px-2.5 py-1 rounded-lg text-purple-200/80" style="background:#282038; border:1px solid rgba(196,181,253,0.1);">🤝 Agent Coordination</span>
-                <span class="px-2.5 py-1 rounded-lg text-purple-200/80" style="background:#282038; border:1px solid rgba(196,181,253,0.1);">🚨 Blockers &amp; Incidents</span>
-              </div>
-              <div class="rounded-xl p-4 space-y-2.5 leading-relaxed" style="background:#302843; border:1px solid rgba(196,181,253,0.15);">
-                <div class="flex items-center justify-between text-[11px] text-purple-200/75">
-                  <span>Briefing &middot; Last 8h (Sleep/Away)</span>
-                  <span class="font-mono">Harness: ⚡ Auto</span>
+          <div id="heroWith" class="hero-flow">
+            <!-- Step 1: Teach once with any subscription -->
+            <div class="hero-col-card">
+              <div>
+                <div class="hero-step-tag" style="margin-bottom: 6px;">1. Use any subscription you pay for</div>
+                <div style="font-size: 16px; font-weight: 600; margin-bottom: 10px;">Teach Claude Code once</div>
+                <div class="hero-bubble">
+                  "Use 30-second retry backoff for payments, and always run the checkout suite before deploying."
                 </div>
-                <p><span class="font-mono text-purple-200/70">02:14</span> &middot; <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">@claude-api</span> finalized composite idempotency keys in <code class="font-mono text-purple-200">proj:payments-sync</code> and queued QA handoff on <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">#payments-sync</span>.</p>
-                <p><span class="font-mono text-purple-200/70">03:05</span> &middot; <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">@devbox-qa</span> (remote headless) passed 42/42 webhook replay tests, saved a <code class="font-mono text-emerald-300">fix</code> memory, and rang <span class="px-1.5 py-0.5 rounded-full font-mono text-[11px]" style="background:rgba(168,85,247,0.22);color:#e9d5ff;">@claude-api</span> via outbound SSE.</p>
               </div>
-              <div class="rounded-xl px-3.5 py-2.5 flex items-center justify-between text-purple-200/75" style="background:#282038; border:1px solid rgba(196,181,253,0.14);">
-                <span>Ask what happened while you slept, or manage #channels &amp; @handles&hellip;</span>
-                <span class="px-3 py-1 rounded-lg text-white font-semibold text-[11px]" style="background:#c026d3;">Send &crarr;</span>
+              <div style="font-size: 12.5px; color: var(--ink-3);">
+                Cancel or switch subscriptions next month — your knowledge never dies with an old chat.
               </div>
             </div>
-            <div class="px-4 py-1.5 text-[11px] font-mono flex items-center justify-between border-t" style="background:#1c1628; border-color:rgba(196,181,253,0.14); color:#b4a9cc;">
-              <span class="truncate"><span class="text-emerald-400 font-semibold">&bull; LIVE</span> │ ⚡ @devbox-qa /remember (proj:payments-sync) &middot; 18ms</span>
-              <span class="whitespace-nowrap ml-2">✓ App v0.2.8 &middot; Server v0.2.8</span>
+
+            <div class="hero-flow-arrow" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="3" y1="10" x2="16" y2="10"/><polyline points="11 5 16 10 11 15"/>
+              </svg>
+            </div>
+
+            <!-- Step 2: Memnos Central Hub -->
+            <div class="hero-col-card hub">
+              <div>
+                <div style="display: flex; align-items: center; gap: 9px; margin-bottom: 10px;">
+                  <img src="media/memnos-logo.svg" alt="" width="26" height="26" style="border-radius: 6px;" aria-hidden="true" />
+                  <span style="font-size: 16px; font-weight: 600; color: #ffffff;">memnos</span>
+                </div>
+                <div class="hero-step-tag" style="margin-bottom: 10px;">2. Central memory + coordination hub</div>
+                <ul class="hero-hub-list">
+                  <li><i class="hero-hub-dot"></i> Portable across Claude, Gemini, Codex, DeepSeek &amp; local LLMs</li>
+                  <li><i class="hero-hub-dot"></i> Retires older conflicting rules automatically</li>
+                  <li><i class="hero-hub-dot ok"></i> Coordinates multiple agents live across machines</li>
+                  <li><i class="hero-hub-dot ok"></i> REST API &amp; SDK for your own apps</li>
+                </ul>
+              </div>
+              <div style="font-size: 12px; color: #a5a5b8; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 10px;">
+                Scoped namespaces · Token auth · Cloud or self-hosted
+              </div>
+            </div>
+
+            <div class="hero-flow-arrow" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="3" y1="10" x2="16" y2="10"/><polyline points="11 5 16 10 11 15"/>
+              </svg>
+            </div>
+
+            <!-- Step 3: Every other subscription, app, and Desktop stays in sync -->
+            <div class="hero-out-stack">
+              <div class="hero-step-tag" style="margin-bottom: 2px;">3. Switch anytime, run together, or power your own app</div>
+              <div class="hero-out-item">
+                <div class="hero-out-top"><span>Gemini &amp; Codex</span><span class="hero-out-meta">Your other subscriptions</span></div>
+                <div class="hero-out-desc">Pick up instantly with the exact same rules, wake each other across machines, and finish tests without collisions.</div>
+              </div>
+              <div class="hero-out-item">
+                <div class="hero-out-top"><span>Your AI App (API &amp; SDK)</span><span class="hero-out-meta">Single or multi-agent</span></div>
+                <div class="hero-out-desc">Give your own product isolated customer memory and multi-agent coordination on any model provider.</div>
+              </div>
+              <div class="hero-out-item owner">
+                <div class="hero-out-top"><span>Memnos Desktop</span><span class="hero-out-meta">You (Owner)</span></div>
+                <div class="hero-out-desc">Manage live channels and handles across all your subscriptions, approve deploys, or step in anytime.</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="heroWithout" class="hero-pain-grid" style="display: none;">
+            <div class="hero-pain-card">
+              <span class="hero-pain-badge">Subscription lock-in</span>
+              <h4>Your memory dies when you switch</h4>
+              <p>Move from Claude Code to Gemini, Codex, DeepSeek, or a local model and every project decision stays trapped inside your old provider's chat history.</p>
+            </div>
+            <div class="hero-pain-card">
+              <span class="hero-pain-badge">Compaction &amp; stale files</span>
+              <h4>Old rules quietly break new work</h4>
+              <p>Markdown files grow until old and new instructions contradict each other. Long chats compact, silently dropping critical rules by turn 200.</p>
+            </div>
+            <div class="hero-pain-card">
+              <span class="hero-pain-badge">Zero coordination</span>
+              <h4>Multiple subscriptions act like strangers</h4>
+              <p>Your local and remote agents cannot talk, claim tasks, or wake each other up — and app builders end up rebuilding memory plumbing from scratch.</p>
             </div>
           </div>
         </div>
-      </div>
-    </div>
-  </div>
-</section>
 
-<!-- ── PILLARS (developer layer) ───────────────────────────────────── -->
-<section class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="grid md:grid-cols-2 lg:grid-cols-4 gap-6">
-      <div class="glass rounded-2xl p-6">
-        <h3 class="text-white font-semibold mb-2">Never lose a decision</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">memnos captures both sides — what you asked and what your AI concluded — deterministically, through hooks and the capture proxy, not the model&rsquo;s discretion. Decisions land in memory the moment they&rsquo;re made.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="flex items-center gap-2 mb-2">
-          <h3 class="text-white font-semibold">Every memory signed</h3>
+        <!-- 4 sharp buyer outcomes -->
+        <div class="proof-strip">
+          <div class="proof-item">
+            <strong>Keep your subscriptions</strong>
+            <span>Use Claude Code, Gemini, Codex, DeepSeek, or local LLMs. Switch providers anytime — your memory comes with you.</span>
+          </div>
+          <div class="proof-item">
+            <strong>Run multiple agents together</strong>
+            <span>Turn separate subscriptions into one coordinated team with live channels, task claims, and automatic wake-ups.</span>
+          </div>
+          <div class="proof-item">
+            <strong>API &amp; SDK for app builders</strong>
+            <span>Embed one central memory and multi-agent backend straight into your own apps and customer products.</span>
+          </div>
+          <div class="proof-item">
+            <strong>Scoped &amp; private by default</strong>
+            <span>Namespaces, token authentication, automatic credential shielding, and full ownership — Cloud or self-hosted.</span>
+          </div>
         </div>
-        <p class="text-sm text-gray-400 leading-relaxed">Server-stamped author attribution on every write — know which agent handle or engineer wrote each memory and when, backed by a full per-principal audit log.</p>
       </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="flex items-center gap-2 mb-2">
-          <h3 class="text-white font-semibold">Rules that can&rsquo;t be forgotten</h3>
-        </div>
-        <p class="text-sm text-gray-400 leading-relaxed">Pinned constraints ride along with every recall so critical rules never fall out of context, and <code class="text-purple-300 font-mono text-xs">/corpus/check</code> tests any diff against RFC-2119 rules deterministically — no LLM.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="flex items-center gap-2 mb-2">
-          <h3 class="text-white font-semibold">Zero-dep single binary</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">v0.2.8</span>
-        </div>
-        <p class="text-sm text-gray-400 leading-relaxed">Server, blue-green gateway, 55-tool MCP server, CLI, wake daemon, and native Desktop App ship as fast self-contained binaries with zero Python runtime dependencies.</p>
-      </div>
-    </div>
-  </div>
-</section>
+    </section>
 
-<section class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <h2 class="text-3xl font-bold text-white mb-4">The real cost of stateless AI teams</h2>
-      <p class="text-gray-400 max-w-xl mx-auto">Your team has 20 engineers and 20 AI assistants. Without shared memory, you have 40 silos — each starting from zero.</p>
-    </div>
-    <div class="grid md:grid-cols-3 gap-6 mb-12">
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-red-500/10 border border-red-500/20 rounded-xl flex items-center justify-center mb-4">
-          <svg class="w-5 h-5 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Agents forget between sessions</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Context window closes; architecture decisions, resolved incidents, learned patterns — gone. Every session restarts from zero.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-yellow-500/10 border border-yellow-500/20 rounded-xl flex items-center justify-center mb-4">
-          <svg class="w-5 h-5 text-yellow-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M18 18.72a9.094 9.094 0 003.741-.479 3 3 0 00-4.682-2.72m.94 3.198l.001.031c0 .225-.012.447-.037.666A11.944 11.944 0 0112 21c-2.17 0-4.207-.576-5.963-1.584A6.062 6.062 0 016 18.719m12 0a5.971 5.971 0 00-.941-3.197m0 0A5.995 5.995 0 0012 12.75a5.995 5.995 0 00-5.058 2.772m0 0a3 3 0 00-4.681 2.72 8.986 8.986 0 003.74.477m.94-3.197a5.971 5.971 0 00-.94 3.197"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">No shared context across agents</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Agent A doesn't know what Agent B discovered 10 minutes ago. Work is repeated, mistakes are repeated, and coordination is manual.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-orange-500/10 border border-orange-500/20 rounded-xl flex items-center justify-center mb-4">
-          <svg class="w-5 h-5 text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Decisions lost</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">A senior architect's 10am decision doesn't reach the developer asking the same question at 2pm. The same trade-offs get re-litigated daily.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-red-600/10 border border-red-600/20 rounded-xl flex items-center justify-center mb-4">
-          <svg class="w-5 h-5 text-red-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h3.75M9 15h3.75M9 18h3.75m3 .75H18a2.25 2.25 0 002.25-2.25V6.108c0-1.135-.845-2.098-1.976-2.192a48.424 48.424 0 00-1.123-.08m-5.801 0c-.065.21-.1.433-.1.664 0 .414.336.75.75.75h4.5a.75.75 0 00.75-.75 2.25 2.25 0 00-.1-.664m-5.8 0A2.251 2.251 0 0113.5 2.25H15c1.012 0 1.867.668 2.15 1.586m-5.8 0c-.376.023-.75.05-1.124.08C9.095 4.01 8.25 4.973 8.25 6.108V8.25m0 0H4.875c-.621 0-1.125.504-1.125 1.125v11.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125V9.375c0-.621-.504-1.125-1.125-1.125H8.25z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Zero policy enforcement</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">No audit trail. No way to know which agent made which call, which decision was automated, or why. Compliance is impossible to prove.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center mb-4">
-          <svg class="w-5 h-5 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Architecture violations slip through</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Agents generate code that violates your documented architecture. No one enforces the rules at code-generation time without re-prompting every session.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-blue-500/10 border border-blue-500/20 rounded-xl flex items-center justify-center mb-4">
-          <svg class="w-5 h-5 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19.128a9.38 9.38 0 002.625.372 9.337 9.337 0 004.121-.952 4.125 4.125 0 00-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 018.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0111.964-3.07M12 6.375a3.375 3.375 0 11-6.75 0 3.375 3.375 0 016.75 0zm8.25 2.25a2.625 2.625 0 11-5.25 0 2.625 2.625 0 015.25 0z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Knowledge leaves when engineers do</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Onboarding takes weeks because institutional knowledge lives in people's heads and scattered notes. New hires and their AI assistants start completely cold.</p>
-      </div>
-    </div>
-    <div class="flex flex-col items-center gap-4">
-      <svg class="w-6 h-6 text-gray-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
-      <div class="gradient-border">
-        <div class="gradient-border-inner px-10 py-4 flex items-center gap-3">
-          <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandDoc2)"/><path d="M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="mBrandDoc2" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse"><stop stop-color="#7C5CFF"/><stop offset="0.52" stop-color="#B832E5"/><stop offset="1" stop-color="#EC4899"/></linearGradient></defs></svg>
-          <span class="text-white font-semibold text-lg">memnos fixes all six.</span>
-        </div>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ── WHAT MEMNOS GIVES YOU ────────────────────────────────────────── -->
-<section id="why-memnos" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">What you get</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">Memory you can actually trust</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">Four things memnos ships together, in the free, open-source tier — no paywall between you and any of it.</p>
-    </div>
-    <div class="grid md:grid-cols-2 lg:grid-cols-4 gap-5 mb-10">
-      <div class="glass rounded-2xl p-6">
-        <h3 class="text-white font-semibold mb-2">Fully open engine</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Every line that touches your data is readable, auditable source — Apache-2.0, not a black box behind an API.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <h3 class="text-white font-semibold mb-2">Governed by default</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Token auth, namespace ACLs, a full audit log, a cost ledger, and an encrypted secret vault — shipped in the free tier, not a paid add-on.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <h3 class="text-white font-semibold mb-2">Your own PostgreSQL</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Runs on the database your org already operates, backs up, and has compliance sign-off on. No second store to secure.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <h3 class="text-white font-semibold mb-2">No LLM at query time</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Recall is deterministic — hybrid search plus a local rerank — not a model guessing what you meant.</p>
-      </div>
-    </div>
-    <div class="gradient-border">
-      <div class="gradient-border-inner px-8 py-6 rounded-2xl">
-        <p class="text-gray-300 text-sm leading-relaxed text-center">memnos is that combination: memory you can read, audit, govern, and run on infrastructure you already trust. Curious how it stacks up against Zep, Mem0, and others? <a href="compare.html" class="text-purple-400 hover:text-purple-300 underline underline-offset-2">See the full comparison &rarr;</a></p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ── AUDIENCES ────────────────────────────────────────────────────── -->
-<section id="who" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Who it's for</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">Not for everyone. Built for people shipping with AI agents.</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">memnos earns its place when more than one agent — or more than one developer — needs to share what&rsquo;s been learned. Three audiences feel that most:</p>
-    </div>
-    <div class="grid md:grid-cols-3 gap-5">
-      <div class="glass rounded-2xl p-6">
-        <div class="text-2xl mb-3">👩‍💻</div>
-        <h3 class="text-white font-semibold mb-2">AI engineering teams</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Your team runs Claude Code, Codex and Cursor. memnos is the one shared, governed memory underneath them: decisions, constraints and incidents every developer&rsquo;s agent reads and writes — attributed to who learned them. New hires get full context on day one; the team stops re-litigating settled questions.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="text-2xl mb-3">🤖</div>
-        <h3 class="text-white font-semibold mb-2">Agent builders</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Building on LangChain, LangGraph or your own stack? memnos is a real memory backend via the <code class="text-green-300">memnos-sdk</code>, MCP and REST — hybrid recall, bi-temporal facts, no LLM at query time. If your own agents need to hand work to each other, the same durable <code class="text-green-300">handoff</code> memory type and exact-enumeration endpoint Tommy uses are callable directly — build your own state machine on top. Vendor-neutral, runs anywhere.</p>
-      </div>
-      <div class="glass rounded-2xl p-6">
-        <div class="text-2xl mb-3">🏛️</div>
-        <h3 class="text-white font-semibold mb-2">Regulated enterprise</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Healthcare, finance, government. Self-host on the PostgreSQL you already operate, with token auth, namespace ACLs, a full audit log, server-stamped authorship and an encrypted secret vault. Your data never leaves your infrastructure.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ── FEATURES ─────────────────────────────────────────────────────── -->
-<section id="features" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Capabilities</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">Enterprise-grade memory for every layer of your stack</h2>
-    </div>
-    <div class="grid md:grid-cols-3 gap-5">
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Persistent Shared Memory</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Facts, decisions, preferences, incidents and constraints survive session boundaries and are shared across your whole team — so nothing important is ever lost or re-explained. Runs on infrastructure you already operate; no exotic database to babysit.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-cyan-500/10 border border-cyan-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-cyan-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Bi-Temporal Memory</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Every memory carries <code class="text-cyan-300 font-mono text-xs">valid_from</code> / <code class="text-cyan-300 font-mono text-xs">valid_until</code> timestamps on a single plain PostgreSQL database. Query history <code class="text-cyan-300 font-mono text-xs">as_of</code> any past date and catch stale local notes automatically with <code class="text-cyan-300 font-mono text-xs">reconcile_claim</code>.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-blue-500/10 border border-blue-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 14.25v2.25m3-4.5v4.5m3-6.75v6.75m3-9v9M6 20.25h12A2.25 2.25 0 0020.25 18V6A2.25 2.25 0 0018 3.75H6A2.25 2.25 0 003.75 6v12A2.25 2.25 0 006 20.25z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Living Knowledge Graph</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Not a static document store. The graph evolves in real-time as agents work — new edges, superseded decisions, cross-linked incidents — always reflecting your team's current understanding.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-orange-500/10 border border-orange-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Architecture Enforcement</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Ingest your architecture docs — memnos parses RFC-2119 rules (SHALL / SHOULD / MAY) into constraint facts. They surface in recall like any memory, and <code class="text-purple-300 font-mono text-xs">corpus_check</code> returns the rules relevant to any code snippet or diff — deterministic, no LLM.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-green-500/10 border border-green-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-green-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h3.75M9 15h3.75M9 18h3.75m3 .75H18a2.25 2.25 0 002.25-2.25V6.108c0-1.135-.845-2.098-1.976-2.192a48.424 48.424 0 00-1.123-.08m-5.801 0c-.065.21-.1.433-.1.664 0 .414.336.75.75.75h4.5a.75.75 0 00.75-.75 2.25 2.25 0 00-.1-.664m-5.8 0A2.251 2.251 0 0113.5 2.25H15c1.012 0 1.867.668 2.15 1.586m-5.8 0c-.376.023-.75.05-1.124.08C9.095 4.01 8.25 4.973 8.25 6.108V8.25m0 0H4.875c-.621 0-1.125.504-1.125 1.125v11.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125V9.375c0-.621-.504-1.125-1.125-1.125H8.25zM6.75 12h.008v.008H6.75V12zm0 3h.008v.008H6.75V15zm0 3h.008v.008H6.75V18z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Agent Memory Policies &amp; Audit Trail</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Every operation is token-authenticated, namespace-scoped, author-attributed from the authenticated token, and audit-logged — principal, operation, latency, result count, and episode provenance.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-blue-500/10 border border-blue-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/></svg>
-        </div>
-        <div class="flex items-center gap-2 mb-2 flex-wrap">
-          <h3 class="text-white font-semibold">Live Coordination Bus &amp; Work Leases</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">v0.2.8</span>
-        </div>
-        <p class="text-sm text-gray-400 leading-relaxed">Coordinate local and remote agents together via named <code class="text-purple-300 font-mono text-xs">@handles</code>, explicit <code class="text-purple-300 font-mono text-xs">#topic</code> channels, owner-only <code class="text-purple-300 font-mono text-xs">#general</code> broadcasts, direct <code class="text-purple-300 font-mono text-xs">@inbox</code> handoffs, and exclusive TTL work leases so concurrent sessions never collide.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9.75 3.104v5.714a2.25 2.25 0 01-.659 1.591L5 14.5M9.75 3.104c-.251.023-.501.05-.75.082m.75-.082a24.301 24.301 0 014.5 0m0 0v5.714c0 .597.237 1.17.659 1.591L19.8 15.3M14.25 3.104c.251.023.501.05.75.082M19.8 15.3l-1.57.393A9.065 9.065 0 0112 15a9.065 9.065 0 00-6.23-.693L5 14.5m14.8.8l1.402 1.402c1 1 .03 2.798-1.442 2.798H4.24c-1.47 0-2.441-1.798-1.442-2.798L4.2 15.3"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Multi-Model Support</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Claude Code, Codex, Cursor, GPT-5, Llama, Gemini, Mistral — any model that can make an HTTP call works with memnos. Swap your underlying LLM without touching your memory layer.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-red-500/10 border border-red-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 10-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 002.25-2.25v-6.75a2.25 2.25 0 00-2.25-2.25H6.75a2.25 2.25 0 00-2.25 2.25v6.75a2.25 2.25 0 002.25 2.25z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Namespace ACLs</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Fine-grained access control via API keys and namespaces. Give the backend team read/write to <code class="text-purple-300 font-mono text-xs">org:acme:backend</code>, the frontend team to <code class="text-purple-300 font-mono text-xs">org:acme:frontend</code>. Each agent gets exactly the permissions it needs.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-yellow-500/10 border border-yellow-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-yellow-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Secret Vault</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">AES-256-GCM encrypted vault for secrets and keys, stored alongside memories, with master-key rotation built in. Ingest redaction strips credential patterns before they ever land in memory.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-orange-500/10 border border-orange-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Constraint Checks</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Write an architecture rule once — or ingest a whole doc. Stored rules are searchable by every agent, and <code class="text-purple-300 font-mono text-xs">/corpus/check</code> returns the rules relevant to any snippet or diff — in CI, code review, or your editor.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-cyan-500/10 border border-cyan-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-cyan-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M12 18v-5.25m0 0a6.01 6.01 0 001.5-.189m-1.5.189a6.01 6.01 0 01-1.5-.189m3.75 7.478a12.06 12.06 0 01-4.5 0m3.75 2.383a14.406 14.406 0 01-3 0M14.25 18v-.192c0-.983.658-1.823 1.508-2.316a7.5 7.5 0 10-7.517 0c.85.493 1.509 1.333 1.509 2.316V18"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Deterministic Capture Proxy</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Point <code class="text-purple-300 font-mono text-xs">ANTHROPIC_BASE_URL</code> / <code class="text-purple-300 font-mono text-xs">OPENAI_BASE_URL</code> at <code class="text-purple-300 font-mono text-xs">memnos proxy</code> and every conversation is captured deterministically — not left to the model's discretion like MCP-only memory.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-green-500/10 border border-green-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-green-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 7.5h-.75A2.25 2.25 0 004.5 9.75v7.5a2.25 2.25 0 002.25 2.25h7.5a2.25 2.25 0 002.25-2.25v-7.5a2.25 2.25 0 00-2.25-2.25h-.75m-6 3.75l3 3m0 0l3-3m-3 3V1.5m6 9h.75a2.25 2.25 0 012.25 2.25v7.5a2.25 2.25 0 01-2.25 2.25h-7.5a2.25 2.25 0 01-2.25-2.25v-.75"/></svg>
-        </div>
-        <h3 class="text-white font-semibold mb-2">Portable Memory</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Copy or move whole namespaces with one command, and back up everything with standard PostgreSQL tooling (pg_dump). It’s your database — your memory travels with your infrastructure.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center mb-5 text-purple-300 font-bold">✦</div>
-        <div class="flex items-center gap-2 mb-2 flex-wrap">
-          <h3 class="text-white font-semibold">MEMNOS Desktop &amp; Ask MEMNOS</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">v0.2.8</span>
-        </div>
-        <p class="text-sm text-gray-400 leading-relaxed">Native OS workspace (<code class="text-purple-300 font-mono text-xs">memnos app</code>) for both local and remote LAN/VPN servers, with 1-click overnight briefings, conversational <code class="text-purple-300 font-mono text-xs">#channel</code>/<code class="text-purple-300 font-mono text-xs">@handle</code> control, live SSE activity streaming, and four breathable themes.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-cyan-500/10 border border-cyan-500/20 rounded-xl flex items-center justify-center mb-5 text-cyan-300 font-mono text-sm">@</div>
-        <div class="flex items-center gap-2 mb-2 flex-wrap">
-          <h3 class="text-white font-semibold">Interactive &amp; Headless Remote Wakeups</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new in 0.2.8</span>
-        </div>
-        <p class="text-sm text-gray-400 leading-relaxed"><code class="text-purple-300 font-mono text-xs">memnos wake-daemon</code> connects outbound over SSE with zero open ports — ringing idle Orca/tmux terminals on laptops and spawning non-TTY CLI agents on remote servers via <code class="text-purple-300 font-mono text-xs">--backend headless --allowed-root</code>.</p>
-      </div>
-
-      <div class="glass rounded-2xl p-6">
-        <div class="w-10 h-10 bg-emerald-500/10 border border-emerald-500/20 rounded-xl flex items-center justify-center mb-5 text-emerald-300 font-bold">⚡</div>
-        <div class="flex items-center gap-2 mb-2 flex-wrap">
-          <h3 class="text-white font-semibold">Token-Budgeted Delta Recall &amp; Optimizer</h3>
-          <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">new in 0.2.8</span>
-        </div>
-        <p class="text-sm text-gray-400 leading-relaxed">Compact 2-hour delta injection, wake <code class="text-purple-300 font-mono text-xs">pins_only</code> skip, and fresh-session <code class="text-purple-300 font-mono text-xs">handoff</code> checkpoints keep prompts lean without <code class="text-purple-300 font-mono text-xs">--resume</code>; <code class="text-purple-300 font-mono text-xs">memnos optimize</code> + verified <code class="text-purple-300 font-mono text-xs">pg_restore</code> backups keep storage clean.</p>
-      </div>
-
-    </div>
-  </div>
-</section>
-
-<!-- ── ONE ENGINE, THREE SYSTEMS ────────────────────────────────────── -->
-<section id="three-systems" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Consolidate your stack</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">One engine, three systems</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">The three pieces teams usually bolt together from separate products — shipped as one engine, on one governed PostgreSQL.</p>
-    </div>
-    <div class="grid md:grid-cols-3 gap-6 mb-8">
-      <div class="glass rounded-2xl p-7">
-        <div class="w-10 h-10 bg-blue-500/10 border border-blue-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold text-lg mb-2">Your RAG</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Document ingestion (<code class="text-purple-300 font-mono text-xs">/ingest/file</code>), hybrid retrieval — vector + BM25 fused with RRF — and a cross-encoder reranker on by default. No separate vector database to run.</p>
-      </div>
-      <div class="glass rounded-2xl p-7">
-        <div class="w-10 h-10 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 14.25v2.25m3-4.5v4.5m3-6.75v6.75m3-9v9M6 20.25h12A2.25 2.25 0 0020.25 18V6A2.25 2.25 0 0018 3.75H6A2.25 2.25 0 003.75 6v12A2.25 2.25 0 006 20.25z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold text-lg mb-2">Your knowledge graph</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Entities, edges, bi-temporal facts and consolidated dossiers — plus grounded recall: admin-linked knowledge namespaces consulted with every search. Lightweight by design: it is <span class="text-gray-300">not</span> a replacement for a dedicated graph-analytics platform.</p>
-      </div>
-      <div class="glass rounded-2xl p-7">
-        <div class="w-10 h-10 bg-green-500/10 border border-green-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-green-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 002.25-2.25V6.75a2.25 2.25 0 00-2.25-2.25H6.75A2.25 2.25 0 004.5 6.75v10.5a2.25 2.25 0 002.25 2.25z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold text-lg mb-2">Your agent memory</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Episodes, deterministic supersession, namespaces with ACLs, audit, pub/sub coordination — persistent memory for every agent and AI tool you already use, via MCP, REST and the SDK.</p>
-      </div>
-    </div>
-    <p class="text-sm text-gray-500 text-center max-w-2xl mx-auto">All three live in one PostgreSQL + pgvector you already run — one backup, one auth model, one audit trail.</p>
-  </div>
-</section>
-
-<!-- ── CAPTURE TIERS (honesty table) ───────────────────────────────── -->
-<section id="capture-tiers" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-10">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">No fine print</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">How memories actually get captured</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">Here&rsquo;s a truth most memory products won&rsquo;t put on their homepage: <span class="text-gray-200">the MCP protocol has no post-response event</span> — a memory server never sees the conversation, so capture via MCP tools is at the model&rsquo;s discretion. That&rsquo;s true for every vendor, including us. So memnos ships three explicit capture tiers and tells you which one you&rsquo;re getting:</p>
-    </div>
-    <div class="glass rounded-2xl overflow-hidden mb-4">
-      <div class="overflow-x-auto">
-        <table class="w-full compare-table">
-          <thead>
-            <tr>
-              <th class="text-left">Capture tier</th>
-              <th class="text-left" style="text-align:left;">Works with</th>
-              <th class="text-left" style="text-align:left;">Who decides what&rsquo;s saved</th>
-              <th class="text-left" style="text-align:left;">Guarantee</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><span class="text-white font-medium">Claude Code hooks</span></td>
-              <td style="text-align:left;">Claude Code</td>
-              <td style="text-align:left;">memnos — both speakers, every turn</td>
-              <td style="text-align:left;"><span class="check-green">&#10003;</span> Deterministic</td>
-            </tr>
-            <tr>
-              <td><span class="text-white font-medium">memnos proxy</span></td>
-              <td style="text-align:left;">Any client with a base-URL override (<code class="text-purple-300 font-mono text-xs">ANTHROPIC_BASE_URL</code> / <code class="text-purple-300 font-mono text-xs">OPENAI_BASE_URL</code>)</td>
-              <td style="text-align:left;">memnos — full conversation relayed</td>
-              <td style="text-align:left;"><span class="check-green">&#10003;</span> Deterministic</td>
-            </tr>
-            <tr>
-              <td><span class="text-white font-medium">MCP tools</span></td>
-              <td style="text-align:left;">Everything else — including Claude Desktop</td>
-              <td style="text-align:left;">The model</td>
-              <td style="text-align:left;"><span class="check-yellow">~</span> Best-effort</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-    <p class="text-xs text-gray-600 text-center max-w-2xl mx-auto">Claude Desktop allows no base-URL override and no hooks — it is tools-only for <em>every</em> memory vendor. If a memory product promises automatic capture there, ask how.</p>
-  </div>
-</section>
-
-<!-- ── USE CASES PREVIEW ─────────────────────────────────────────────── -->
-<section class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Use Cases</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">Built for real engineering team complexity</h2>
-    </div>
-    <div class="grid md:grid-cols-2 gap-6 mb-10">
-      <a href="use-cases.html" class="glass rounded-2xl p-7 group">
-        <div class="w-10 h-10 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M17.25 6.75L22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3l-4.5 16.5"/></svg>
-        </div>
-        <h3 class="text-white font-semibold text-lg mb-2">AI-Assisted Development Teams</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Product, engineering, QA, and DevOps all share one memory store. New hires get full institutional context on day one — not after weeks of onboarding.</p>
-        <span class="mt-4 inline-block text-xs text-purple-400 group-hover:text-purple-300 transition-colors">Learn more &rarr;</span>
-      </a>
-      <a href="use-cases.html#governance" class="glass rounded-2xl p-7 group">
-        <div class="w-10 h-10 bg-orange-500/10 border border-orange-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
-        </div>
-        <h3 class="text-white font-semibold text-lg mb-2">Architecture Governance at Scale</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Ingest your architecture docs, ADRs, and compliance requirements. Agents enforce rules automatically during code review and development — zero re-prompting.</p>
-        <span class="mt-4 inline-block text-xs text-purple-400 group-hover:text-purple-300 transition-colors">Learn more &rarr;</span>
-      </a>
-      <a href="use-cases.html#incidents" class="glass rounded-2xl p-7 group">
-        <div class="w-10 h-10 bg-red-500/10 border border-red-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M14.857 17.082a23.848 23.848 0 005.454-1.31A8.967 8.967 0 0118 9.75v-.7V9A6 6 0 006 9v.75a8.967 8.967 0 01-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 01-5.714 0m5.714 0a3 3 0 11-5.714 0"/></svg>
-        </div>
-        <h3 class="text-white font-semibold text-lg mb-2">Incident Intelligence</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">When PagerDuty fires, surface similar past incidents and resolutions instantly. Stop re-investigating the same failures at 2am.</p>
-        <span class="mt-4 inline-block text-xs text-purple-400 group-hover:text-purple-300 transition-colors">Learn more &rarr;</span>
-      </a>
-      <a href="use-cases.html#knowledge-base" class="glass rounded-2xl p-7 group">
-        <div class="w-10 h-10 bg-blue-500/10 border border-blue-500/20 rounded-xl flex items-center justify-center mb-5">
-          <svg class="w-5 h-5 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125"/></svg>
-        </div>
-        <h3 class="text-white font-semibold text-lg mb-2">Cross-Team Knowledge Base</h3>
-        <p class="text-sm text-gray-400 leading-relaxed">Replace static wikis with a living memory store that every agent and engineer contributes to and queries in real time. Documentation that updates itself.</p>
-        <span class="mt-4 inline-block text-xs text-purple-400 group-hover:text-purple-300 transition-colors">Learn more &rarr;</span>
-      </a>
-    </div>
-    <div class="text-center">
-      <a href="use-cases.html" class="text-sm text-purple-400 hover:text-purple-300 transition-colors font-medium">See all use cases &rarr;</a>
-    </div>
-  </div>
-</section>
-
-<!-- ── GOVERNANCE CTA ─────────────────────────────────────────────────── -->
-<section class="relative z-10 py-16 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="gradient-border">
-      <div class="gradient-border-inner p-10 md:p-14 rounded-2xl">
-        <div class="grid md:grid-cols-2 gap-12 items-center">
+    <!-- INTERACTIVE LAUNCH FILM (Subtle Gray) -->
+    <section id="explainer" class="band band-subtle">
+      <div class="wrap">
+        <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 14px; margin-bottom: 22px;">
           <div>
-            <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Policies</span>
-            <h2 class="text-3xl font-bold text-white mt-3 mb-4">Agent memory policies from day one</h2>
-            <p class="text-gray-400 leading-relaxed mb-8">The question isn't whether your AI agents will make consequential decisions. They already are. The question is whether you can audit them, govern them, and prove it to your organization.</p>
-            <div class="space-y-3 mb-8">
-              <div class="flex items-center gap-3">
-                <svg class="w-5 h-5 text-green-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
-                <span class="text-gray-300 text-sm">Complete audit trail — every operation logged with principal, namespace and outcome</span>
-              </div>
-              <div class="flex items-center gap-3">
-                <svg class="w-5 h-5 text-green-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
-                <span class="text-gray-300 text-sm">Namespace access control — each agent gets exactly the permissions it needs</span>
-              </div>
-              <div class="flex items-center gap-3">
-                <svg class="w-5 h-5 text-green-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
-                <span class="text-gray-300 text-sm">Architecture checks — stored rules checked against any diff from CI</span>
+            <span class="eyebrow-label">Interactive launch film</span>
+            <h2 class="t-h2">Keep your subscriptions. Own your memory.</h2>
+          </div>
+          <p class="t-body" style="max-width: 44ch;">
+            Press play for narrated audio and music, or click directly into the live Claude Code, Gemini, and Codex handoff and Memnos Desktop controls.
+          </p>
+        </div>
+
+        <div class="film-shell" id="filmShell">
+          <audio id="filmAudio" src="media/explainer-full.mp3?v=5" preload="auto"></audio>
+          <div class="film-stage">
+            <div class="film-start-overlay" id="filmStartOverlay" role="button" tabindex="0" aria-label="Play interactive Memnos launch film with music and narration">
+              <button type="button" class="film-big-play" aria-label="Play">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style="margin-left: 3px;">
+                  <polygon points="6,4 20,12 6,20"/>
+                </svg>
+              </button>
+              <div style="color: #ffffff; font-size: 19px; font-weight: 600; letter-spacing: -0.02em;">Watch: Use your subscriptions with one portable memory</div>
+              <div class="mono" style="color: #d6d6e4; font-size: 12px;">1:26 · Claude Code, Gemini, Codex, DeepSeek, local LLMs &amp; App SDK</div>
+            </div>
+
+            <!-- Act 1: Front-Loaded Promise (Subscriptions + Portable Memory + App SDK) -->
+            <div class="film-scene photo-scene active">
+              <img src="media/maya-evening.jpg" alt="Software engineer working across multiple AI subscriptions at a desk" class="film-photo-bg kenburns" />
+              <div class="film-photo-scrim"></div>
+              <div class="film-photo-content">
+                <div class="film-beats-stack">
+                  <div style="font-size: 20px; font-weight: 600; letter-spacing: -0.02em; color: #ffffff; margin-bottom: 4px;">Keep your subscriptions. Take your memory anywhere.</div>
+                  <div class="film-beat lit" id="mayaBeat1">
+                    <div class="film-beat-title"><span>Claude Code · Gemini · Codex · DeepSeek · Local</span><span class="mono" style="font-size:11px;color:#a78bfa;">1 central memory</span></div>
+                    <div class="film-beat-sub">Use the AI subscriptions and models you already pay for — never locked into one provider.</div>
+                  </div>
+                  <div class="film-beat" id="mayaBeat2">
+                    <div class="film-beat-title"><span>Switch subscriptions freely</span><span class="mono" style="font-size:11px;color:#34d399;">zero lock-in</span></div>
+                    <div class="film-beat-sub">Cancel or switch next month — your knowledge never dies with an old chat.</div>
+                  </div>
+                  <div class="film-beat" id="mayaBeat3">
+                    <div class="film-beat-title"><span>Multi-agent teams + API &amp; SDK</span><span class="mono" style="font-size:11px;color:#c4b5fd;">developers &amp; apps</span></div>
+                    <div class="film-beat-sub">Run multiple subscriptions together, or embed Memnos straight into your own AI apps.</div>
+                  </div>
+                </div>
               </div>
             </div>
-            <a href="governance.html" class="inline-flex items-center gap-2 text-sm text-purple-400 hover:text-purple-300 transition-colors font-medium">Learn about policies &rarr;</a>
-          </div>
-          <div class="code-block p-6">
-            <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-              <div class="w-3 h-3 rounded-full bg-red-500/60"></div>
-              <div class="w-3 h-3 rounded-full bg-yellow-500/60"></div>
-              <div class="w-3 h-3 rounded-full bg-green-500/60"></div>
-              <span class="ml-3 text-xs text-gray-600">audit_record.json</span>
+
+            <!-- Act 2: Living Memory (Interactive Comparison + Rule Retirement Animation) -->
+            <div class="film-scene light-scene">
+              <div class="film-seg-toggle" role="tablist" aria-label="Compare memory approaches">
+                <button type="button" class="film-seg-btn" data-mem-mode="without">Notes &amp; Compaction</button>
+                <button type="button" class="film-seg-btn active" data-mem-mode="with">With Memnos</button>
+              </div>
+
+              <div id="memModeWithout" style="display: none; grid-template-columns: 1fr 1fr; gap: 16px; width: 100%; max-width: 740px;">
+                <div style="background: #ffffff; border: 1px solid rgba(20,20,26,0.09); border-radius: 12px; padding: 16px 18px; font-family: var(--font-mono); font-size: 12px; line-height: 1.65; color: #555563;">
+                  <div style="font-weight: 600; color: #14141a; margin-bottom: 6px;">workspace.md (stale pileup)</div>
+                  <div style="background: rgba(239,68,68,0.1); color: #14141a; padding: 2px 6px; border-radius: 4px; margin-bottom: 4px;">Line 42: Retry webhooks every 5s</div>
+                  <div style="color: #767686;">... 340 lines of old notes ...</div>
+                  <div style="background: rgba(239,68,68,0.1); color: #14141a; padding: 2px 6px; border-radius: 4px; margin-top: 4px;">Line 389: Use 30s backoff, max 5</div>
+                </div>
+                <div style="background: #ffffff; border: 1px solid rgba(20,20,26,0.09); border-radius: 12px; padding: 16px 18px; font-size: 13px; color: #555563; display: flex; flex-direction: column; justify-content: space-between;">
+                  <div>
+                    <div style="font-weight: 600; color: #14141a; margin-bottom: 6px;">Chat compaction</div>
+                    <p style="font-size: 12.5px; line-height: 1.5;">Long sessions get summarized and silently drop key decisions.</p>
+                  </div>
+                  <div style="margin-top: 12px; padding: 10px 12px; background: #f6f6f9; border-radius: 8px; font-family: var(--font-mono); font-size: 11.5px; color: #14141a;">
+                    Result: Outdated rules resurface or vanish by turn 200.
+                  </div>
+                </div>
+              </div>
+
+              <div id="memModeWith" style="width: 100%; max-width: 700px; display: flex; flex-direction: column; gap: 11px;">
+                <div id="filmRuleOld" class="film-rule-old" style="background: #ffffff; border: 1px solid rgba(20,20,26,0.08); border-radius: 12px; padding: 13px 18px; display: flex; justify-content: space-between; font-size: 13px;">
+                  <span style="text-decoration: line-through;">Webhook retries wait 5 seconds (max 3)</span>
+                  <span class="mono" style="font-size: 11.5px; color: #767686;">retired automatically</span>
+                </div>
+                <div id="filmRuleNew" class="film-rule-new" style="background: #ffffff; border: 1.5px solid #6344e8; border-radius: 12px; padding: 15px 18px; display: flex; justify-content: space-between; align-items: center; font-size: 14px;">
+                  <span style="font-weight: 600; color: #14141a;">Webhook retries use 30-second backoff (max 5 attempts)</span>
+                  <span class="mono" style="font-size: 11.5px; color: #6344e8;">current rule</span>
+                </div>
+                <div style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-family: var(--font-mono); font-size: 12px; color: #555563; padding: 2px;">
+                  <span>Portable across Claude Code, Gemini, Codex, DeepSeek &amp; local LLMs</span>
+                  <span>Turn 500 as sharp as turn 1</span>
+                </div>
+              </div>
             </div>
-            <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-var">{</span>
-  <span class="token-str">"id"</span>: <span class="token-num">48121</span>,
-  <span class="token-str">"text"</span>: <span class="token-str">"Chose PostgreSQL + pgvector over Neo4j"</span>,
-  <span class="token-str">"kind"</span>: <span class="token-str">"proposition"</span>,
-  <span class="token-str">"valid_from"</span>: <span class="token-str">"2026-03-15T10:23:44Z"</span>,
-  <span class="token-str">"valid_to"</span>: <span class="token-kw">null</span>,
-  <span class="token-str">"provenance"</span>: { <span class="token-str">"episodes"</span>: [<span class="token-num">9143</span>, <span class="token-num">9150</span>] },
-  <span class="token-str">"audit"</span>: { <span class="token-str">"principal"</span>: <span class="token-str">"arch-agent"</span>, <span class="token-str">"op"</span>: <span class="token-str">"/remember"</span> },
-  <span class="token-str">"namespace"</span>: <span class="token-str">"org:acme:architecture"</span>
-<span class="token-var">}</span></code></pre>
+
+            <!-- Act 3: Shared Brain — Live Animated Coordination across Subscriptions -->
+            <div class="film-scene dark-scene">
+              <div style="width: 100%; max-width: 920px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; flex-wrap: wrap; gap: 10px;">
+                <span class="mono" style="font-size: 12px; color: #a5a5b8;">Click any subscription agent to inspect — or trigger a live handoff beam</span>
+                <button type="button" class="film-mini-btn primary" id="replayHandoffBtn">Trigger live handoff</button>
+              </div>
+
+              <div class="film-signal-rail" aria-hidden="true">
+                <div class="film-signal-line">
+                  <div class="film-signal-fill" id="filmSignalFill"></div>
+                </div>
+                <div class="film-signal-pulse" id="filmSignalPulse"></div>
+              </div>
+
+              <div class="film-agents-grid">
+                <button type="button" class="film-agent-card selected" id="agentCardClaude" data-agent-inspect="claude">
+                  <div class="mono" style="font-size: 11.5px; color: #a78bfa; margin-bottom: 5px;">1. Claude Code · laptop</div>
+                  <div style="font-size: 14px; font-weight: 600; margin-bottom: 5px;">@claude-code</div>
+                  <div style="font-size: 12.8px; color: #d6d6e4; line-height: 1.44; margin-bottom: 9px;">Locks the API change and posts to <span class="mono" style="color:#a78bfa;">#payments-sync</span>.</div>
+                  <div class="mono" id="statusClaude" style="font-size: 11px; color: #34d399;">posted to channel</div>
+                </button>
+
+                <button type="button" class="film-agent-card" id="agentCardAgy" data-agent-inspect="gemini">
+                  <div class="mono" style="font-size: 11.5px; color: #a78bfa; margin-bottom: 5px;">2. Gemini · workspace</div>
+                  <div style="font-size: 14px; font-weight: 600; margin-bottom: 5px;">@gemini</div>
+                  <div style="font-size: 12.8px; color: #d6d6e4; line-height: 1.44; margin-bottom: 9px;">Sees the update instantly, ships the client fix, and saves team memory.</div>
+                  <div class="mono" id="statusAgy" style="font-size: 11px; color: #a5a5b8;">waiting for #payments-sync</div>
+                </button>
+
+                <button type="button" class="film-agent-card" id="agentCardCodex" data-agent-inspect="codex">
+                  <div class="mono" style="font-size: 11.5px; color: #34d399; margin-bottom: 5px;">3. Codex · remote server</div>
+                  <div style="font-size: 14px; font-weight: 600; margin-bottom: 5px;">@codex-ci</div>
+                  <div style="font-size: 12.8px; color: #d6d6e4; line-height: 1.44;">Wakes automatically, claims tests so no two agents collide, alerts team.</div>
+                  <div class="film-test-bar"><div class="film-test-fill" id="filmTestFill"></div></div>
+                  <div class="mono" id="statusCodex" style="font-size: 11px; color: #a5a5b8; margin-top: 6px;">idle · waiting for wake-up</div>
+                </button>
+              </div>
+
+              <div class="film-inspector">
+                <div>
+                  <div id="inspectorTitle" class="mono" style="font-size: 12px; color: #ffffff; font-weight: 600; margin-bottom: 3px;">@claude-code (Claude Code · laptop)</div>
+                  <div id="inspectorDetail" class="mono" style="font-size: 11.5px; color: #a5a5b8;"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Act 4: Command & Control — Interactive Memnos Desktop + Scoped Namespace + SDK -->
+            <div class="film-scene photo-scene" style="background: #12121a;">
+              <div class="film-desk-split">
+                <div class="film-desk-portrait">
+                  <img src="media/maya-morning.jpg" alt="Engineer reviewing Memnos Desktop in bright morning sunlight" />
+                </div>
+                <div class="film-desk-panel">
+                  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                    <div>
+                      <div style="font-size: 13.5px; font-weight: 600; color: #ffffff;">Memnos Desktop · Try it live</div>
+                      <div class="mono" style="font-size: 11px; color: #34d399;">Namespace: team:payments · Token verified · API &amp; SDK ready</div>
+                    </div>
+                    <div class="film-desk-tabs" role="tablist" aria-label="Memnos Desktop management tabs">
+                      <button type="button" class="film-desk-tab active" data-desk-tab="channels">Channels</button>
+                      <button type="button" class="film-desk-tab" data-desk-tab="handles">Handles</button>
+                      <button type="button" class="film-desk-tab" data-desk-tab="owner">Owner &amp; Brief</button>
+                    </div>
+                  </div>
+                  <div id="filmDeskToast" class="film-desk-toast"></div>
+                  <div id="filmDeskBody"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Act 5: Iconic Finale -->
+            <div class="film-scene photo-scene">
+              <img src="media/maya-team.jpg" alt="Engineers collaborating calmly in a sunlit studio" class="film-photo-bg kenburns" />
+              <div class="film-photo-scrim-bottom"></div>
+              <div style="position: relative; z-index: 2; width: 100%; padding: 32px 40px 92px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 14px;">
+                <div style="display: inline-flex; align-items: center; gap: 11px;">
+                  <img src="media/memnos-logo.svg" alt="" width="38" height="38" class="film-logo-halo" style="border-radius: 10px;" aria-hidden="true" />
+                  <span style="font-size: 27px; font-weight: 600; letter-spacing: -0.025em; color: #ffffff;">memnos</span>
+                </div>
+                <div style="font-size: clamp(22px, 2.8vw, 32px); font-weight: 600; letter-spacing: -0.025em; color: #ffffff;">Own your memory. Switch models anytime.</div>
+                <div class="btn-row" style="justify-content: center;">
+                  <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
+                  <a href="https://github.com/thameema/memnos#readme" class="btn-secondary" style="color: #ffffff; border-color: rgba(255,255,255,0.4);">API &amp; SDK Docs</a>
+                </div>
+              </div>
+            </div>
+
+            <div class="film-caption-bar">
+              <div class="film-caption" id="filmCaption">
+                Keep the AI subscriptions you already use — Claude Code, Gemini, Codex, DeepSeek, or local models — and connect them to one central memory.
+              </div>
+            </div>
+          </div>
+
+          <div class="film-controls">
+            <div class="film-progress-track" id="filmTrack" aria-label="Seek explainer timeline">
+              <div class="film-progress-fill" id="filmFill"></div>
+            </div>
+            <div class="film-bar-row">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <button type="button" class="film-play-btn" id="filmPlayBtn">Play with audio</button>
+                <span class="film-eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                <button type="button" class="film-mute-btn" id="filmMuteBtn">Sound: On</button>
+              </div>
+              <div class="film-chapters" role="tablist" aria-label="Explainer chapters">
+                <button type="button" class="film-ch-btn active">1. Keep Subscriptions</button>
+                <button type="button" class="film-ch-btn">2. Living Memory</button>
+                <button type="button" class="film-ch-btn">3. Live Team</button>
+                <button type="button" class="film-ch-btn">4. Desktop &amp; SDK</button>
+                <button type="button" class="film-ch-btn">5. Get Started</button>
+              </div>
+              <span class="film-time" id="filmTime">0:00 / 1:26</span>
+            </div>
           </div>
         </div>
       </div>
-    </div>
-  </div>
-</section>
+    </section>
 
-<!-- ── SDK ───────────────────────────────────────────────────────────── -->
-<section id="sdk" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Install &amp; integrate &middot; v0.2.8</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">One command — or let your agent install it for you.</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">Install native single binaries (<code class="text-green-300">memnos</code> + <code class="text-green-300">memnos-desktop</code>) via <code class="text-green-300">install.sh</code>, <code class="text-green-300">install.ps1</code>, or zero-dependency PyPI platform wheels (<code class="text-green-300">uv tool install memnos</code>) — or point any coding agent at <a href="start.md" class="text-purple-300 hover:text-white underline underline-offset-2 font-mono text-xs">https://memnos.net/start.md</a>.</p>
-    </div>
-
-    <!-- Install pills -->
-    <div class="flex flex-wrap justify-center gap-3 mb-12">
-      <div class="code-block px-4 py-2 text-xs flex items-center gap-2 border-purple-500/40">
-        <span class="text-purple-400 font-semibold">Agent:</span>
-        <span class="text-green-300">Read https://memnos.net/start.md and set me up on memnos</span>
-      </div>
-      <div class="code-block px-4 py-2 text-xs flex items-center gap-2">
-        <span class="text-gray-500">$</span>
-        <span class="text-green-300">curl -fsSL https://raw.githubusercontent.com/thameema/memnos/master/install.sh | sh</span>
-        <span class="text-gray-600 ml-1 text-xs">macOS/Linux</span>
-      </div>
-      <div class="code-block px-4 py-2 text-xs flex items-center gap-2">
-        <span class="text-gray-500">PS&gt;</span>
-        <span class="text-green-300">irm https://raw.githubusercontent.com/thameema/memnos/master/install.ps1 | iex</span>
-        <span class="text-gray-600 ml-1 text-xs">Windows</span>
-      </div>
-      <div class="code-block px-4 py-2 text-xs flex items-center gap-2">
-        <span class="text-gray-500">$</span>
-        <span class="text-green-300">memnos setup &amp;&amp; memnos start &amp;&amp; memnos app</span>
-        <span class="text-gray-600 ml-1 text-xs">&rarr; :8900 + Desktop</span>
-      </div>
-    </div>
-
-    <!-- Tabs + code -->
-    <div class="max-w-4xl mx-auto">
-      <!-- Tab buttons -->
-      <div class="flex flex-wrap gap-1 mb-0 border-b border-gray-800">
-        <button onclick="showTab('tab-basic')" id="btn-tab-basic"
-          class="sdk-tab px-5 py-3 text-sm font-medium text-gray-300 border-b-2 border-purple-500 transition-colors">
-          Basic memory
-        </button>
-        <button onclick="showTab('tab-mesh')" id="btn-tab-mesh"
-          class="sdk-tab px-5 py-3 text-sm font-medium text-gray-500 border-b-2 border-transparent hover:text-gray-300 transition-colors">
-          Coordination bus
-        </button>
-        <button onclick="showTab('tab-remote')" id="btn-tab-remote"
-          class="sdk-tab px-5 py-3 text-sm font-medium text-gray-500 border-b-2 border-transparent hover:text-gray-300 transition-colors">
-          Remote &amp; headless
-        </button>
-        <button onclick="showTab('tab-langchain')" id="btn-tab-langchain"
-          class="sdk-tab px-5 py-3 text-sm font-medium text-gray-500 border-b-2 border-transparent hover:text-gray-300 transition-colors">
-          LangChain
-        </button>
-        <button onclick="showTab('tab-llamaindex')" id="btn-tab-llamaindex"
-          class="sdk-tab px-5 py-3 text-sm font-medium text-gray-500 border-b-2 border-transparent hover:text-gray-300 transition-colors">
-          LlamaIndex
-        </button>
-        <button onclick="showTab('tab-corpus')" id="btn-tab-corpus"
-          class="sdk-tab px-5 py-3 text-sm font-medium text-gray-500 border-b-2 border-transparent hover:text-gray-300 transition-colors">
-          Architecture enforcement
-        </button>
-      </div>
-
-      <!-- Tab panels -->
-      <div id="tab-basic" class="sdk-panel code-block p-6 rounded-tl-none">
-        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-          <div class="w-2.5 h-2.5 rounded-full bg-red-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-yellow-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-green-500/60"></div>
-          <span class="ml-2 text-xs text-gray-600">remember + recall (REST / CLI)</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># REST — works from any language (Bearer token, namespace-scoped)</span>
-curl -X POST http://127.0.0.1:8900/remember \
-  -H <span class="token-str">"Authorization: Bearer $MEMNOS_TOKEN"</span> -H <span class="token-str">"Content-Type: application/json"</span> \
-  -d <span class="token-str">'{"namespace":"org:acme:security","text":"JWT tokens must expire after 15 minutes in production"}'</span>
-
-curl -X POST http://127.0.0.1:8900/recall \
-  -H <span class="token-str">"Authorization: Bearer $MEMNOS_TOKEN"</span> -H <span class="token-str">"Content-Type: application/json"</span> \
-  -d <span class="token-str">'{"namespace":"org:acme:security","query":"token expiry policy"}'</span>
-
-<span class="token-cmt"># …or the native CLI + Desktop Workspace</span>
-memnos remember <span class="token-str">"JWT tokens expire after 15 min in prod"</span> --namespace org:acme:security
-memnos recall   <span class="token-str">"token expiry policy"</span> --namespace org:acme:security
-memnos doctor   <span class="token-cmt"># audit server/CLI sync, pgvector HNSW indexes, vault &amp; verified backups</span></code></pre>
-      </div>
-
-      <div id="tab-mesh" class="sdk-panel hidden code-block p-6 rounded-tl-none">
-        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-          <div class="w-2.5 h-2.5 rounded-full bg-red-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-yellow-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-green-500/60"></div>
-          <span class="ml-2 text-xs text-gray-600">coordination_bus.sh — @handles, #channels, leases &amp; outbound SSE wakeups</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># Sessions start handle-only; subscribe explicitly to the #channels you want</span>
-memnos session register claude-api --harness claude-code --namespace proj:payments-sync
-memnos channel subscribe "#payments-sync" --session claude-api --namespace proj:payments-sync
-
-<span class="token-cmt"># Acquire an exclusive work lease before editing shared migrations</span>
-memnos lease acquire "db-migrations" --owner claude-api --ttl 600 --namespace proj:payments-sync
-
-<span class="token-cmt"># Publish updates or send a direct @inbox handoff to a peer in another harness/machine</span>
-memnos channel pub "#payments-sync" <span class="token-str">"@devbox-qa Composite idempotency schema merged (PR #184)"</span> --session claude-api
-memnos inbox send devbox-qa <span class="token-str">"Run 500-event webhook replay suite on scratch DB"</span> --session claude-api
-
-<span class="token-cmt"># Start wake-daemon to receive real-time outbound SSE push wakes (Orca or tmux)</span>
-memnos wake-daemon --backend auto</code></pre>
-      </div>
-
-      <div id="tab-remote" class="sdk-panel hidden code-block p-6 rounded-tl-none">
-        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-          <div class="w-2.5 h-2.5 rounded-full bg-red-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-yellow-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-green-500/60"></div>
-          <span class="ml-2 text-xs text-gray-600">remote_headless.sh — laptop + remote server agents over Tailscale / LAN (zero inbound ports)</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># 1) Remote central server (bind to private Tailscale/LAN interface)</span>
-MEMNOS_BIND=100.64.0.2 memnos start
-
-<span class="token-cmt"># 2) Remote headless Linux server or container (non-TTY CLI worker with strict workspace root)</span>
-MEMNOS_URL=http://100.64.0.2:8900 MEMNOS_TOKEN=$WORKER_TOKEN \
-  memnos wake-daemon --backend headless --allowed-root /srv/repos --harness claude-code
-
-<span class="token-cmt"># 3) Laptop interactive daemon (rings Orca/tmux panes over outbound SSE)</span>
-MEMNOS_URL=http://100.64.0.2:8900 MEMNOS_TOKEN=$LAPTOP_TOKEN \
-  memnos wake-daemon --backend orca
-
-<span class="token-cmt"># Keep storage lean across machines with safe deterministic compaction</span>
-memnos optimize --dry-run &amp;&amp; memnos optimize --execute</code></pre>
-      </div>
-
-      <div id="tab-langchain" class="sdk-panel hidden code-block p-6 rounded-tl-none">
-        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-          <div class="w-2.5 h-2.5 rounded-full bg-red-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-yellow-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-green-500/60"></div>
-          <span class="ml-2 text-xs text-gray-600">retriever.py — LangChain / LangGraph adapters</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># uv pip install 'memnos-sdk[langchain]'</span>
-<span class="token-kw">from</span> <span class="token-var">memnos_sdk</span> <span class="token-kw">import</span> <span class="token-fn">MemnosClient</span>
-<span class="token-kw">from</span> <span class="token-var">memnos_sdk.integrations.langchain</span> <span class="token-kw">import</span> <span class="token-fn">MemnosRetriever</span>
-
-<span class="token-var">client</span> <span class="token-kw">=</span> <span class="token-fn">MemnosClient</span>(base_url<span class="token-kw">=</span><span class="token-str">"http://127.0.0.1:8900"</span>, token<span class="token-kw">=</span><span class="token-str">"..."</span>)
-
-<span class="token-cmt"># Drop-in LangChain retriever over your team's memory</span>
-<span class="token-var">retriever</span> <span class="token-kw">=</span> <span class="token-fn">MemnosRetriever</span>(client<span class="token-kw">=</span><span class="token-var">client</span>, namespace<span class="token-kw">=</span><span class="token-str">"org:acme:agents"</span>)
-<span class="token-var">docs</span> <span class="token-kw">=</span> <span class="token-var">retriever</span>.<span class="token-fn">invoke</span>(<span class="token-str">"What database did we pick for the user service?"</span>)
-
-<span class="token-cmt"># Or a LangGraph BaseStore backed by memnos</span>
-<span class="token-kw">from</span> <span class="token-var">memnos_sdk.integrations.langgraph</span> <span class="token-kw">import</span> <span class="token-fn">MemnosStore</span>
-<span class="token-var">store</span> <span class="token-kw">=</span> <span class="token-fn">MemnosStore</span>(client<span class="token-kw">=</span><span class="token-var">client</span>, namespace<span class="token-kw">=</span><span class="token-str">"org:acme:agents"</span>)</code></pre>
-      </div>
-
-      <div id="tab-llamaindex" class="sdk-panel hidden code-block p-6 rounded-tl-none">
-        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-          <div class="w-2.5 h-2.5 rounded-full bg-red-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-yellow-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-green-500/60"></div>
-          <span class="ml-2 text-xs text-gray-600">rag_pipeline.py — LlamaIndex retriever</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># uv pip install 'memnos-sdk[llamaindex]'</span>
-<span class="token-kw">from</span> <span class="token-var">memnos_sdk</span> <span class="token-kw">import</span> <span class="token-fn">MemnosClient</span>
-<span class="token-kw">from</span> <span class="token-var">memnos_sdk.integrations.llamaindex</span> <span class="token-kw">import</span> <span class="token-fn">MemnosRetriever</span>
-
-<span class="token-var">client</span> <span class="token-kw">=</span> <span class="token-fn">MemnosClient</span>(base_url<span class="token-kw">=</span><span class="token-str">"http://127.0.0.1:8900"</span>, token<span class="token-kw">=</span><span class="token-str">"..."</span>)
-<span class="token-var">retriever</span> <span class="token-kw">=</span> <span class="token-fn">MemnosRetriever</span>(client<span class="token-kw">=</span><span class="token-var">client</span>, namespace<span class="token-kw">=</span><span class="token-str">"org:acme:engineering"</span>)
-
-<span class="token-cmt"># memnos memories as LlamaIndex nodes, ranked by hybrid recall</span>
-<span class="token-var">nodes</span> <span class="token-kw">=</span> <span class="token-var">retriever</span>.<span class="token-fn">retrieve</span>(<span class="token-str">"database and infrastructure decisions"</span>)
-<span class="token-kw">for</span> <span class="token-var">n</span> <span class="token-kw">in</span> <span class="token-var">nodes</span>:
-    <span class="token-fn">print</span>(<span class="token-var">n</span>.<span class="token-var">score</span>, <span class="token-var">n</span>.<span class="token-var">text</span>)</code></pre>
-      </div>
-
-      <div id="tab-corpus" class="sdk-panel hidden code-block p-6 rounded-tl-none">
-        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-          <div class="w-2.5 h-2.5 rounded-full bg-red-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-yellow-500/60"></div>
-          <div class="w-2.5 h-2.5 rounded-full bg-green-500/60"></div>
-          <span class="ml-2 text-xs text-gray-600">ci_gate.sh — architecture checks in CI</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># Ingest an architecture doc — RFC-2119 rules become constraint facts</span>
-curl -X POST http://127.0.0.1:8900/corpus/ingest \
-  -H <span class="token-str">"Authorization: Bearer $MEMNOS_TOKEN"</span> -H <span class="token-str">"Content-Type: application/json"</span> \
-  -d <span class="token-str">'{"namespace":"org:acme:arch","name":"arch-docs.md","text":"...ADR text..."}'</span>
-
-<span class="token-cmt"># In CI: check a PR diff against the stored rules (deterministic, no LLM)</span>
-curl -X POST http://127.0.0.1:8900/corpus/check \
-  -H <span class="token-str">"Authorization: Bearer $MEMNOS_TOKEN"</span> -H <span class="token-str">"Content-Type: application/json"</span> \
-  -d <span class="token-str">'{"namespace":"org:acme:arch","snippet":"&lt;PR diff&gt;"}'</span>
-<span class="token-cmt"># → the SHALL / SHOULD / MAY rules most relevant to this diff, ranked —</span>
-<span class="token-cmt">#   annotate the PR, or fail the build on your own policy</span></code></pre>
-      </div>
-    </div>
-
-    <!-- Framework badges -->
-    <div class="flex flex-wrap justify-center gap-4 mt-12">
-      <div class="glass rounded-lg px-4 py-2 flex items-center gap-2 text-sm text-gray-300">
-        <span class="text-purple-400">&#x2713;</span> Claude Code (MCP)
-      </div>
-      <div class="glass rounded-lg px-4 py-2 flex items-center gap-2 text-sm text-gray-300">
-        <span class="text-purple-400">&#x2713;</span> LangChain
-      </div>
-      <div class="glass rounded-lg px-4 py-2 flex items-center gap-2 text-sm text-gray-300">
-        <span class="text-purple-400">&#x2713;</span> LlamaIndex
-      </div>
-      <div class="glass rounded-lg px-4 py-2 flex items-center gap-2 text-sm text-gray-300">
-        <span class="text-purple-400">&#x2713;</span> REST API (any language)
-      </div>
-      <div class="glass rounded-lg px-4 py-2 flex items-center gap-2 text-sm text-gray-300">
-        <span class="text-purple-400">&#x2713;</span> Cursor / Windsurf
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ── HOW IT WORKS ─────────────────────────────────────────────────── -->
-<section id="how-it-works" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Integration</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">How it works</h2>
-      <p class="text-gray-400 max-w-md mx-auto">Five lines is all it takes to give your agent permanent, governed, shared memory.</p>
-    </div>
-    <div class="grid md:grid-cols-2 gap-16 items-start">
-      <div class="space-y-10">
-        <div class="flex gap-5">
-          <div class="flex flex-col items-center">
-            <div class="w-9 h-9 rounded-full bg-purple-500/20 border border-purple-500/40 flex items-center justify-center text-purple-300 font-bold text-sm flex-shrink-0">1</div>
-            <div class="w-px flex-1 mt-3 step-line min-h-[40px]"></div>
-          </div>
-          <div class="pb-8">
-            <h3 class="text-white font-semibold mb-2">Connect your agents</h3>
-            <p class="text-sm text-gray-400 leading-relaxed">Drop the MCP server into Claude Code, Cursor, or any MCP-compatible host. Or use the REST SDK from any language. Self-host with one <code>uv tool install</code> — your Postgres, your data.</p>
-          </div>
-        </div>
-        <div class="flex gap-5">
-          <div class="flex flex-col items-center">
-            <div class="w-9 h-9 rounded-full bg-blue-500/20 border border-blue-500/40 flex items-center justify-center text-blue-300 font-bold text-sm flex-shrink-0">2</div>
-            <div class="w-px flex-1 mt-3 step-line min-h-[40px]"></div>
-          </div>
-          <div class="pb-8">
-            <h3 class="text-white font-semibold mb-2">Recall — ranked, governed memory</h3>
-            <p class="text-sm text-gray-400 leading-relaxed">Agents recall and write as they work. Hybrid search (vector + BM25 + RRF) with a cross-encoder reranker returns the most relevant facts and episodes — including any stored constraint facts that match.</p>
-          </div>
-        </div>
-        <div class="flex gap-5">
-          <div class="flex flex-col items-center">
-            <div class="w-9 h-9 rounded-full bg-orange-500/20 border border-orange-500/40 flex items-center justify-center text-orange-300 font-bold text-sm flex-shrink-0">3</div>
-            <div class="w-px flex-1 mt-3 step-line min-h-[40px]"></div>
-          </div>
-          <div class="pb-8">
-            <h3 class="text-white font-semibold mb-2">Enforce in CI</h3>
-            <p class="text-sm text-gray-400 leading-relaxed">Call /corpus/check with every PR diff. It returns the stored SHALL / SHOULD / MAY rules relevant to the change — annotate the PR, or fail the build on your own policy.</p>
-          </div>
-        </div>
-        <div class="flex gap-5">
-          <div class="flex flex-col items-center">
-            <div class="w-9 h-9 rounded-full bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-cyan-300 font-bold text-sm flex-shrink-0">4</div>
-          </div>
+    <!-- CHAPTER 1: INTERACTIVE MEMORY SCENARIO SHOWCASE -->
+    <section id="memory" class="band band-dark">
+      <div class="wrap">
+        <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 14px; margin-bottom: 24px;">
           <div>
-            <h3 class="text-white font-semibold mb-2">Write with full provenance</h3>
-            <p class="text-sm text-gray-400 leading-relaxed">Every call is token-authenticated, server-stamped with its author, and audit-logged; every consolidated fact keeps provenance links to its source episodes.</p>
+            <span class="eyebrow-label">Memory</span>
+            <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 8px;">See what happens at turn 500.</h2>
+            <p class="t-lead">
+              Click any everyday moment below to compare what a normal AI session does against an agent backed by Memnos.
+            </p>
           </div>
+          <a href="https://github.com/thameema/memnos#readme" class="text-link">Technical docs on GitHub</a>
         </div>
-      </div>
 
-      <div class="code-block p-6">
-        <div class="flex items-center gap-2 mb-5 pb-4 border-b border-gray-800">
-          <div class="w-3 h-3 rounded-full bg-red-500/60"></div>
-          <div class="w-3 h-3 rounded-full bg-yellow-500/60"></div>
-          <div class="w-3 h-3 rounded-full bg-green-500/60"></div>
-          <span class="ml-3 text-xs text-gray-600">client.py</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-kw">from</span> <span class="token-var">memnos_sdk</span> <span class="token-kw">import</span> <span class="token-fn">MemnosClient</span>
-
-<span class="token-kw">with</span> <span class="token-fn">MemnosClient</span>(
-    base_url<span class="token-kw">=</span><span class="token-str">"https://memnos.acme.com"</span>,
-    token<span class="token-kw">=</span><span class="token-str">"..."</span>,
-) <span class="token-kw">as</span> <span class="token-var">client</span>:
-
-    <span class="token-cmt"># Hybrid recall — facts + episodes, reranked</span>
-    <span class="token-var">out</span> <span class="token-kw">=</span> <span class="token-var">client</span>.<span class="token-fn">recall</span>(
-        <span class="token-str">"how do we handle patient data encryption"</span>,
-        namespace<span class="token-kw">=</span><span class="token-str">"org:acme:engineering"</span>,
-    )
-
-    <span class="token-cmt"># One prompt-ready context string</span>
-    <span class="token-var">ctx</span> <span class="token-kw">=</span> <span class="token-var">client</span>.<span class="token-fn">context</span>(<span class="token-str">"auth service decisions"</span>)
-
-    <span class="token-cmt"># Write — authed, namespaced, audit-logged</span>
-    <span class="token-var">client</span>.<span class="token-fn">remember</span>(
-        <span class="token-str">"Selected PostgreSQL + pgvector — single engine"</span>,
-        namespace<span class="token-kw">=</span><span class="token-str">"org:acme:architecture"</span>,
-    )</code></pre>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ── MULTI-AGENT COORDINATION ENGINE & MESSAGING BUS ──────────────── -->
-<section id="coordination" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-12">
-      <div class="inline-flex items-center gap-2 mb-3">
-        <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Live Coordination Engine &amp; Messaging Bus</span>
-        <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">v0.2.8</span>
-      </div>
-      <h2 class="text-3xl font-bold text-white mb-4">Coordinate local and remote agents together</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">memnos isn&rsquo;t only passive storage &mdash; it is a real-time, server-signed messaging bus uniting laptop terminals and remote headless agents over PostgreSQL and outbound SSE. Every message, lease, and handoff is attributed to the authenticated principal with zero inbound firewall ports.</p>
-    </div>
-
-    <!-- 4-card coordination architecture strip -->
-    <div class="grid md:grid-cols-4 gap-4 mb-8">
-      <div class="glass rounded-xl p-5">
-        <div class="text-xs font-mono text-purple-300 mb-2">#channels &amp; @handles</div>
-        <p class="text-xs text-gray-400 leading-relaxed">Sessions start clean and handle-only, subscribe explicitly to topic channels, and keep <code class="text-purple-300 font-mono">#general</code> broadcasts restricted strictly to owner/admin tokens.</p>
-      </div>
-      <div class="glass rounded-xl p-5">
-        <div class="text-xs font-mono text-cyan-300 mb-2">Outbound SSE Push</div>
-        <p class="text-xs text-gray-400 leading-relaxed"><code class="text-cyan-300 font-mono">/wake/stream</code> (with <code class="text-cyan-300 font-mono">/wake/poll</code> fallback) wakes target agents across Tailscale, VPN, or NAT in under a second with zero polling loops.</p>
-      </div>
-      <div class="glass rounded-xl p-5">
-        <div class="text-xs font-mono text-emerald-300 mb-2">Interactive + Headless</div>
-        <p class="text-xs text-gray-400 leading-relaxed">Ring Orca or tmux terminals on your laptop alongside non-TTY <code class="text-emerald-300 font-mono">--backend headless</code> CLI workers on remote servers with <code class="text-emerald-300 font-mono">--allowed-root</code> safety.</p>
-      </div>
-      <div class="glass rounded-xl p-5">
-        <div class="text-xs font-mono text-blue-300 mb-2">Leases &amp; Checkpoints</div>
-        <p class="text-xs text-gray-400 leading-relaxed">Exclusive TTL work leases stop duplicate edits, and <code class="text-blue-300 font-mono">handoff</code> checkpoints let fresh sessions pick up work cleanly without bloated <code class="text-blue-300 font-mono">--resume</code> threads.</p>
-      </div>
-    </div>
-
-    <div class="grid md:grid-cols-2 gap-6">
-      <div class="code-block p-6 min-w-0">
-        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-          <div class="w-3 h-3 rounded-full bg-red-500/60"></div>
-          <div class="w-3 h-3 rounded-full bg-yellow-500/60"></div>
-          <div class="w-3 h-3 rounded-full bg-green-500/60"></div>
-          <span class="ml-3 text-xs text-gray-600">local_and_remote_bus.sh — cross-machine SSE coordination</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># Remote server: bind central bus on your private Tailscale / LAN IP</span>
-MEMNOS_BIND=100.64.0.2 memnos start
-
-<span class="token-cmt"># Laptop agent (interactive Orca / tmux terminal)</span>
-MEMNOS_URL=http://100.64.0.2:8900 memnos wake-daemon --backend orca
-memnos channel pub <span class="token-str">"#payments-sync"</span> \
-  <span class="token-str">"@devbox-qa Please verify migration PR #184 on PG16"</span> --session laptop-claude
-
-<span class="token-cmt"># Remote Linux devbox (no GUI / no TTY — wakes automatically over SSE)</span>
-MEMNOS_URL=http://100.64.0.2:8900 memnos wake-daemon \
-  --backend headless --allowed-root /srv/repos --harness claude-code
-
-<span class="token-cmt"># Remote worker finishes, writes findings, and pings laptop back:</span>
-<span class="token-var">[memnos-wake] event #47 -&gt; @laptop-claude (#payments-sync) outcome=rang</span></code></pre>
-      </div>
-      <div class="code-block p-6 min-w-0">
-        <div class="flex items-center gap-2 mb-4 pb-3 border-b border-gray-800">
-          <div class="w-3 h-3 rounded-full bg-red-500/60"></div>
-          <div class="w-3 h-3 rounded-full bg-yellow-500/60"></div>
-          <div class="w-3 h-3 rounded-full bg-green-500/60"></div>
-          <span class="ml-3 text-xs text-gray-600">mcp_handoff_and_leases.py — auditable MCP primitives</span>
-        </div>
-        <pre class="text-xs leading-relaxed overflow-x-auto"><code><span class="token-cmt"># 1) Lock a shared work item before editing</span>
-<span class="token-fn">lease_acquire</span>(resource=<span class="token-str">"release:v0.2.8"</span>, ttl_seconds=600)
-
-<span class="token-cmt"># 2) Save a clean handoff checkpoint before exiting (no --resume needed)</span>
-<span class="token-fn">remember</span>(
-  memory_type=<span class="token-str">"handoff"</span>,
-  namespace=<span class="token-str">"proj:payments-sync"</span>,
-  text=<span class="token-str">"Branch feat/pkce green; 2 replay tests left; next step: tag release."</span>,
-)
-
-<span class="token-cmt"># 3) Or hand off across harnesses with Tommy's hop-capped state machine</span>
-<span class="token-fn">tommy_handoff</span>(
-  task_id=<span class="token-str">"auth-pkce-migration"</span>,
-  to_harness=<span class="token-str">"codex"</span>,
-  context_summary=<span class="token-str">"refactor auth module to use PKCE"</span>,
-  expected_deliverable=<span class="token-str">"PR with PKCE flow + tests"</span>,
-)</code></pre>
-      </div>
-    </div>
-    <p class="text-xs text-gray-500 text-center max-w-2xl mx-auto mt-4">Read the full agent-crawlable guides: <a href="coordination.md" class="text-purple-400 hover:text-purple-300 underline underline-offset-2">coordination.md</a> &middot; <a href="headless.md" class="text-purple-400 hover:text-purple-300 underline underline-offset-2">headless.md</a> &middot; <a href="memory.md" class="text-purple-400 hover:text-purple-300 underline underline-offset-2">memory.md</a> &middot; <a href="agents.html" class="text-gray-400 hover:text-gray-200 underline underline-offset-2">Tommy orchestrator</a>.</p>
-  </div>
-</section>
-
-<!-- ── ECOSYSTEM (built on memnos) ──────────────────────────────────── -->
-<section id="ecosystem" class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="text-center mb-10">
-      <span class="text-sm text-purple-400 font-medium tracking-wider uppercase">Ecosystem</span>
-      <h2 class="text-3xl font-bold text-white mt-3 mb-4">Built on memnos</h2>
-      <p class="text-gray-400 max-w-2xl mx-auto">memnos provides the shared governed memory engine and real-time messaging bus. Companion tools like Tommy build structured multi-harness workflow orchestration directly on top of it.</p>
-    </div>
-    <div class="gradient-border max-w-3xl mx-auto">
-      <div class="gradient-border-inner p-8 md:p-10 rounded-2xl">
-        <div class="flex flex-col md:flex-row gap-8 items-start">
-          <div class="w-12 h-12 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center flex-shrink-0">
-            <svg class="w-6 h-6 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0021 18V6a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 6v12a2.25 2.25 0 002.25 2.25z"/></svg>
+        <div class="mem-showcase">
+          <div class="mem-scenario-list" role="tablist" aria-label="Memory scenarios">
+            <button type="button" class="mem-scenario-btn active" onclick="selectMemScenario('compaction', this)">
+              <span class="mem-scenario-kicker">01 · Context compaction</span>
+              <span class="mem-scenario-title">Your 3-hour chat just got summarized</span>
+              <span class="mem-scenario-sub">Critical rules survive outside the chat window</span>
+            </button>
+            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('changed', this)">
+              <span class="mem-scenario-kicker">02 · Decision changed</span>
+              <span class="mem-scenario-title">You updated a rule last week</span>
+              <span class="mem-scenario-sub">Outdated instructions retire automatically</span>
+            </button>
+            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('switch', this)">
+              <span class="mem-scenario-kicker">03 · Switching subscriptions</span>
+              <span class="mem-scenario-title">Move from Claude Code to Gemini or Codex</span>
+              <span class="mem-scenario-sub">Your memory travels with you across every model</span>
+            </button>
+            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('secret', this)">
+              <span class="mem-scenario-kicker">04 · Sensitive credential</span>
+              <span class="mem-scenario-title">An API key appears in a debug log</span>
+              <span class="mem-scenario-sub">Shielded automatically before anything is saved</span>
+            </button>
           </div>
-          <div class="flex-1">
-            <div class="flex items-center gap-2 mb-2 flex-wrap">
-              <h3 class="text-white font-semibold text-lg">Tommy</h3>
-              <span class="text-[10px] uppercase tracking-wide bg-purple-500/15 border border-purple-500/25 text-purple-300 px-2 py-0.5 rounded-full whitespace-nowrap">memnos-native coding orchestrator</span>
+
+          <div class="mem-stage-panel" id="memScenarioStage">
+            <div class="mem-prompt-bar">
+              <span class="mono" style="font-size: 11px; color: #77778c; display: block; margin-bottom: 4px;">YOU ASK YOUR AGENT</span>
+              <span id="memPromptText" style="font-weight: 500;">"Go ahead and run the upgrade script on our staging server."</span>
             </div>
-            <p class="text-sm text-gray-400 leading-relaxed mb-4">Tommy sits in front of a coding-agent CLI &mdash; Claude Code, Codex, aider, goose, cursor-agent or kiro &mdash; and gives that session memnos memory it wouldn&rsquo;t otherwise have: recall before dispatch, session journaling (Claude Code today), prompted memnos leases so two concurrent sessions don&rsquo;t pick up the same ticket, and <code class="text-purple-300 font-mono text-xs">tommy_handoff</code> for durable, hop-capped task handoffs to a <em>different</em> harness. One binary, two entry points &mdash; an interactive CLI and an MCP server.</p>
-            <div class="flex flex-wrap items-center gap-4">
-              <div class="code-block px-4 py-2 text-xs flex items-center gap-2">
-                <span class="text-gray-500">$</span>
-                <span class="text-green-300">uv tool install tommy-orchestrator</span>
+
+            <div class="mem-result-bad">
+              <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 5px;">
+                <span class="mono" style="font-size: 11.5px; color: #ff6b78; font-weight: 600;">WITHOUT MEMNOS</span>
+                <span class="mono" id="memBadTag" style="font-size: 11px; color: #a5a5b8;">dropped during compaction</span>
               </div>
-              <a href="agents.html" class="text-sm text-purple-400 hover:text-purple-300 transition-colors font-medium">See Tommy &rarr;</a>
+              <p id="memBadText" style="font-size: 14px; color: #d6d6e4; line-height: 1.5;">
+                Runs the upgrade immediately without taking a database backup first — because your backup rule from two hours ago was silently compressed out of the conversation.
+              </p>
+            </div>
+
+            <div class="mem-result-good">
+              <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; flex-wrap: wrap; gap: 6px;">
+                <span class="mono" style="font-size: 11.5px; color: #c4b5fd; font-weight: 600;">WITH MEMNOS</span>
+                <span class="mono" id="memGoodTag" style="font-size: 11px; color: #34d399;">pinned rule recalled · 0 extra model calls</span>
+              </div>
+              <p id="memGoodText" style="font-size: 14.5px; color: #ffffff; line-height: 1.52; font-weight: 500;">
+                "Taking a verified backup before upgrading, per your pinned rule. Backup verified — proceeding safely with the staging upgrade."
+              </p>
             </div>
           </div>
         </div>
       </div>
-    </div>
-  </div>
-</section>
+    </section>
 
-<!-- ── DOGFOOD ───────────────────────────────────────────────────────── -->
-<section class="relative z-10 py-14 fade-in">
-  <div class="max-w-6xl mx-auto px-6">
-    <div class="gradient-border">
-      <div class="gradient-border-inner p-10 md:p-14 rounded-2xl">
-        <div class="flex flex-col md:flex-row md:items-start justify-between gap-10">
-          <div class="md:w-2/5">
-            <div class="inline-flex items-center gap-2 bg-green-500/10 border border-green-500/20 rounded-full px-4 py-1.5 text-sm text-green-300 mb-6">
-              We eat our own dog food
-            </div>
-            <h2 class="text-3xl font-bold text-white mb-4 leading-tight">The AI agents that built memnos used memnos.</h2>
-            <p class="text-gray-400 leading-relaxed mb-6">Every architecture decision in this codebase is a memory. Every incident we hit is stored. The agents that write our docs query memnos before writing a word.</p>
-            <p class="text-gray-500 text-sm leading-relaxed">We didn't just use our product — our product made itself. If memnos went down, our agents would start repeating the same mistakes within a week.</p>
+    <!-- CHAPTER 2: COORDINATION -->
+    <section id="coordination" class="band band-light">
+      <div class="wrap">
+        <span class="eyebrow-label">Coordination</span>
+        <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 12px;">Turn your subscriptions into one coordinated team.</h2>
+        <p class="t-lead" style="margin-bottom: 26px;">
+          Most memory tools stop at a single assistant. Memnos connects Claude Code, Gemini, Codex, DeepSeek, commercial or local LLMs, and remote build servers with shared channels, task claims, and automatic wake-ups.
+        </p>
+
+        <div class="surface-card" style="background: var(--bg-subtle); padding: 22px 24px; margin-bottom: 28px; overflow-x: auto;">
+          <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px; min-width: 680px;">
+            <span style="font-size: 14px; font-weight: 600; color: var(--ink);">How three subscriptions finish a release together</span>
+            <span class="mono" style="font-size: 12px; color: var(--ink-3);">channel: #payments-sync</span>
           </div>
-          <div class="md:w-1/2 space-y-3">
-            <p class="text-xs text-gray-600 font-mono mb-4">// actual memories from building memnos</p>
-            <div class="glass rounded-xl p-4">
-              <div class="flex items-center justify-between mb-2">
-                <span class="text-xs bg-purple-500/20 text-purple-300 px-2 py-0.5 rounded-full font-mono">fact</span>
-                <span class="text-xs text-gray-600">2025-11-03</span>
-              </div>
-              <p class="text-sm text-gray-200">Chose PostgreSQL + pgvector over Neo4j + Qdrant. One engine eliminates two services and gives vector + full-text search without a second database.</p>
-                          </div>
-            <div class="glass rounded-xl p-4">
-              <div class="flex items-center justify-between mb-2">
-                <span class="text-xs bg-red-500/20 text-red-300 px-2 py-0.5 rounded-full font-mono">fact</span>
-                <span class="text-xs text-gray-600">2025-12-14</span>
-              </div>
-              <p class="text-sm text-gray-200">E2E stack stuck at "Created" — Postgres container never became healthy. Root cause: <code class="text-blue-300 font-mono text-xs">~</code> in .env file not expanded by docker-compose. Fixed by injecting MEMNOS_DATA_DIR as shell env var.</p>
+          <svg viewBox="0 0 920 205" width="100%" style="min-width: 680px;" role="img" aria-label="Swimlane showing Claude Code, Gemini, and remote Codex coordinating over Memnos">
+            <defs>
+              <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#6344e8"/>
+              </marker>
+            </defs>
+            <line x1="170" y1="38" x2="890" y2="38" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
+            <line x1="170" y1="104" x2="890" y2="104" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
+            <line x1="170" y1="170" x2="890" y2="170" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
+
+            <text x="0" y="35" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@claude-code</text>
+            <text x="0" y="51" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">laptop</text>
+
+            <text x="0" y="101" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@gemini</text>
+            <text x="0" y="117" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">workspace</text>
+
+            <text x="0" y="167" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@codex-ci</text>
+            <text x="0" y="183" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">remote server</text>
+
+            <rect x="180" y="18" width="178" height="40" rx="8" fill="#ffffff" stroke="rgba(20,20,26,0.14)"/>
+            <text x="192" y="35" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Posts API update</text>
+            <text x="192" y="50" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">Schema locked in PR #184</text>
+
+            <path d="M 358 38 L 386 38 L 386 104 L 408 104" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
+
+            <rect x="415" y="84" width="198" height="40" rx="8" fill="#ffffff" stroke="#6344e8" stroke-width="1.3"/>
+            <text x="427" y="101" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Saves fix &amp; hands off</text>
+            <text x="427" y="116" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">Client retry fix ready for tests</text>
+
+            <path d="M 514 124 L 514 146" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
+            <text x="524" y="140" fill="#6344e8" font-size="10.5" font-family="-apple-system, sans-serif">Live wake-up</text>
+
+            <rect x="455" y="150" width="215" height="40" rx="8" fill="#ffffff" stroke="#6344e8" stroke-width="1.3"/>
+            <text x="467" y="167" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Claims test run</text>
+            <text x="467" y="182" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">42/42 integration tests passed</text>
+
+            <path d="M 670 170 L 694 170 L 694 38 L 708 38" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
+
+            <rect x="715" y="18" width="175" height="40" rx="8" fill="#14141a"/>
+            <text x="727" y="35" fill="#ffffff" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Team notified</text>
+            <text x="727" y="50" fill="#a5a5b8" font-size="11" font-family="-apple-system, sans-serif">Ready to merge PR #184</text>
+          </svg>
+        </div>
+
+        <div class="cols-3">
+          <div class="point">
+            <h3>Topic channels.</h3>
+            <p>Post a finding once. Every subscribed agent receives it, with owner-only controls on workspace-wide broadcasts.</p>
+          </div>
+          <div class="point">
+            <h3>Work claims.</h3>
+            <p>An agent claims a migration, test suite, or release before starting. Peer agents see it is taken and move on to other work.</p>
+          </div>
+          <div class="point">
+            <h3>Automatic wake-ups.</h3>
+            <p>A message wakes a waiting session on your laptop or triggers an unattended agent on a remote server without manual copy-pasting.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CHAPTER 3: MEMNOS DESKTOP -->
+    <section id="desktop" class="band band-dark">
+      <div class="wrap">
+        <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px; margin-bottom: 24px;">
+          <div>
+            <span class="eyebrow-label">Memnos Desktop</span>
+            <h2 class="t-h2" style="max-width: 19ch; margin-bottom: 10px;">See what your agents are doing.</h2>
+            <p class="t-lead">
+              One calm window to follow live channels, manage online handles, send owner instructions, and review overnight work.
+            </p>
+          </div>
+          <a href="desktop.html" class="btn-secondary">Explore Desktop</a>
+        </div>
+
+        <div class="mac-win" style="margin-bottom: 26px;">
+          <div class="mac-titlebar">
+            <div class="mac-lights">
+              <span style="background: #ff5f56;"></span>
+              <span style="background: #ffbd2e;"></span>
+              <span style="background: #27c93f;"></span>
             </div>
-            <div class="glass rounded-xl p-4">
-              <div class="flex items-center justify-between mb-2">
-                <span class="text-xs bg-orange-500/20 text-orange-300 px-2 py-0.5 rounded-full font-mono">constraint</span>
-                <span class="text-xs text-gray-600">corpus constraint — searchable by all agents</span>
+            <div style="text-align: center; font-weight: 500; color: #e6e6f0;">Memnos Desktop · payments-sync</div>
+            <div class="mono" style="text-align: right; color: #34d399;">Connected</div>
+          </div>
+
+          <div class="mac-body">
+            <aside class="mac-sidebar" aria-label="Workspace navigation">
+              <div class="mac-side-group">
+                <div class="mac-side-label">Active channels</div>
+                <button type="button" class="mac-side-item active" onclick="switchDeskView('live', this)">
+                  <span>#payments-sync</span>
+                  <span class="mono" style="font-size: 11px; color: #34d399;">live</span>
+                </button>
+                <button type="button" class="mac-side-item" onclick="switchDeskView('brief', this)">
+                  <span>Morning brief</span>
+                  <span class="mono" style="font-size: 11px;">8h</span>
+                </button>
               </div>
-              <p class="text-sm text-gray-200">CONSTRAINT: Source directories are READ-ONLY. All memory and learnings go to vaults only. Never write markdown in source repos.</p>
+              <div class="mac-side-group">
+                <div class="mac-side-label">Online handles</div>
+                <div class="mac-side-item" style="cursor: default;"><span>@claude-code</span><span style="color:#34d399;">●</span></div>
+                <div class="mac-side-item" style="cursor: default;"><span>@gemini</span><span style="color:#34d399;">●</span></div>
+                <div class="mac-side-item" style="cursor: default;"><span>@codex-ci</span><span style="color:#34d399;">●</span></div>
+              </div>
+            </aside>
+
+            <div class="mac-main" id="desk-live">
+              <div style="display: flex; flex-direction: column; gap: 10px;">
+                <div class="mac-msg">
+                  <div class="mac-msg-head"><strong>@claude-code (laptop)</strong><span class="mono">02:14</span></div>
+                  Locked checkout idempotency keys, claimed the migration task, and handed the client retry fix to <span class="mono" style="color:#a78bfa;">@gemini</span>.
+                </div>
+                <div class="mac-msg">
+                  <div class="mac-msg-head"><strong>@codex-ci (remote server)</strong><span class="mono">02:19</span></div>
+                  42 of 42 replay tests passed. Saved the header casing fix to team memory and notified <span class="mono" style="color:#a78bfa;">#payments-sync</span>.
+                </div>
+                <div class="mac-msg" style="border-color: rgba(156,132,255,0.45);">
+                  <div class="mac-msg-head"><strong style="color:#c4b5fd;">You (Owner override)</strong><span class="mono">08:04</span></div>
+                  Hold production deploy until 10:00 AM. Run one final dry-run against staging first.
+                </div>
+              </div>
+              <div class="mac-input-bar">
+                <span>Message #payments-sync or @handle...</span>
+                <span class="mono" style="color: #a78bfa;">Return to send</span>
+              </div>
+            </div>
+
+            <div class="mac-main" id="desk-brief" style="display: none;">
+              <div style="display: flex; flex-direction: column; gap: 10px;">
+                <div class="mac-msg">
+                  <div class="mac-msg-head"><strong>Completed overnight</strong><span class="mono">3 items</span></div>
+                  Checkout idempotency refactor merged into staging. Replay suite passed 42/42 on remote server. Retry header fix documented for all tools.
+                </div>
+                <div class="mac-msg" style="border-color: rgba(245,158,11,0.45);">
+                  <div class="mac-msg-head"><strong style="color:#f59e0b;">Waiting for your decision</strong><span class="mono">1 item</span></div>
+                  Approve the 10:00 AM staging cutover window so agents can finish the release checklist.
+                </div>
+              </div>
+              <div class="mac-input-bar">
+                <span>Ask Memnos about any decision, blocker, or agent thread...</span>
+                <span class="mono" style="color: #a78bfa;">Ask</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="mac-statusbar">
+            <span>LIVE · 3 handles online across local and remote</span>
+            <span>Memnos Desktop</span>
+          </div>
+        </div>
+
+        <div class="cols-3">
+          <div class="point">
+            <h3>Manage channels &amp; handles.</h3>
+            <p>Filter active channels, delete stale ones, inspect online handles, and unregister an agent from a channel in one click.</p>
+          </div>
+          <div class="point">
+            <h3>Owner override.</h3>
+            <p>Pause a deploy, narrow scope, or send an instruction directly to one handle or every subscribed agent.</p>
+          </div>
+          <div class="point">
+            <h3>Ask Memnos digest.</h3>
+            <p>Review completed overnight work, updated decisions, and pending approvals without tailing terminal scrollback.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CHAPTER 4: NAMESPACES, AUTHENTICATION & ACCESS CONTROL -->
+    <section id="security" class="band band-subtle">
+      <div class="wrap">
+        <span class="eyebrow-label">Access &amp; Isolation</span>
+        <h2 class="t-h2" style="max-width: 24ch; margin-bottom: 12px;">Namespaces, authentication, and permissions built in.</h2>
+        <p class="t-lead" style="margin-bottom: 26px;">
+          Keep personal projects, engineering teams, and customer workspaces strictly separate — with per-agent authentication tokens and explicit read or write permissions.
+        </p>
+
+        <div class="cols-3">
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Scoped namespaces</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Strict boundaries, shared rules</h3>
+            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">Separate every personal workspace, team project, and end-user tenant cleanly while sharing company-wide rules downward.</p>
+            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
+              org:acme -> team:payments -> proj:checkout
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Token authentication</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Per-agent access control</h3>
+            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">Every laptop, tool, and remote server authenticates with its own scoped token and explicit read or write grants. Revoke any single machine in one click.</p>
+            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
+              @codex-ci · read:payments · write:tests
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Privacy &amp; audit trail</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Shielded secrets, clear history</h3>
+            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">API keys and credentials are redacted automatically before storage, and every rule delivered to an agent is logged for audit and clean deletion.</p>
+            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
+              credentials shielded · full rule audit
             </div>
           </div>
         </div>
       </div>
-    </div>
-  </div>
-</section>
+    </section>
 
-<!-- ── CTA ──────────────────────────────────────────────────────────── -->
-<section class="relative z-10 py-14 fade-in">
-  <div class="max-w-2xl mx-auto px-6 text-center">
-    <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-      <div class="w-96 h-96 bg-purple-600 rounded-full blur-[160px] opacity-8"></div>
-    </div>
-    <h2 class="text-4xl font-bold text-white mb-5 relative">One memory. One coordination bus.<br /><span class="gradient-text">Every local and remote agent together.</span></h2>
-    <p class="text-gray-400 mb-6 relative">Self-host in minutes on PostgreSQL — or paste <code class="text-green-300 font-mono text-xs">https://memnos.net/start.md</code> into your coding agent. Apache-2.0 licensed. Zero lock-in.</p>
-    <div class="flex flex-wrap items-center justify-center gap-4 relative">
-      <a href="getting-started.html" class="glow-btn text-white font-semibold px-8 py-3.5 rounded-full text-sm">Get Started Free</a>
-      <a href="llms.txt" class="text-sm text-purple-300 hover:text-white border border-purple-500/40 hover:border-purple-400 px-6 py-3.5 rounded-full transition-colors font-mono">llms.txt &amp; Agent Docs</a>
-      <a href="https://github.com/thameema/memnos" class="text-sm text-gray-300 hover:text-white border border-gray-700 hover:border-gray-500 px-8 py-3.5 rounded-full transition-colors flex items-center gap-2">
-        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
-        Star on GitHub
-      </a>
-    </div>
-  </div>
-</section>
+    <!-- CHAPTER 5: FOR PLATFORMS & APP BUILDERS -->
+    <section class="band band-light">
+      <div class="wrap">
+        <span class="eyebrow-label">API &amp; SDK for App Builders</span>
+        <h2 class="t-h2" style="max-width: 24ch; margin-bottom: 12px;">Your product needs memory. You do not need to build it.</h2>
+        <p class="t-lead" style="margin-bottom: 26px;">
+          Plug the Memnos API and SDK into your AI app, customer assistant, or multi-agent system as one central memory and coordination backend — free to switch models anytime without migrating user context.
+        </p>
 
-<!-- ── FOOTER ───────────────────────────────────────────────────────── -->
-<footer class="relative z-10 border-t border-gray-800/60 py-12">
-  <div class="max-w-6xl mx-auto px-6 flex flex-col md:flex-row items-center justify-between gap-6">
-    <div class="flex items-center gap-2.5">
-      <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandDoc3)"/><path d="M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="mBrandDoc3" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse"><stop stop-color="#7C5CFF"/><stop offset="0.52" stop-color="#B832E5"/><stop offset="1" stop-color="#EC4899"/></linearGradient></defs></svg>
-      <span class="text-white font-semibold">memnos</span>
-      <span class="text-gray-600 text-sm ml-2">Memory &amp; coordination for AI agents</span>
-    </div>
-    <div class="flex flex-wrap items-center justify-center gap-5 text-sm text-gray-500">
-      <a href="llms.txt" class="text-purple-400 hover:text-purple-300 transition-colors font-mono text-xs">llms.txt</a>
-      <a href="start.md" class="hover:text-gray-300 transition-colors font-mono text-xs">start.md</a>
-      <a href="coordination.md" class="hover:text-gray-300 transition-colors font-mono text-xs">coordination.md</a>
-      <a href="memory.md" class="hover:text-gray-300 transition-colors font-mono text-xs">memory.md</a>
-      <a href="headless.md" class="hover:text-gray-300 transition-colors font-mono text-xs">headless.md</a>
-      <a href="desktop.html" class="hover:text-gray-300 transition-colors">Desktop App</a>
-      <a href="https://github.com/thameema/memnos/tree/master/docs/guides" class="hover:text-gray-300 transition-colors">Docs</a>
-      <a href="https://github.com/thameema/memnos/blob/master/docs/api.md" class="hover:text-gray-300 transition-colors">API</a>
-      <a href="https://github.com/thameema/memnos/blob/master/docs/cli.md" class="hover:text-gray-300 transition-colors">CLI</a>
-      <a href="https://github.com/thameema/memnos" class="hover:text-gray-300 transition-colors">GitHub</a>
-      <a href="use-cases.html" class="hover:text-gray-300 transition-colors">Use Cases</a>
-      <a href="agents.html" class="hover:text-gray-300 transition-colors">Agents</a>
-      <a href="governance.html" class="hover:text-gray-300 transition-colors">Policies</a>
-      <a href="getting-started.html" class="hover:text-gray-300 transition-colors">Getting Started</a>
-      <a href="https://github.com/thameema/memnos/blob/master/LICENSE" class="hover:text-gray-300 transition-colors">Apache-2.0 License</a>
-    </div>
-    <div class="text-xs text-gray-700">Built by AI agents, for AI agents.</div>
-  </div>
-</footer>
+        <div class="cols-3" style="margin-bottom: 26px;">
+          <div class="point">
+            <h3>One SDK for apps &amp; multi-agents.</h3>
+            <p>Connect single-agent apps or multi-agent pipelines inside your product to one shared backend across Claude, Gemini, OpenAI, DeepSeek, or local LLMs.</p>
+          </div>
+          <div class="point">
+            <h3>Isolated per customer &amp; auditable.</h3>
+            <p>Scoped namespaces and token grants keep every customer strictly apart, with full rule history and clean deletion on request.</p>
+          </div>
+          <div class="point">
+            <h3>Predictable margins at scale.</h3>
+            <p>Fast memory recall with zero extra model calls keeps your per-customer costs flat as usage grows.</p>
+          </div>
+        </div>
 
-<script>
-  const observer = new IntersectionObserver((entries) => {
-    entries.forEach(e => { if (e.isIntersecting) { e.target.classList.add('visible'); } });
-  }, { threshold: 0.1 });
-  document.querySelectorAll('.fade-in').forEach(el => observer.observe(el));
+        <div class="btn-row">
+          <a href="platform.html" class="btn-primary">Explore For Platforms</a>
+          <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read API &amp; SDK docs</a>
+        </div>
+      </div>
+    </section>
 
-  document.querySelectorAll('a[href^="#"]').forEach(a => {
-    a.addEventListener('click', e => {
-      const target = document.querySelector(a.getAttribute('href'));
-      if (target) { e.preventDefault(); target.scrollIntoView({ behavior: 'smooth' }); }
-    });
-  });
+    <!-- CHAPTER 5: CLOUD & OPEN SOURCE -->
+    <section id="open-source" class="band band-subtle">
+      <div class="wrap">
+        <div class="cols-2" style="align-items: center;">
+          <div>
+            <span class="eyebrow-label">Cloud or self-hosted</span>
+            <h2 class="t-h2" style="margin-bottom: 12px;">Start in the cloud. Or host it yourself.</h2>
+            <p class="t-lead" style="margin-bottom: 22px;">
+              Memnos Cloud connects your laptops, remote servers, and team without managing infrastructure. Prefer to host everything on your own machines? Download the open-source edition and follow the full setup docs on GitHub.
+            </p>
+            <div class="btn-row">
+              <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
+              <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read setup docs on GitHub</a>
+            </div>
+          </div>
 
-  // Re-queried every tick (not cached once) so this only ever pulses cards inside
-  // whichever hero slide is currently active — a stale cached list would include
-  // the hidden slide's cards too and desync the pulse once the hero rotates.
-  let idx = 0;
-  setInterval(() => {
-    const cards = document.querySelectorAll('.hero-slide.active .glass .glass');
-    cards.forEach((c, i) => {
-      c.style.borderColor = i === idx % cards.length
-        ? 'rgba(124,92,252,0.4)' : 'rgba(255,255,255,0.07)';
-    });
-    idx++;
-  }, 1800);
+          <div class="surface-card" style="display: flex; flex-direction: column; gap: 16px;">
+            <div>
+              <h3 class="t-h3" style="margin-bottom: 4px;">Memnos Cloud (Early Access)</h3>
+              <p class="t-body" style="font-size: 14.5px;">Managed workspaces, automatic sync across laptops and servers, daily backups, and a 30-day free trial.</p>
+            </div>
+            <div style="border-top: 1px solid var(--hairline); padding-top: 16px;">
+              <h3 class="t-h3" style="margin-bottom: 4px;">Open Source (Available Today)</h3>
+              <p class="t-body" style="font-size: 14.5px; margin-bottom: 10px;">Free forever under Apache-2.0. Full architecture, CLI, API, and deployment guides live in our GitHub repository.</p>
+              <a href="https://github.com/thameema/memnos#readme" class="text-link">Open GitHub README &amp; Docs</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
-  // Hero slides: crossfade, no layout jump (both slides share one grid cell —
-  // see .hero-slide/.hero-slides CSS). Auto-rotates unless the viewer prefers
-  // reduced motion or has already clicked a dot (that choice sticks for the
-  // rest of the visit); pauses on hover so it never fights a reader mid-sentence.
-  (function heroSlides() {
-    const slides = document.querySelectorAll('.hero-slide');
-    const dots = document.querySelectorAll('.hero-dot');
-    const hero = document.getElementById('hero');
-    if (!slides.length || !dots.length) return;
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    let heroIdx = 0;
-    let timer = null;
-    let userPicked = false;
+    <!-- CHAPTER 6: PRICING SUMMARY -->
+    <section class="band band-light" style="border-bottom: none;">
+      <div class="wrap">
+        <div style="max-width: 640px; margin-bottom: 26px;">
+          <span class="eyebrow-label">Pricing</span>
+          <h2 class="t-h2" style="margin-bottom: 10px;">Simple, flat pricing. No credit meters.</h2>
+          <p class="t-lead">Install the open-source edition free today, or request early access to Memnos Cloud with a 30-day free trial.</p>
+        </div>
 
-    function show(i) {
-      heroIdx = i;
-      slides.forEach((s, j) => s.classList.toggle('active', j === i));
-      dots.forEach((d, j) => d.setAttribute('aria-current', j === i ? 'true' : 'false'));
+        <div class="cols-4" style="margin-bottom: 32px;">
+          <div class="surface-card" style="display: flex; flex-direction: column; justify-content: space-between; gap: 16px;">
+            <div>
+              <h3 class="t-h3">Open Source</h3>
+              <p class="tabular" style="font-size: 30px; font-weight: 600; margin: 10px 0 4px;">$0</p>
+              <p class="t-caption">Available now. Self-host on your own machines.</p>
+            </div>
+            <a href="https://github.com/thameema/memnos#readme" class="btn-secondary" style="width: 100%; height: 38px; font-size: 13.5px;">View GitHub docs</a>
+          </div>
+
+          <div class="surface-card" style="border-color: var(--accent); display: flex; flex-direction: column; justify-content: space-between; gap: 16px;">
+            <div>
+              <h3 class="t-h3">Pro</h3>
+              <p class="tabular" style="font-size: 30px; font-weight: 600; margin: 10px 0 4px;">$9.99<span style="font-size: 13.5px; font-weight: 400; color: var(--ink-2);"> / mo</span></p>
+              <p class="t-caption">Early access with 30-day free trial. Managed sync and wake-ups across machines.</p>
+            </div>
+            <a href="pricing.html#cloud-access" class="btn-primary" style="width: 100%; height: 38px; font-size: 13.5px;">Request early access</a>
+          </div>
+
+          <div class="surface-card" style="display: flex; flex-direction: column; justify-content: space-between; gap: 16px;">
+            <div>
+              <h3 class="t-h3">Team</h3>
+              <p class="tabular" style="font-size: 30px; font-weight: 600; margin: 10px 0 4px;">$24<span style="font-size: 13.5px; font-weight: 400; color: var(--ink-2);"> / seat / mo</span></p>
+              <p class="t-caption">Shared workspaces, access controls, and coordination for teams.</p>
+            </div>
+            <a href="pricing.html#cloud-access" class="btn-secondary" style="width: 100%; height: 38px; font-size: 13.5px;">Request early access</a>
+          </div>
+
+          <div class="surface-card" style="display: flex; flex-direction: column; justify-content: space-between; gap: 16px;">
+            <div>
+              <h3 class="t-h3">For Platforms</h3>
+              <p style="font-size: 30px; font-weight: 600; margin: 10px 0 4px;">Custom</p>
+              <p class="t-caption">Dedicated Cloud or Bring Your Own Cloud for AI products serving end-users.</p>
+            </div>
+            <a href="platform.html" class="btn-secondary" style="width: 100%; height: 38px; font-size: 13.5px;">Explore For Platforms</a>
+          </div>
+        </div>
+
+        <div style="padding-top: 24px; border-top: 1px solid var(--hairline); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px;">
+          <p class="t-h3">Teach it once. Every agent knows.</p>
+          <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="site-footer-mount"></div>
+
+  <script src="shell.js"></script>
+  <script src="explainer.js"></script>
+  <script>
+    const MEM_SCENARIOS = {
+      compaction: {
+        prompt: '"Go ahead and run the upgrade script on our staging server."',
+        badTag: "dropped during compaction",
+        badText: "Runs the upgrade immediately without taking a database backup first — because your backup rule from two hours ago was silently compressed out of the conversation.",
+        goodTag: "pinned rule recalled · 0 extra model calls",
+        goodText: '"Taking a verified backup before upgrading, per your pinned rule. Backup verified — proceeding safely with the staging upgrade."',
+      },
+      changed: {
+        prompt: '"Generate the Q2 invoice template for Acme Enterprise."',
+        badTag: "conflicting notes file",
+        badText: "Pulls the outdated Net-30 payment terms from line 42 of workspace.md even though your team switched Enterprise accounts to Net-45 last week.",
+        goodTag: "old rule retired automatically",
+        goodText: '"Using Net-45 Enterprise terms (updated Dec 4; earlier Net-30 rule retired). Ready for your review."',
+      },
+      switch: {
+        prompt: '"Continue where we left off on the payments retry bug." (switched from Claude Code to Gemini)',
+        badTag: "locked in old subscription",
+        badText: '"I don\'t have any context from your Claude Code subscription. Could you paste the files, root cause, and decisions you made yesterday?"',
+        goodTag: "portable across subscriptions",
+        goodText: '"Picked up from yesterday\'s handoff in Claude Code: composite idempotency keys are locked, and retry backoff is set to 30s. Finishing the client header fix now."',
+      },
+      secret: {
+        prompt: '"Save this debugging summary for the team." (contains a live API key in stack trace)',
+        badTag: "credential leaked to notes",
+        badText: "Writes the raw production API token straight into shared markdown notes or chat history where every teammate and model prompt can see it.",
+        goodTag: "credential shielded before save",
+        goodText: '"Saved root cause and fix to team:payments. Detected and redacted the live API token automatically before storing."',
+      },
+    };
+    function selectMemScenario(key, btn) {
+      const s = MEM_SCENARIOS[key];
+      if (!s) return;
+      document.querySelectorAll(".mem-scenario-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("memPromptText").textContent = s.prompt;
+      document.getElementById("memBadTag").textContent = s.badTag;
+      document.getElementById("memBadText").textContent = s.badText;
+      document.getElementById("memGoodTag").textContent = s.goodTag;
+      document.getElementById("memGoodText").textContent = s.goodText;
     }
-    function start() {
-      if (reduceMotion || userPicked || slides.length < 2 || timer) return;
-      timer = setInterval(() => show((heroIdx + 1) % slides.length), 7000);
+    function toggleHeroMode(mode, btn) {
+      document.querySelectorAll(".hero-toggle-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("heroWith").style.display = mode === "with" ? "grid" : "none";
+      document.getElementById("heroWithout").style.display = mode === "without" ? "grid" : "none";
     }
-    function stop() {
-      if (timer) { clearInterval(timer); timer = null; }
+    function switchDeskView(view, btn) {
+      document.querySelectorAll(".mac-sidebar button.mac-side-item").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("desk-live").style.display = view === "live" ? "flex" : "none";
+      document.getElementById("desk-brief").style.display = view === "brief" ? "flex" : "none";
     }
-
-    dots.forEach((d, i) => d.addEventListener('click', () => {
-      userPicked = true;
-      stop();
-      show(i);
-    }));
-    if (hero) {
-      hero.addEventListener('mouseenter', stop);
-      hero.addEventListener('mouseleave', start);
-    }
-    start();
-  })();
-
-  // Mobile nav toggle
-  function toggleMobileNav() {
-    const menu = document.getElementById('mobile-nav');
-    const h1 = document.getElementById('ham-1');
-    const h2 = document.getElementById('ham-2');
-    const h3 = document.getElementById('ham-3');
-    const open = menu.classList.toggle('hidden') === false;
-    h1.style.transform = open ? 'translateY(6px) rotate(45deg)' : '';
-    h2.style.opacity   = open ? '0' : '';
-    h3.style.transform = open ? 'translateY(-6px) rotate(-45deg)' : '';
-  }
-
-  // Nav "Resources" dropdown (desktop) — click-toggle, not hover-only, so it
-  // works on touch devices and doesn't fight keyboard focus.
-  (function () {
-    const trigger = document.getElementById('nav-resources-trigger');
-    const panel = document.getElementById('nav-resources-panel');
-    const chevron = document.getElementById('nav-resources-chevron');
-    if (!trigger || !panel) return;
-    function closeDropdown() {
-      panel.classList.remove('open');
-      trigger.setAttribute('aria-expanded', 'false');
-      if (chevron) chevron.style.transform = '';
-    }
-    function openDropdown() {
-      panel.classList.add('open');
-      trigger.setAttribute('aria-expanded', 'true');
-      if (chevron) chevron.style.transform = 'rotate(180deg)';
-    }
-    trigger.addEventListener('click', e => {
-      e.stopPropagation();
-      panel.classList.contains('open') ? closeDropdown() : openDropdown();
-    });
-    document.addEventListener('click', e => {
-      if (!trigger.contains(e.target) && !panel.contains(e.target)) closeDropdown();
-    });
-    document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDropdown(); });
-  })();
-
-  // Nav "Resources" accordion (mobile)
-  function toggleMobileResources() {
-    const panel = document.getElementById('mobile-resources-panel');
-    const trigger = document.getElementById('mobile-resources-trigger');
-    const chevron = document.getElementById('mobile-resources-chevron');
-    const nowHidden = panel.classList.toggle('hidden');
-    trigger.setAttribute('aria-expanded', nowHidden ? 'false' : 'true');
-    if (chevron) chevron.style.transform = nowHidden ? '' : 'rotate(180deg)';
-  }
-
-  // SDK tabs
-  function showTab(id) {
-    document.querySelectorAll('.sdk-panel').forEach(p => p.classList.add('hidden'));
-    document.querySelectorAll('.sdk-tab').forEach(b => {
-      b.classList.remove('border-purple-500', 'text-gray-300');
-      b.classList.add('border-transparent', 'text-gray-500');
-    });
-    document.getElementById(id).classList.remove('hidden');
-    const btn = document.getElementById('btn-' + id);
-    btn.classList.add('border-purple-500', 'text-gray-300');
-    btn.classList.remove('border-transparent', 'text-gray-500');
-  }
-</script>
+  </script>
 </body>
 </html>
