@@ -121,10 +121,8 @@
           </div>
 
           <div class="surface-card" style="background: var(--bg-subtle);">
-            <form id="trialForm" action="https://formsubmit.co/hello@memnos.net" method="POST" style="display: flex; flex-direction: column; gap: 14px;">
-              <input type="text" name="_honey" style="display: none;" tabindex="-1" autocomplete="off" />
-              <input type="hidden" name="_subject" value="Memnos Cloud Early Access Request" />
-              <input type="hidden" name="_template" value="table" />
+            <form id="trialForm" action="https://memnos-early-access.thameema.workers.dev" method="POST" style="display: flex; flex-direction: column; gap: 14px;">
+              <input type="text" id="trialHoney" name="_honey" style="display: none;" tabindex="-1" autocomplete="off" />
               <div>
                 <label for="trialEmail" style="display: block; font-size: 13px; font-weight: 500; margin-bottom: 5px;">Work or developer email</label>
                 <input
@@ -257,19 +255,24 @@
         submitBtn.textContent = "Sending request...";
         confirmEl.style.display = "none";
 
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+
         try {
-          const res = await fetch("https://formsubmit.co/ajax/hello@memnos.net", {
+          const honeyEl = document.getElementById("trialHoney");
+          const res = await fetch("https://memnos-early-access.thameema.workers.dev", {
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/json" },
+            signal: controller.signal,
             body: JSON.stringify({
               email,
               plan,
               source: window.location.href,
-              _subject: `Memnos Cloud Early Access — ${plan}`,
-              _template: "table",
+              _honey: honeyEl ? honeyEl.value : "",
             }),
           });
-          if (!res.ok) throw new Error("Form delivery failed");
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) throw new Error(data.error || "Form delivery failed");
           confirmEl.style.display = "block";
           confirmEl.style.borderColor = "var(--accent-border)";
           confirmEl.innerHTML =
@@ -279,9 +282,10 @@
         } catch (_) {
           confirmEl.style.display = "block";
           confirmEl.innerHTML =
-            `Could not send automatically from this preview. Email us directly at ` +
+            `Could not send automatically right now. Email us directly at ` +
             `<a href="mailto:hello@memnos.net?subject=${encodeURIComponent("Memnos Cloud Early Access — " + plan)}&body=${encodeURIComponent("Workspace email: " + email)}" class="text-link">hello@memnos.net</a>.`;
         } finally {
+          clearTimeout(timeoutId);
           submitBtn.disabled = false;
           submitBtn.textContent = "Request early access";
         }
