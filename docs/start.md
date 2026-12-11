@@ -38,15 +38,15 @@ Verify installation:
 memnos --version
 ```
 
-### 2. Initialize PostgreSQL + pgvector and start the server
+### 2. Initialize PostgreSQL + pgvector and start the server (non-interactive, local embeddings)
 
 ```bash
-memnos setup --embedded   # or `memnos setup` to use an existing PostgreSQL instance
+memnos setup --embedded --local -y   # or `memnos setup --local -y` to use an existing PostgreSQL instance
 memnos start
 memnos status
 ```
 
-This initializes `~/.memnos/config.json` (mode `0600`), starts the local gateway on `http://127.0.0.1:8900`, and enables zero-downtime upgrades with verified `pg_dump` backups.
+This initializes `~/.memnos/config.json` (mode `0600`) with zero external API keys required, starts the local gateway on `http://127.0.0.1:8900`, and enables zero-downtime upgrades with verified `pg_dump` backups.
 
 ### 3. Wire your coding harnesses (MCP + Auto-Recall Hooks)
 
@@ -58,8 +58,9 @@ Or target a specific harness:
 ```bash
 memnos agent-setup claude-code --namespace auto
 memnos agent-setup codex --namespace auto
+memnos agent-setup gemini-cli --namespace auto
 memnos agent-setup cursor --namespace auto
-memnos agent-setup antigravity --namespace auto
+memnos agent-setup windsurf --namespace auto
 ```
 
 Restart the wired harness once so it picks up the new MCP server and recall hooks.
@@ -69,6 +70,8 @@ Restart the wired harness once so it picks up the new MCP server and recall hook
 ```bash
 memnos doctor
 ```
+
+Report back to the user which harnesses were wired, confirm `memnos status` and `memnos doctor` are healthy, and remind them to restart their coding tool once (never print raw tokens or database passwords).
 
 Optional: launch the native desktop workspace:
 ```bash

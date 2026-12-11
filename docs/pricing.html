@@ -158,16 +158,32 @@
 
     <section class="band band-dark" id="self-hosted">
       <div class="wrap">
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 20px;">
-          <div style="max-width: 62ch;">
-            <h2 class="t-h2" style="margin-bottom: 10px;">Want to self-host today?</h2>
-            <p class="t-lead">
-              The open-source edition is free under Apache-2.0. Find quickstart commands, architecture guides, and full API documentation in our GitHub repository.
+        <div class="cols-2" style="align-items: center; gap: 32px;">
+          <div>
+            <h2 class="t-h2" style="margin-bottom: 10px;">Install free with your AI tool.</h2>
+            <p class="t-lead" style="margin-bottom: 18px;">
+              Paste this prompt into Claude Code, Codex, Gemini, or Cursor and your agent will install the Apache-2.0 open-source edition and wire every tool automatically.
             </p>
+            <div class="btn-row">
+              <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Open GitHub README &amp; Docs</a>
+            </div>
           </div>
-          <div class="btn-row">
-            <a href="https://github.com/thameema/memnos#readme" class="btn-primary">Open GitHub README &amp; Docs</a>
-            <a href="https://github.com/thameema/memnos" class="btn-secondary">Browse source on GitHub</a>
+
+          <div class="surface-card" style="background: #14141d; border-color: rgba(156,132,255,0.3);">
+            <div class="film-desk-tabs" role="tablist" aria-label="Select your AI tool" style="margin-bottom: 12px;">
+              <button type="button" class="film-desk-tab active" onclick="setPricePrompt('all', this)">All tools</button>
+              <button type="button" class="film-desk-tab" onclick="setPricePrompt('claude', this)">Claude Code</button>
+              <button type="button" class="film-desk-tab" onclick="setPricePrompt('codex', this)">Codex</button>
+              <button type="button" class="film-desk-tab" onclick="setPricePrompt('gemini', this)">Gemini</button>
+              <button type="button" class="film-desk-tab" onclick="setPricePrompt('cursor', this)">Cursor</button>
+            </div>
+            <div id="pricePromptBox" style="background: #0b0b10; border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 13px 15px; font-family: var(--font-mono); font-size: 13px; line-height: 1.55; color: #e6e6f0; margin-bottom: 12px;">
+              Read https://memnos.net/start.md and set up Memnos on this machine for all my installed coding tools, then verify everything is healthy.
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+              <span style="font-size: 12.5px; color: #a5a5b8;">Works on macOS, Linux, and Windows.</span>
+              <button type="button" class="btn-primary" id="copyPricePromptBtn" onclick="copyPricePrompt()" style="height: 36px; padding: 0 16px; font-size: 13px;">Copy prompt</button>
+            </div>
           </div>
         </div>
       </div>
@@ -201,6 +217,28 @@
   <div id="site-footer-mount"></div>
   <script src="shell.js"></script>
   <script>
+    const PRICE_PROMPTS = {
+      all: "Read https://memnos.net/start.md and set up Memnos on this machine for all my installed coding tools, then verify everything is healthy.",
+      claude: "Read https://memnos.net/start.md and set up Memnos on this machine for Claude Code, then verify everything is healthy.",
+      codex: "Read https://memnos.net/start.md and set up Memnos on this machine for Codex, then verify everything is healthy.",
+      gemini: "Read https://memnos.net/start.md and set up Memnos on this machine for Gemini CLI, then verify everything is healthy.",
+      cursor: "Read https://memnos.net/start.md and set up Memnos on this machine for Cursor, then verify everything is healthy.",
+    };
+    function setPricePrompt(key, btn) {
+      const box = document.getElementById("pricePromptBox");
+      if (box && PRICE_PROMPTS[key]) box.textContent = PRICE_PROMPTS[key];
+      btn.parentElement.querySelectorAll(".film-desk-tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+    }
+    function copyPricePrompt() {
+      const box = document.getElementById("pricePromptBox");
+      const btn = document.getElementById("copyPricePromptBtn");
+      if (!box || !btn) return;
+      navigator.clipboard.writeText(box.textContent.trim()).then(() => {
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = "Copy prompt"; }, 1800);
+      }).catch(() => {});
+    }
     (function () {
       const form = document.getElementById("trialForm");
       const emailEl = document.getElementById("trialEmail");
