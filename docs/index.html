@@ -684,31 +684,38 @@
       </div>
     </section>
 
-    <!-- CHAPTER 5: CLOUD & OPEN SOURCE -->
+    <!-- CHAPTER 6: INSTALL WITH YOUR HARNESS OR START IN THE CLOUD -->
     <section id="open-source" class="band band-subtle">
       <div class="wrap">
-        <div class="cols-2" style="align-items: center;">
+        <div class="cols-2" style="align-items: start; gap: 32px;">
           <div>
-            <span class="eyebrow-label">Cloud or self-hosted</span>
-            <h2 class="t-h2" style="margin-bottom: 12px;">Start in the cloud. Or host it yourself.</h2>
-            <p class="t-lead" style="margin-bottom: 22px;">
-              Memnos Cloud connects your laptops, remote servers, and team without managing infrastructure. Prefer to host everything on your own machines? Download the open-source edition and follow the full setup docs on GitHub.
+            <span class="eyebrow-label">Install in 60 seconds</span>
+            <h2 class="t-h2" style="margin-bottom: 12px;">Let your AI tool install Memnos for you.</h2>
+            <p class="t-lead" style="margin-bottom: 20px;">
+              Copy one prompt and paste it straight into Claude Code, Codex, Gemini, or Cursor. Your agent installs the open-source edition, wires every installed tool automatically, and verifies health.
             </p>
             <div class="btn-row">
-              <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
+              <a href="pricing.html#cloud-access" class="btn-primary">Request Cloud early access</a>
               <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read setup docs on GitHub</a>
             </div>
           </div>
 
-          <div class="surface-card" style="display: flex; flex-direction: column; gap: 16px;">
-            <div>
-              <h3 class="t-h3" style="margin-bottom: 4px;">Memnos Cloud (Early Access)</h3>
-              <p class="t-body" style="font-size: 14.5px;">Managed workspaces, automatic sync across laptops and servers, daily backups, and a 30-day free trial.</p>
+          <div class="surface-card" style="background: #12121a; border-color: rgba(156,132,255,0.28); color: #f4f4f8;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
+              <div class="film-desk-tabs" role="tablist" aria-label="Choose your AI tool for the install prompt">
+                <button type="button" class="film-desk-tab active" onclick="setInstallPrompt('all', this)">All tools</button>
+                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('claude', this)">Claude Code</button>
+                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('codex', this)">Codex</button>
+                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('gemini', this)">Gemini</button>
+                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('cursor', this)">Cursor</button>
+              </div>
             </div>
-            <div style="border-top: 1px solid var(--hairline); padding-top: 16px;">
-              <h3 class="t-h3" style="margin-bottom: 4px;">Open Source (Available Today)</h3>
-              <p class="t-body" style="font-size: 14.5px; margin-bottom: 10px;">Free forever under Apache-2.0. Full architecture, CLI, API, and deployment guides live in our GitHub repository.</p>
-              <a href="https://github.com/thameema/memnos#readme" class="text-link">Open GitHub README &amp; Docs</a>
+            <div style="background: #0b0b10; border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 14px 16px; font-family: var(--font-mono); font-size: 13px; line-height: 1.55; color: #e6e6f0; margin-bottom: 12px;" id="installPromptBox">
+              Read https://memnos.net/start.md and set up Memnos on this machine for all my installed coding tools, then verify everything is healthy.
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+              <span style="font-size: 12.5px; color: #a5a5b8;">Paste into your agent chat — works on macOS, Linux, and Windows.</span>
+              <button type="button" class="btn-primary" id="copyInstallPromptBtn" onclick="copyInstallPrompt()" style="height: 36px; padding: 0 16px; font-size: 13px;">Copy prompt</button>
             </div>
           </div>
         </div>
@@ -815,6 +822,28 @@
       document.getElementById("memBadText").textContent = s.badText;
       document.getElementById("memGoodTag").textContent = s.goodTag;
       document.getElementById("memGoodText").textContent = s.goodText;
+    }
+    const INSTALL_PROMPTS = {
+      all: "Read https://memnos.net/start.md and set up Memnos on this machine for all my installed coding tools, then verify everything is healthy.",
+      claude: "Read https://memnos.net/start.md and set up Memnos on this machine for Claude Code, then verify everything is healthy.",
+      codex: "Read https://memnos.net/start.md and set up Memnos on this machine for Codex, then verify everything is healthy.",
+      gemini: "Read https://memnos.net/start.md and set up Memnos on this machine for Gemini CLI, then verify everything is healthy.",
+      cursor: "Read https://memnos.net/start.md and set up Memnos on this machine for Cursor, then verify everything is healthy.",
+    };
+    function setInstallPrompt(key, btn) {
+      const box = document.getElementById("installPromptBox");
+      if (box && INSTALL_PROMPTS[key]) box.textContent = INSTALL_PROMPTS[key];
+      btn.parentElement.querySelectorAll(".film-desk-tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+    }
+    function copyInstallPrompt() {
+      const box = document.getElementById("installPromptBox");
+      const btn = document.getElementById("copyInstallPromptBtn");
+      if (!box || !btn) return;
+      navigator.clipboard.writeText(box.textContent.trim()).then(() => {
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = "Copy prompt"; }, 1800);
+      }).catch(() => {});
     }
     function toggleHeroMode(mode, btn) {
       document.querySelectorAll(".hero-toggle-btn").forEach((b) => b.classList.remove("active"));
