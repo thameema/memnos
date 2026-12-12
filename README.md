@@ -1,38 +1,70 @@
-# memnos
+<p align="center">
+  <a href="https://memnos.net">
+    <img src="docs/og-image.png" alt="Memnos — Bring your AI subscriptions. Take your memory anywhere." width="100%" />
+  </a>
+</p>
 
-[![CI](https://github.com/thameema/memnos/actions/workflows/ci.yml/badge.svg)](https://github.com/thameema/memnos/actions/workflows/ci.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![Engine: PostgreSQL + pgvector](https://img.shields.io/badge/engine-PostgreSQL%20%2B%20pgvector-336791.svg)](#)
-[![Query-time LLM: none](https://img.shields.io/badge/query--time%20LLM-none-success.svg)](#)
-[![LoCoMo](https://img.shields.io/badge/LoCoMo%20full--10-64–65%25-success.svg)](benchmarks/README.md)
-[![LongMemEval](https://img.shields.io/badge/LongMemEval%20500q-78.4%25-success.svg)](#benchmarks-and-how-we-report-them)
-[![PyPI](https://img.shields.io/pypi/v/memnos.svg)](https://pypi.org/project/memnos/)
+<p align="center">
+  <a href="https://github.com/thameema/memnos/actions/workflows/ci.yml"><img src="https://github.com/thameema/memnos/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
+  <a href="https://github.com/thameema/memnos/releases/latest"><img src="https://img.shields.io/github/v/release/thameema/memnos?color=7c5cff" alt="Latest Release" /></a>
+  <a href="https://pypi.org/project/memnos/"><img src="https://img.shields.io/pypi/v/memnos.svg" alt="PyPI" /></a>
+  <img src="https://img.shields.io/badge/engine-PostgreSQL%20%2B%20pgvector-336791.svg" alt="Engine: PostgreSQL + pgvector" />
+  <img src="https://img.shields.io/badge/query--time%20LLM-none-success.svg" alt="Query-time LLM: none" />
+</p>
 
-**Git-aware, bi-temporal memory for AI coding agents — shared across Claude Code, Cursor, Codex & Windsurf on a single Postgres.**
+<p align="center">
+  <a href="https://memnos.net"><strong>Interactive Demo &amp; Site</strong></a> ·
+  <a href="https://memnos.net/blog-turn-500.html"><strong>Why Markdown Fails at Turn 500</strong></a> ·
+  <a href="https://memnos.net/blog-cross-harness.html"><strong>Cross-Harness Bus Architecture</strong></a> ·
+  <a href="https://memnos.net/pricing.html#cloud-access"><strong>Memnos Cloud (Early Access)</strong></a>
+</p>
+
+---
+
+### Bring your AI subscriptions. Take your memory anywhere.
+
+**Memnos** is a self-hosted, single-binary **memory engine and live coordination bus** for AI coding agents — shared across **Claude Code, Codex, Gemini CLI, Cursor, Windsurf, local LLMs, and custom apps** on a single PostgreSQL + `pgvector` database.
+
+Switch models or cancel subscriptions anytime without losing what your agents learned. Run multiple coding harnesses in parallel across local terminals and remote headless servers without copy-pasting between windows.
+
+### Install in 60 seconds
+
+**Option 1 — Paste one prompt into Claude Code, Codex, Gemini CLI, or Cursor:**
+
+> `Read https://memnos.net/start.md and set up Memnos on this machine for all my installed coding tools, then verify everything is healthy.`
+
+**Option 2 — Run from your terminal (macOS / Linux; Windows: `install.ps1`, or `uv tool install memnos`):**
 
 ```bash
-uv tool install memnos
-memnos setup && memnos start   # zero-Docker embedded Postgres + pgvector (~25 MB)
-memnos init                    # hydrate CLAUDE.md rules + 90d git history in <5s
-memnos agent-setup all         # wire hooks + MCP into Claude Code, Cursor, Codex, Windsurf
+curl -fsSL https://raw.githubusercontent.com/thameema/memnos/master/install.sh | sh
+memnos setup --embedded --local -y     # zero-Docker embedded Postgres + pgvector + local models
+memnos start                           # background server on http://127.0.0.1:8900
+memnos init                            # ingest CLAUDE.md / AGENTS.md rules + recent git history
+memnos agent-setup all --namespace auto # wire hooks + MCP into every installed harness
+memnos app                             # optional: launch native MEMNOS Desktop window (~5.6 MB)
 ```
 
 ### Why Developers Use `memnos` Daily
 
-- **Git-Anchored Provenance (`code_anchors`)** — Links decisions and fixes to exact `(file_path, blob_sha, identifiers)`. When a referenced symbol changes or a file is deleted, recall automatically warns `(code changed: <file> modified since recorded)` instead of feeding stale advice to your agent.
-- **Bi-Temporal Supersession** — When your architecture or config changes, `memnos` closes out (`valid_to`) the old fact instead of piling up contradictory notes. Zero LLM calls on the recall path (`<50ms` hybrid RRF + ONNX cross-encoder rerank).
-- **Structured Fix Memory (`memnos fix` / `record_fix`)** — Capture `Symptom / Cause / Fix / Verify` debugging solutions that automatically receive a bounded rank boost when a future session hits a matching stack trace or error.
-- **5-Second Cold-Start Repo Hydration (`memnos init`)** — Ingests `CLAUDE.md` / `AGENTS.md` / `.cursorrules` as verbatim pinned constraints and your last 90 days of `git log` commits with zero LLM cost.
-- **Multi-Agent Coordination & Auditable Recall (`memnos explain`)** — Built-in agent sessions, pub/sub channels, work-item leases, XML-escaped `<memnos:peer_memory>` untrusted data envelopes for cross-agent safety, and `memnos explain` to inspect every pinned constraint, score, and latency stage injected into your prompt.
+- **Bi-Temporal Supersession (`valid_from` / `valid_to`)** — When an architecture decision or config changes, `memnos` closes out the old fact inside a Postgres transaction with an advisory lock instead of piling up contradictions in a flat markdown file. Historical rows stay auditable; recall serves what is true *now*.
+- **Git-Anchored Provenance (`code_anchors`)** — Links facts to `(file_path, blob_sha, identifiers)`. When a referenced file changes or disappears, recall flags `(code changed: <file> modified since recorded)` before your agent acts on stale advice.
+- **Six-Arm Hybrid Recall, Zero Query-Time LLM Calls** — Runs pinned rules, semantic facts, verbatim turns, episodes, 2-hop entity graph traversal, and date-range lookup in parallel, fused with RRF and reranked by a local cross-encoder. Inspect every score and latency stage with `memnos explain`.
+- **Cross-Harness Live Coordination Bus** — Give every Claude Code, Codex, and Gemini session an `@handle`, subscribe to `#channels`, pass structured `@inbox` handoffs, acquire unique-index work `leases`, and wake idle or remote **headless** agents (`memnos wake-daemon --backend headless`) over outbound-only SSE with zero inbound firewall ports.
+- **MEMNOS Desktop (`memnos app`)** — A lightweight native window to watch live `#channels`, online `@handles`, active leases, and run "Ask MEMNOS" briefings across namespaces.
+- **Scoped Governance & Encrypted Vault** — Namespace ACLs, per-agent tokens, server-stamped authorship, audit log, and AES-256-GCM secret shielding — all included in the Apache-2.0 open-source build.
 
-| Capability | `CLAUDE.md` / `.cursorrules` | Generic Vector Memory (`mem0` / `Supermemory`) | **memnos** |
+| Capability | `CLAUDE.md` / `MEMORY.md` | Generic Vector Memory | **memnos** |
 | :--- | :--- | :--- | :--- |
-| **Setup & Infra** | Manual markdown file | Cloud API or multi-DB stack (Vector + Graph) | **1 command** (`uv tool install memnos`, embedded PG) |
-| **When Facts Change** | Manual edits or stale rules | Returns both old & new facts as equals | **Bi-temporal supersession** (`valid_to` + stale-turn demotion) |
-| **When Code Changes** | Silently drifts from code | No git or symbol awareness | **`code_anchors` (`blob_sha` + symbol diff drift alerts)** |
-| **Query-Time LLM Cost** | $0 (loads entire file every turn) | Often requires LLM rerank/summarization | **$0 / 0 LLM calls** (hybrid vector+BM25 + local ONNX rerank) |
-| **Multi-Agent Bus** | None | None | **Sessions, pub/sub channels, inbox, leases & peer envelopes** |
+| **Setup & Infra** | Manual markdown file per tool | Cloud API or multi-DB stack | **Single binary**, embedded Postgres (no Docker) |
+| **When Facts Change** | Contradictions accumulate | Old & new returned together | **Bi-temporal supersession** (`valid_to` + advisory lock) |
+| **When Code Changes** | Silently drifts | No git awareness | **`code_anchors` (`blob_sha` drift alerts)** |
+| **Query-Time LLM Cost** | $0 (loads full file every turn) | Often runs LLM rerank/summary | **$0 / 0 query-time LLM calls** (hybrid SQL + local reranker) |
+| **Multi-Harness Bus** | None | None | **`@handles`, `#channels`, leases & outbound SSE wake-ups** |
+
+> **Engineering Deep Dives:**
+> - [Why Markdown Files Fail Coding Agents at Turn 500 (and What We Built on Postgres Instead)](https://memnos.net/blog-turn-500.html)
+> - [How We Made Claude Code, Codex, and Gemini Coordinate Over Postgres (No Agent Framework)](https://memnos.net/blog-cross-harness.html)
 
 ![memnos supersession demo](docs/assets/supersession-demo.gif)
 
@@ -163,7 +195,7 @@ Full walkthrough: [`QUICKSTART.md`](QUICKSTART.md) · Windows:
 - **One engine.** Everything lives in a single PostgreSQL + pgvector — no second vector
   store, no graph database to run, scale, secure, or back up.
 - **No LLM at query time.** Recall is one embedding lookup (fully on-device in local
-  mode), hybrid search (pgvector HNSW + BM25, fused with RRF), a local ONNX cross-encoder
+  mode), hybrid search (pgvector HNSW + BM25, fused with RRF), a local cross-encoder
   rerank, then quota/timeline/entity guarantees. No generative call — fast, cheap,
   deterministic.
 - **Governed by default.** Token auth, namespace ACLs, audit log, usage/cost ledger,

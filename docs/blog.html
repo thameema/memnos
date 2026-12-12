@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Engineering Blog — Memnos</title>
+  <meta name="description" content="Technical deep dives on bi-temporal agent memory, zero-LLM hybrid recall, and cross-harness coordination over PostgreSQL." />
+  <link rel="icon" href="media/memnos-logo.svg" type="image/svg+xml" />
+  <link rel="canonical" href="https://memnos.net/blog.html" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://memnos.net/blog.html" />
+  <meta property="og:title" content="Engineering Blog — Memnos" />
+  <meta property="og:description" content="Technical deep dives on bi-temporal agent memory, zero-LLM hybrid recall, and cross-harness coordination over PostgreSQL." />
+  <meta property="og:image" content="https://memnos.net/og-image.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-K7M6RWTW1P"></script>
+  <script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-K7M6RWTW1P');</script>
+  <link rel="stylesheet" href="site.css" />
+  <style>
+    .blog-list { display: grid; grid-template-columns: 1fr; gap: 24px; max-width: 820px; }
+    .blog-card {
+      display: block; text-decoration: none; color: inherit;
+      background: #ffffff; border: 1px solid var(--hairline-strong); border-radius: 18px;
+      padding: 32px; transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+    }
+    .blog-card:hover {
+      border-color: var(--accent); transform: translateY(-2px);
+      box-shadow: 0 14px 34px rgba(17, 17, 24, 0.06);
+    }
+    .blog-meta { font-size: 13px; color: var(--ink-3); margin-bottom: 10px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .blog-tag { font-size: 12px; font-weight: 600; color: var(--accent); background: rgba(124, 92, 255, 0.08); padding: 3px 10px; border-radius: 999px; }
+    .blog-card h2 { font-size: 26px; line-height: 1.22; letter-spacing: -0.025em; margin-bottom: 12px; color: var(--ink); }
+    .blog-card p { font-size: 15.5px; line-height: 1.6; color: var(--ink-2); margin-bottom: 16px; }
+    .blog-read { font-size: 14px; font-weight: 600; color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div id="site-header-mount"></div>
+
+  <main>
+    <section class="band band-light band-hero" style="padding-bottom: 40px;">
+      <div class="wrap">
+        <span class="eyebrow-label">Engineering Blog</span>
+        <h1 class="t-hero" style="max-width: 22ch; margin-bottom: 14px;">Notes from building Memnos.</h1>
+        <p class="t-lead" style="max-width: 60ch;">
+          Source-grounded architecture posts on agent memory, bi-temporal supersession, and coordinating coding agents across harnesses on plain PostgreSQL.
+        </p>
+      </div>
+    </section>
+
+    <section class="band band-subtle" style="border-bottom: none; padding-top: 48px;">
+      <div class="wrap">
+        <div class="blog-list">
+          <a href="blog-turn-500.html" class="blog-card">
+            <div class="blog-meta">
+              <span>December 11, 2026</span>
+              <span>·</span>
+              <span>7 min read</span>
+              <span class="blog-tag">Memory Internals</span>
+            </div>
+            <h2>Why Markdown Files Fail Coding Agents at Turn 500 (and What We Built on Postgres Instead)</h2>
+            <p>
+              Four storage failures developers hit with CLAUDE.md and MEMORY.md — contradiction rot, compaction amnesia, stale code advice, and subscription lock-in — and how bi-temporal supersession, 6-arm hybrid recall, and git code anchors address them in v0.2.8.
+            </p>
+            <span class="blog-read">Read article →</span>
+          </a>
+
+          <a href="blog-cross-harness.html" class="blog-card">
+            <div class="blog-meta">
+              <span>December 11, 2026</span>
+              <span>·</span>
+              <span>7 min read</span>
+              <span class="blog-tag">Multi-Agent Bus</span>
+            </div>
+            <h2>How We Made Claude Code, Codex, and Gemini Coordinate Over Postgres (No Agent Framework)</h2>
+            <p>
+              Keep the terminals and AI subscriptions you already use, and let agents coordinate directly through @handles, #channels, advisory work leases, outbound-only SSE wakeups, and headless remote workers.
+            </p>
+            <span class="blog-read">Read article →</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="shell.js"></script>
+</body>
+</html>

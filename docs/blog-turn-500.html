@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Why Markdown Files Fail Coding Agents at Turn 500 — Memnos</title>
+  <meta name="description" content="Where flat memory files break across weeks of coding — contradiction rot, compaction amnesia, stale code advice, and subscription lock-in — and what we built on Postgres instead." />
+  <link rel="icon" href="media/memnos-logo.svg" type="image/svg+xml" />
+  <link rel="canonical" href="https://memnos.net/blog-turn-500.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://memnos.net/blog-turn-500.html" />
+  <meta property="og:title" content="Why Markdown Files Fail Coding Agents at Turn 500 (and What We Built on Postgres Instead)" />
+  <meta property="og:description" content="Contradiction rot, compaction amnesia, stale code advice, and subscription lock-in — and how bi-temporal supersession, 6-arm recall, and git code anchors fix them." />
+  <meta property="og:image" content="https://memnos.net/og-image.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-K7M6RWTW1P"></script>
+  <script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-K7M6RWTW1P');</script>
+  <link rel="stylesheet" href="site.css" />
+  <style>
+    .article-wrap { max-width: 740px; margin: 0 auto; padding: 0 20px; }
+    .article-body { font-size: 17px; line-height: 1.72; color: var(--ink-2); }
+    .article-body h2 { font-size: 27px; line-height: 1.25; letter-spacing: -0.025em; color: var(--ink); margin: 44px 0 14px; }
+    .article-body h3 { font-size: 20px; line-height: 1.3; letter-spacing: -0.015em; color: var(--ink); margin: 30px 0 10px; }
+    .article-body p { margin: 0 0 18px; }
+    .article-body ul { margin: 0 0 20px; padding-left: 22px; }
+    .article-body li { margin-bottom: 9px; }
+    .article-body strong { color: var(--ink); font-weight: 600; }
+    .article-body code {
+      font-family: var(--font-mono); font-size: 0.88em;
+      background: rgba(17, 17, 24, 0.055); padding: 2px 6px; border-radius: 5px; color: var(--ink);
+    }
+    .article-body pre {
+      background: #0e0e15; color: #ececf5; border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 12px; padding: 18px 20px; overflow-x: auto; margin: 20px 0 24px;
+      font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6;
+    }
+    .article-body pre code { background: none; padding: 0; color: inherit; font-size: inherit; }
+    .article-body blockquote {
+      border-left: 3px solid var(--accent); margin: 22px 0; padding: 12px 18px;
+      background: rgba(124, 92, 255, 0.06); border-radius: 0 10px 10px 0; color: var(--ink);
+      font-family: var(--font-mono); font-size: 14.5px;
+    }
+    .article-table { width: 100%; border-collapse: collapse; margin: 22px 0 26px; font-size: 15px; }
+    .article-table th, .article-table td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--hairline-strong); }
+    .article-table th { font-weight: 600; color: var(--ink); background: var(--bg-subtle); }
+    .article-cta {
+      margin-top: 48px; padding: 28px 30px; border-radius: 16px;
+      background: #0e0e15; color: #ffffff; border: 1px solid rgba(156,132,255,0.28);
+    }
+    .article-cta h3 { color: #ffffff; margin: 0 0 8px; font-size: 21px; }
+    .article-cta p { color: #c4c4d8; margin: 0 0 18px; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <div id="site-header-mount"></div>
+
+  <main>
+    <article>
+      <section class="band band-light" style="padding: 112px 0 42px; border-bottom: 1px solid var(--hairline);">
+        <div class="article-wrap">
+          <div style="margin-bottom: 18px; font-size: 13.5px; color: var(--ink-3);">
+            <a href="blog.html" class="text-link">← Engineering Blog</a> &nbsp;·&nbsp; December 11, 2026 &nbsp;·&nbsp; 7 min read
+          </div>
+          <h1 class="t-h1" style="margin-bottom: 16px; letter-spacing: -0.03em;">
+            Why Markdown Files Fail Coding Agents at Turn 500 (and What We Built on Postgres Instead)
+          </h1>
+          <p class="t-lead" style="margin: 0; color: var(--ink-2);">
+            Where flat memory files break across weeks of coding, how bi-temporal supersession, 6-arm recall, and git code anchors address them in Memnos v0.2.8, and where the design still has holes.
+          </p>
+        </div>
+      </section>
+
+      <section class="band band-light" style="padding: 46px 0 84px; border-bottom: none;">
+        <div class="article-wrap article-body">
+          <p>A fresh Claude Code session with a good <code>CLAUDE.md</code> feels great. At turn 20 the agent knows your test command, your branch rules, and that you hate default exports. At turn 500, across three weeks and four repos, something different happens, and most of us have seen it without naming it.</p>
+
+          <p>This post covers where flat memory files break, what we built to replace them (Memnos, Apache-2.0, on Postgres), and where the design still has holes. Every claim about internals below comes from the source for v0.2.8.</p>
+
+          <h2>Four failures you have probably already hit</h2>
+
+          <p><strong>1. Contradiction rot.</strong> In March you wrote "payments-sync uses the v1 webhook signature" into <code>CLAUDE.md</code>. In May you migrated to v2 and appended a line saying so. Now the file holds both. The model sees two rules with equal authority, and which one wins depends on wording and position. Nobody deleted the old line because deleting feels risky, and the file only grows.</p>
+
+          <p><strong>2. Compaction amnesia.</strong> Long sessions get compacted. The summary keeps the shape of the work and drops the reasoning: why you rejected the queue-based design, which migration you already ran, which flag you tried and abandoned. You find out about the loss when the agent proposes the rejected design again, politely and confidently.</p>
+
+          <p><strong>3. Stale code advice.</strong> A note says "the retry logic lives in <code>sync/retry.py</code>, see <code>backoff()</code>". Someone renamed the function two weeks ago. A markdown file has no way to know. The agent trusts it, edits the wrong place, and you spend ten minutes figuring out why.</p>
+
+          <p><strong>4. Memory that stays with the subscription.</strong> Whatever your agent learned about your project lives inside one tool's memory format. You pay for Claude Code today, and maybe Codex or Gemini CLI next month because a model got better at your language. Switching resets what the agent knows. Memory should belong to you, not to the harness.</p>
+
+          <p>None of these are model failures. They are storage failures: an append-only text blob has no notion of "this replaced that", no link to the code it describes, and no portability.</p>
+
+          <h2>What we built instead</h2>
+
+          <p>Memnos is a single binary with a local server. It stores memory in PostgreSQL with pgvector. By default it runs its own embedded Postgres, so there is no Docker step, or you can point it at a Postgres you already run. Agents reach it through hooks (Claude Code, Cursor, Antigravity) and MCP tools (anything that speaks MCP).</p>
+
+          <p>Three design choices handle the failures above.</p>
+
+          <h3>Bi-temporal supersession</h3>
+
+          <p>Facts carry <code>valid_from</code> and <code>valid_to</code>. When a new fact arrives with the same subject and predicate as a live one but a different object, the write path closes the old row instead of adding a contradiction next to it.</p>
+
+          <p>In <code>store.rs</code> that is one <code>UPDATE</code> on the <code>semantic</code> table that sets <code>valid_to</code> on matching live rows. A few details matter, because naive supersession corrupts data:</p>
+
+          <ul>
+            <li>The update takes a Postgres advisory transaction lock keyed on <code>(namespace, subject, predicate)</code>, so two agents writing opposite facts at once serialize instead of both winning.</li>
+            <li>It only supersedes rows observed earlier than the new fact. If a fact observed <em>later</em> is already live, the arriving one is the stale one, and the code handles that mirror case too.</li>
+            <li>Statements that read as historical ("we used to use v1") do not supersede anything unless they carry an explicit date.</li>
+            <li>Near-duplicate restatements are caught first. If the new text matches a live fact within a small cosine distance and carries the same hard identifiers (versions, ports, numbers), the existing row gets a restatement counter bump instead of a new row.</li>
+          </ul>
+
+          <p>Old facts are not deleted. They get a <code>valid_to</code>, so "what did we believe in March?" still has an answer, and recall filters to currently-valid facts by default. The audit trail stays and the contradiction goes.</p>
+
+          <p>Pinned rules are a separate lane. Things you mark as constraints (<code>memnos constraint add</code>, or <code>CLAUDE.md</code> content ingested by <code>memnos init</code>) are returned verbatim and are not subject to semantic ranking.</p>
+
+          <h3>Six recall arms in parallel, no LLM at query time</h3>
+
+          <p>Recall in <code>store.rs</code> launches six queries concurrently:</p>
+
+          <table class="article-table">
+            <thead>
+              <tr><th>Arm</th><th>What it reads</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>pins_arm</code></td><td>Pinned constraints for the namespace and its ancestors</td></tr>
+              <tr><td><code>sem_arm</code></td><td>Extracted facts, vector search plus full-text search</td></tr>
+              <tr><td><code>raw_arm</code></td><td>Verbatim turns, vector plus full-text</td></tr>
+              <tr><td><code>epi_arm</code></td><td>Episode summaries, vector plus full-text</td></tr>
+              <tr><td><code>ent_arm</code></td><td>Entity graph: a recursive CTE walking up to two hops from entities named in the query</td></tr>
+              <tr><td><code>tl_arm</code></td><td>Time-bounded lookup when the query has a date intent ("last Tuesday")</td></tr>
+            </tbody>
+          </table>
+
+          <p>Candidates from the fact arms are fused with reciprocal rank fusion, then a local cross-encoder reranks them under a time budget. Each arm reports its own latency, and if an arm errors or the reranker is still warming up, recall degrades and records why instead of failing the whole call. <code>memnos explain</code> shows what each arm contributed to the context your agent received.</p>
+
+          <p>"No LLM at query time" needs a precise statement, because it is easy to oversell:</p>
+
+          <ul>
+            <li>Recall itself makes no generation calls. Ranking uses SQL, full-text search, a vector index, and a local cross-encoder.</li>
+            <li>The query still has to be embedded. With local embeddings (a one-time download of roughly 1 GB for the embedder and reranker) that happens on your machine. If you choose an OpenAI key instead, query text goes to OpenAI's embeddings endpoint.</li>
+            <li>Fact extraction on the write path does use a model. It needs an OpenAI key or any OpenAI-compatible endpoint you configure (Ollama, vLLM, LM Studio). <code>memnos init</code>, which ingests your rules files and recent git history, does not.</li>
+          </ul>
+
+          <p>So the cost profile is: a model call when memory is written, none when it is read.</p>
+
+          <h3>Code anchors</h3>
+
+          <p>When a stored fact mentions files or identifiers, Memnos records <code>code_anchors</code>: the file path, the git blob SHA of that file at the time, and the identifiers mentioned (function names, snake_case and CamelCase symbols). At recall, given a repo root, it recomputes the blob SHA. If the file changed or disappeared, the recalled line carries a notice: <code>(code changed: &lt;file&gt; modified since recorded)</code>.</p>
+
+          <p>That does not fix the stale note. It makes the staleness visible at the moment the agent would have trusted it, which is enough to send the agent to read the file before acting.</p>
+
+          <h2>Honest limits</h2>
+
+          <ul>
+            <li><strong>Capture is deterministic only where there are hooks.</strong> On Claude Code the lifecycle hooks record both sides of every turn. For clients that let you set a base URL, <code>memnos proxy</code> can sit in the path. Through plain MCP, capture is discretionary: the model decides when to call <code>remember</code>. ChatGPT and Claude Desktop cannot be cleanly auto-captured today, so MCP is the only route there, with the gaps that implies.</li>
+            <li><strong>Supersession depends on extraction.</strong> If the extractor does not produce a clean subject and predicate for a fact, there is nothing to match on, and two phrasings of the same decision can coexist until a pinned constraint or a manual delete resolves it.</li>
+            <li><strong>Code drift detection needs a path.</strong> Anchors are only extracted when the text names a file or symbol, and drift is only checked when the client provides a repo root.</li>
+            <li><strong>The local model download is real.</strong> About 1 GB on first setup if you pick local embeddings.</li>
+            <li><strong>It is one more daemon.</strong> If you want zero processes, a markdown file wins on simplicity.</li>
+          </ul>
+
+          <h2>Try it in about a minute</h2>
+
+<pre><code>curl -fsSL https://raw.githubusercontent.com/thameema/memnos/master/install.sh | sh
+memnos setup --embedded --local -y     # embedded Postgres + pgvector, local embeddings
+memnos start
+memnos init                            # ingest CLAUDE.md / AGENTS.md rules + recent git history
+memnos agent-setup all --namespace auto   # wire hooks + MCP into the harnesses you have installed</code></pre>
+
+          <p>(The local model download adds time on the first run. Windows has an <code>install.ps1</code>, and <code>uv tool install memnos</code> also works.)</p>
+
+          <p>Then check supersession yourself:</p>
+
+<pre><code>memnos remember "payments-sync verifies webhooks with signature scheme v1" --namespace proj:payments-sync
+memnos remember "payments-sync now verifies webhooks with signature scheme v2" --namespace proj:payments-sync
+memnos recall "how does payments-sync verify webhooks?" --namespace proj:payments-sync
+memnos explain --limit 1</code></pre>
+
+          <p>You can also paste this into Claude Code, Codex, Gemini CLI or Cursor and let the agent do the setup:</p>
+
+          <blockquote>Read https://memnos.net/start.md and set up Memnos for this machine.</blockquote>
+
+          <h2>Why this keeps your memory portable</h2>
+
+          <p>Because memory sits in a Postgres you control, and agents reach it over hooks and MCP, the harness is replaceable. Claude Code, Codex, Gemini CLI and Cursor can read and write the same namespace. When you change which subscription you pay for, you change the client and the memory stays where it was. That is the part we care most about: bring the AI subscriptions you already have, and take the memory with you.</p>
+
+          <div class="article-cta">
+            <h3>Explore the source on GitHub</h3>
+            <p>Apache-2.0 open source. If a failure mode above matches something you have hit and we missed it, open an issue — those reports shape what we build next.</p>
+            <div class="btn-row">
+              <a href="https://github.com/thameema/memnos" class="btn-primary">View thameema/memnos on GitHub</a>
+              <a href="blog-cross-harness.html" class="btn-secondary">Next: Cross-Harness Coordination →</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </article>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="shell.js"></script>
+</body>
+</html>

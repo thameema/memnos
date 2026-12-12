@@ -31,6 +31,24 @@
     <priority>0.9</priority>
   </url>
   <url>
+    <loc>https://memnos.net/blog.html</loc>
+    <lastmod>2026-12-11</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.9</priority>
+  </url>
+  <url>
+    <loc>https://memnos.net/blog-turn-500.html</loc>
+    <lastmod>2026-12-11</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.9</priority>
+  </url>
+  <url>
+    <loc>https://memnos.net/blog-cross-harness.html</loc>
+    <lastmod>2026-12-11</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.9</priority>
+  </url>
+  <url>
     <loc>https://memnos.net/llms.txt</loc>
     <lastmod>2026-12-11</lastmod>
     <changefreq>weekly</changefreq>

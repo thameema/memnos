@@ -10,12 +10,17 @@
     { href: "index.html#coordination", label: "Coordination", match: "__coord__" },
     { href: "desktop.html", label: "Desktop", match: "desktop.html" },
     { href: "platform.html", label: "For Platforms", match: "platform.html" },
+    { href: "blog.html", label: "Blog", match: "blog" },
     { href: "pricing.html", label: "Pricing", match: "pricing.html" },
   ];
 
   const navLinksHtml = navItems
     .map((item) => {
-      const current = pageKey === item.match ? ' aria-current="page"' : "";
+      const isMatch =
+        item.match === "blog"
+          ? pageKey.startsWith("blog")
+          : pageKey === item.match;
+      const current = isMatch ? ' aria-current="page"' : "";
       return `<a href="${item.href}"${current}>${item.label}</a>`;
     })
     .join("");
@@ -75,6 +80,7 @@
           <h4>Why Memnos</h4>
           <ul>
             <li><a href="why-memnos.html">Architecture review</a></li>
+            <li><a href="blog.html">Engineering blog</a></li>
             <li><a href="platform.html">For Platforms</a></li>
             <li><a href="index.html#explainer">Interactive demo</a></li>
             <li><a href="pricing.html#self-hosted">Open-source edition</a></li>

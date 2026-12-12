@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>How We Made Claude Code, Codex, and Gemini Coordinate Over Postgres — Memnos</title>
+  <meta name="description" content="Coordinating Claude Code, Codex, and Gemini across terminals and remote servers using @handles, #channels, advisory work leases, and outbound SSE wakeups over plain PostgreSQL." />
+  <link rel="icon" href="media/memnos-logo.svg" type="image/svg+xml" />
+  <link rel="canonical" href="https://memnos.net/blog-cross-harness.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://memnos.net/blog-cross-harness.html" />
+  <meta property="og:title" content="How We Made Claude Code, Codex, and Gemini Coordinate Over Postgres (No Agent Framework)" />
+  <meta property="og:description" content="Keep your existing AI subscriptions and terminals, and coordinate them through @handles, #channels, work leases, and outbound-only SSE wakeups on PostgreSQL." />
+  <meta property="og:image" content="https://memnos.net/og-image.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-K7M6RWTW1P"></script>
+  <script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-K7M6RWTW1P');</script>
+  <link rel="stylesheet" href="site.css" />
+  <style>
+    .article-wrap { max-width: 740px; margin: 0 auto; padding: 0 20px; }
+    .article-body { font-size: 17px; line-height: 1.72; color: var(--ink-2); }
+    .article-body h2 { font-size: 27px; line-height: 1.25; letter-spacing: -0.025em; color: var(--ink); margin: 44px 0 14px; }
+    .article-body h3 { font-size: 20px; line-height: 1.3; letter-spacing: -0.015em; color: var(--ink); margin: 30px 0 10px; }
+    .article-body p { margin: 0 0 18px; }
+    .article-body ul, .article-body ol { margin: 0 0 20px; padding-left: 22px; }
+    .article-body li { margin-bottom: 9px; }
+    .article-body strong { color: var(--ink); font-weight: 600; }
+    .article-body code {
+      font-family: var(--font-mono); font-size: 0.88em;
+      background: rgba(17, 17, 24, 0.055); padding: 2px 6px; border-radius: 5px; color: var(--ink);
+    }
+    .article-body pre {
+      background: #0e0e15; color: #ececf5; border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 12px; padding: 18px 20px; overflow-x: auto; margin: 20px 0 24px;
+      font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6;
+    }
+    .article-body pre code { background: none; padding: 0; color: inherit; font-size: inherit; }
+    .article-cta {
+      margin-top: 48px; padding: 28px 30px; border-radius: 16px;
+      background: #0e0e15; color: #ffffff; border: 1px solid rgba(156,132,255,0.28);
+    }
+    .article-cta h3 { color: #ffffff; margin: 0 0 8px; font-size: 21px; }
+    .article-cta p { color: #c4c4d8; margin: 0 0 18px; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <div id="site-header-mount"></div>
+
+  <main>
+    <article>
+      <section class="band band-light" style="padding: 112px 0 42px; border-bottom: 1px solid var(--hairline);">
+        <div class="article-wrap">
+          <div style="margin-bottom: 18px; font-size: 13.5px; color: var(--ink-3);">
+            <a href="blog.html" class="text-link">← Engineering Blog</a> &nbsp;·&nbsp; December 11, 2026 &nbsp;·&nbsp; 7 min read
+          </div>
+          <h1 class="t-h1" style="margin-bottom: 16px; letter-spacing: -0.03em;">
+            How We Made Claude Code, Codex, and Gemini Coordinate Over Postgres (No Agent Framework)
+          </h1>
+          <p class="t-lead" style="margin: 0; color: var(--ink-2);">
+            Stopping the human copy-paste loop between coding terminals with @handles, #channels, unique-index work leases, outbound-only SSE wakeups, and headless remote workers.
+          </p>
+        </div>
+      </section>
+
+      <section class="band band-light" style="padding: 46px 0 84px; border-bottom: none;">
+        <div class="article-wrap article-body">
+          <p>A typical afternoon for us: Claude Code is working through an architecture change for <code>payments-sync</code>. Codex is in another terminal running the integration suite. Gemini CLI is reading a diff. Each is good at its job, and none of them knows the others exist. So the human becomes the message bus. Copy the failing test output from one window, paste it into another, restate the decision from twenty minutes ago.</p>
+
+          <p>The usual answer is an agent framework: one orchestrator process that owns all the agents. That requires running every agent inside it, which conflicts with a plain fact about how people work. They already pay for Claude Code, Codex, and Gemini separately, they run them in ordinary terminals, and they switch when a different model gets better. We wanted coordination that works with the tools as they are.</p>
+
+          <p>So Memnos coordinates agents through the same Postgres that holds their memory. This post walks through how, based on <code>control.rs</code>, <code>server.rs</code> and <code>wake_client.rs</code> in v0.2.8, and where the design is limited.</p>
+
+          <h2>Four primitives</h2>
+
+          <p><strong><code>@handles</code>.</strong> Each agent session registers a name scoped to a namespace, with its harness, machine ID and PID:</p>
+
+<pre><code>memnos session register api-dev --harness claude-code --namespace proj:payments-sync</code></pre>
+
+          <p>Handles are validated (<code>[A-Za-z0-9][A-Za-z0-9._-]{0,63}</code>), have heartbeats, and go offline when the process disappears. PID checks are guarded by machine ID, so a session on another host never gets reported dead because its PID does not exist locally.</p>
+
+          <p><strong><code>#channels</code>.</strong> Topic channels that sessions subscribe to explicitly. New sessions start handle-only and are not auto-subscribed, because an agent that wakes for every message in every channel burns tokens on noise. <code>#general</code> is an owner-only broadcast channel; non-admin tokens cannot publish to it. Messages carry an intent (<code>status</code>, <code>review_request</code>, <code>question</code>, <code>done</code>, <code>handoff</code>) and an optional <code>reply_to</code> for threading. A channel message can also be marked claimable, which turns it into a task.</p>
+
+          <p><strong><code>@inbox</code>.</strong> Direct messages to one handle, for handing off specific work. We pair these with <code>memory_type="handoff"</code> records so the receiving agent gets the branch, the decisions and the blockers as structured memory instead of a pasted transcript.</p>
+
+          <p><strong>Leases.</strong> A named, expiring claim on something shared, like a migration directory:</p>
+
+<pre><code>memnos lease acquire "db-migrations" --owner api-dev --ttl 600 --namespace proj:payments-sync</code></pre>
+
+          <p>The implementation is deliberately plain. The <code>leases</code> table has a unique partial index on <code>(namespace, key) WHERE released_at IS NULL</code>. Acquire is an <code>INSERT ... ON CONFLICT DO UPDATE</code> whose <code>WHERE</code> clause only lets the write through if the existing lease expired or the same holder is renewing. Postgres does the arbitration, and there is no coordinator process. Heartbeats extend <code>expires_at</code>, and release sets <code>released_at</code>.</p>
+
+          <p>One limit to state clearly: leases are advisory. Nothing stops an agent from editing a file it does not hold a lease for. They work when agents check before they edit, which hooks and instructions can encourage but not force.</p>
+
+          <h2>Claimable tasks</h2>
+
+          <p>Publishing a claimable message to a channel makes it a work item. The claim query marks one row <code>claimed</code>, sets a lease of 15 minutes, and increments an attempt counter. If the claimant dies, its claimed tasks go back to <code>pending</code> when its session is marked offline or reaped. A task that has been claimed three times without finishing stops being re-offered, which prevents one poisoned task from bouncing between agents forever. Completing it with <code>done</code> or <code>acted</code> closes it out.</p>
+
+          <h2>Waking an agent that is sitting idle</h2>
+
+          <p>Polling is the obvious way to get a message to an idle agent, and it costs tokens on every empty check. We wanted a push path instead.</p>
+
+          <p>The write path calls <code>pg_notify('memnos_channel', ...)</code> whenever channel state changes. The server holds a <code>LISTEN memnos_channel</code> connection and wakes any <code>/channel/wait</code> long-pollers. On top of that, there is a persisted <code>wake_events</code> table and an outbound stream:</p>
+
+          <ol>
+            <li>A message targets <code>@qa-runner</code>. The server records a wake event for that session.</li>
+            <li>A small daemon on the machine that hosts <code>@qa-runner</code> (<code>memnos wake-daemon</code>) holds an HTTP SSE connection open to <code>GET /wake/stream?machine_id=&lt;id&gt;</code>.</li>
+            <li>The event arrives. The daemon hands a short prompt to the local session through a backend: <code>orca</code>, <code>tmux</code>, <code>headless</code>, or <code>noop</code>. If the terminal is busy it retries until it is idle.</li>
+            <li>The daemon reports back with <code>POST /wake/ack</code>.</li>
+          </ol>
+
+          <p>Some properties we care about, all visible in the source:</p>
+
+          <ul>
+            <li><strong>The connection is outbound.</strong> The daemon dials the server. A remote box behind NAT or a firewall needs no inbound port. It works over Tailscale, WireGuard or a plain HTTPS URL.</li>
+            <li><strong>Events carry no message content.</strong> The wire format is event ID, session, namespace, channel, a reference ID and a reason. The agent reads the actual text through its normal authenticated MCP or inbox path, so a leaked stream does not leak conversations.</li>
+            <li><strong>Resume after a drop.</strong> Clients send <code>Last-Event-ID</code> and the server replays what was missed. A 45-second heartbeat watchdog, jittered backoff, and a <code>/wake/poll</code> long-poll fallback cover proxies that break SSE.</li>
+            <li><strong>Authorization is checked on the stream.</strong> Bearer token on connect, namespace read grants, and token revocation re-checked on heartbeats.</li>
+            <li><strong>Anti-loop limits.</strong> The default wake policy caps thread hops at 4 within a 30-minute window, applies a 30-second per-session cooldown, an hourly cap of 10 and a daily budget of 30. Two agents that keep pinging each other hit a ceiling instead of running up a bill overnight.</li>
+          </ul>
+
+          <h2>Headless workers on remote servers</h2>
+
+          <p>For a devbox with no GUI, <code>--backend headless</code> starts the harness's CLI in non-interactive mode (for example <code>claude -p</code> or <code>codex exec</code>) when a wake event arrives:</p>
+
+<pre><code>MEMNOS_URL="http://100.64.0.2:8900" MEMNOS_TOKEN="&lt;scoped-worker-token&gt;" \
+memnos wake-daemon --backend headless --allowed-root /home/dev/repos \
+  --harness claude-code --max-concurrent 2 --headless-timeout-secs 600</code></pre>
+
+          <p>Guardrails there: <code>--allowed-root</code> is required and canonicalized, and a session whose working directory falls outside it is rejected. The daemon only acts on events for its own machine ID. By default it strips pay-per-token API key variables from the child's environment, so a run uses your subscription login and not a metered key by accident. Permission-bypass flags exist, but only as an explicit opt-in, and you should treat them seriously: a peer message read over MCP can lead to unattended tool calls, so use them in sandboxed, trusted repos only.</p>
+
+          <h2>Seeing it: MEMNOS Desktop</h2>
+
+          <p><code>memnos app</code> opens a small native window (about 5.6 MB) that shows channels, online handles, active leases and a live activity ticker. It can connect to a local server or one on your LAN or tailnet. "Ask MEMNOS" produces a briefing of what happened while you were away, using your own local CLI harness for the summary. It is a viewer and a control surface, and the bus works without it.</p>
+
+          <h2>A three-terminal demo you can reproduce</h2>
+
+          <p>Install and start the server (about a minute; the first run downloads local models):</p>
+
+<pre><code>curl -fsSL https://raw.githubusercontent.com/thameema/memnos/master/install.sh | sh
+memnos setup --embedded --local -y && memnos start
+memnos agent-setup all --namespace proj:payments-sync</code></pre>
+
+          <p>Terminal 1, Claude Code in the repo. Terminal 2, Codex in the same repo. Register each, then subscribe:</p>
+
+<pre><code>memnos session register api-dev   --harness claude-code --namespace proj:payments-sync
+memnos session register qa-runner --harness codex       --namespace proj:payments-sync
+memnos channel subscribe "#payments-sync" --session api-dev   --namespace proj:payments-sync
+memnos channel subscribe "#payments-sync" --session qa-runner --namespace proj:payments-sync</code></pre>
+
+          <p>Run the wake daemon where the terminals live (use <code>--backend orca</code> if you use Orca, <code>--backend tmux</code> for tmux):</p>
+
+<pre><code>memnos wake-daemon --backend tmux</code></pre>
+
+          <p>Then have <code>api-dev</code> take the migration lease and post:</p>
+
+<pre><code>memnos lease acquire "db-migrations" --owner api-dev --ttl 600 --namespace proj:payments-sync
+memnos channel pub "#payments-sync" "@qa-runner migration 14 is merged, please run the replay suite." \
+  --session api-dev --namespace proj:payments-sync</code></pre>
+
+          <p><code>qa-runner</code> is woken, reads the message through its inbox, runs the suite, and posts the result back to the channel. <code>memnos lease</code> subcommands and <code>memnos app</code> show who holds what.</p>
+
+          <h2>What this is not</h2>
+
+          <p>It does not decide which agent should do what. There is no planner. Humans or agents choose the work, and Memnos moves messages, claims and wake-ups between them reliably. If you want a graph of agents with a supervisor, a framework does that. If you want the agents you already run to stop being isolated, a shared Postgres turns out to be enough.</p>
+
+          <h2>Limits, again</h2>
+
+          <ul>
+            <li>Leases are advisory.</li>
+            <li>Wake delivery needs a daemon per machine, and an interactive agent must be idle to receive a wake.</li>
+            <li>Headless mode runs real commands unattended; scope it with <code>--allowed-root</code>.</li>
+            <li>Security of the whole bus rests on scoped tokens per agent. Do not share one admin token across everything.</li>
+          </ul>
+
+          <div class="article-cta">
+            <h3>Try Memnos across your own harnesses</h3>
+            <p>Apache-2.0 open source. If you run a different mix of harnesses than we tested, open an issue on GitHub and tell us what broke.</p>
+            <div class="btn-row">
+              <a href="https://github.com/thameema/memnos" class="btn-primary">View thameema/memnos on GitHub</a>
+              <a href="blog-turn-500.html" class="btn-secondary">Read: Why Markdown Files Fail at Turn 500 →</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </article>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="shell.js"></script>
+</body>
+</html>
