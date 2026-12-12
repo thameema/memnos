@@ -11,12 +11,14 @@
   <a href="https://pypi.org/project/memnos/"><img src="https://img.shields.io/pypi/v/memnos.svg" alt="PyPI" /></a>
   <img src="https://img.shields.io/badge/engine-PostgreSQL%20%2B%20pgvector-336791.svg" alt="Engine: PostgreSQL + pgvector" />
   <img src="https://img.shields.io/badge/query--time%20LLM-none-success.svg" alt="Query-time LLM: none" />
+  <a href="https://glama.ai/mcp/servers/thameema/memnos"><img src="https://glama.ai/mcp/servers/thameema/memnos/badge" alt="Memnos MCP server on Glama" height="20" /></a>
 </p>
 
 <p align="center">
   <a href="https://memnos.net"><strong>Interactive Demo &amp; Site</strong></a> ·
   <a href="https://memnos.net/blog-turn-500.html"><strong>Why Markdown Fails at Turn 500</strong></a> ·
   <a href="https://memnos.net/blog-cross-harness.html"><strong>Cross-Harness Bus Architecture</strong></a> ·
+  <a href="https://glama.ai/mcp/servers/thameema/memnos"><strong>Glama MCP Listing</strong></a> ·
   <a href="https://memnos.net/pricing.html#cloud-access"><strong>Memnos Cloud (Early Access)</strong></a>
 </p>
 
