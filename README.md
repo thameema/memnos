@@ -11,7 +11,7 @@
   <a href="https://pypi.org/project/memnos/"><img src="https://img.shields.io/pypi/v/memnos.svg" alt="PyPI" /></a>
   <img src="https://img.shields.io/badge/engine-PostgreSQL%20%2B%20pgvector-336791.svg" alt="Engine: PostgreSQL + pgvector" />
   <img src="https://img.shields.io/badge/query--time%20LLM-none-success.svg" alt="Query-time LLM: none" />
-  <a href="https://glama.ai/mcp/servers/thameema/memnos"><img src="https://glama.ai/mcp/servers/thameema/memnos/badge" alt="Memnos MCP server on Glama" height="20" /></a>
+  <a href="https://glama.ai/mcp/servers/thameema/memnos"><img src="https://glama.ai/mcp/servers/thameema/memnos/badges/score.svg" alt="Memnos MCP server on Glama" height="20" /></a>
 </p>
 
 <p align="center">
@@ -188,8 +188,8 @@ Full walkthrough: [`QUICKSTART.md`](QUICKSTART.md) · Windows:
   individually revocable, and every call is audit-logged. Other memory layers scope with ids
   the caller passes on each request (mem0's `user_id`/`agent_id`/`app_id`/`run_id` are filters,
   per its docs) and enforce access at the project or key-owner level; memnos enforces it per
-  namespace, per principal. See [memnos.net/compare](https://memnos.net/compare.html#vs-mem0)
-  for the sourced, dated comparison.
+  namespace, per principal. See [memnos.net/why-memnos](https://memnos.net/why-memnos.html)
+  for the full architecture review.
 - **It knows what's true *now*.** Facts are bi-temporal (when it happened vs. when memnos
   learned it). Single-valued facts (`lives_in`, `works_at`) supersede on contradiction —
   by rule, not by asking an LLM — so "where do I live?" returns the current answer, with
@@ -207,9 +207,8 @@ Full walkthrough: [`QUICKSTART.md`](QUICKSTART.md) · Windows:
   (never stored in plaintext). The REST API is an OpenAPI 3.1 contract enforced in CI;
   the CLI is smoke-tested on Linux, macOS, and Windows on every push.
 
-memnos is a *governed memory engine*, not an agent runtime. A detailed, version-pinned
-comparison with other memory systems lives at
-**[memnos.net/compare](https://memnos.net/compare.html)**.
+memnos is a *governed memory engine and coordination bus*, not an agent framework. See
+**[memnos.net/why-memnos](https://memnos.net/why-memnos.html)** for a full architecture comparison.
 
 ---
 
@@ -235,15 +234,16 @@ absolute path).
 One command wires memnos into any other agent — no manual config editing:
 
 ```bash
-memnos agent-setup claude-code     # Claude Code: MCP + hooks (auto recall/save) + /memnos
-memnos agent-setup claude-desktop  # Claude Desktop
-memnos agent-setup codex           # Codex CLI
-memnos agent-setup cursor          # Cursor
-memnos agent-setup windsurf        # Windsurf
-memnos agent-setup openclaw        # OpenClaw
-memnos agent-setup hermes          # Hermes Agent (Nous Research)
-memnos agent-setup omnigent --agent-dir <path>   # Omnigent (Databricks) — wires whatever
-                                    #   harness Omnigent runs (Claude, Codex, Cursor, ...)
+memnos agent-setup all --namespace auto  # auto-detect and wire every installed harness
+memnos agent-setup claude-code           # Claude Code: MCP + hooks (auto recall/save) + /memnos
+memnos agent-setup claude-desktop        # Claude Desktop
+memnos agent-setup codex                 # Codex CLI
+memnos agent-setup gemini-cli            # Gemini CLI
+memnos agent-setup cursor                # Cursor
+memnos agent-setup windsurf              # Windsurf
+memnos agent-setup openclaw              # OpenClaw
+memnos agent-setup hermes                # Hermes Agent (Nous Research)
+memnos agent-setup omnigent --agent-dir <path>   # Omnigent (Databricks)
 ```
 
 Each mints a scoped token, is idempotent, and backs up any file it edits.
@@ -369,15 +369,16 @@ predictions all included.*
 
 ```
 Claude Code ─┐
-Cursor       ├─ MCP (stdio) ─┐
-Windsurf     ─┘              │
-hooks / proxy ──────────────┼─► memnos server ──► PostgreSQL + pgvector  (ONE engine)
-REST / CLI ─────────────────┘     ├─ hybrid retrieve: pgvector (HNSW) + BM25 (tsvector) → RRF
-                                   │   → cross-encoder rerank → quota + timeline + entity arms
-                                   │   (NO LLM at query time)
-                                   ├─ bi-temporal facts + belief-change supersession
-                                   ├─ governance: token auth · namespace ACL · audit · usage
-                                   └─ encrypted secret vault (AES-256-GCM) + ingest redaction
+Codex        ├─ MCP (stdio / Streamable HTTP) ─┐
+Gemini CLI   │                                 │
+Cursor       ─┘                                │
+hooks / proxy ────────────────────────────────┼─► memnos server ──► PostgreSQL + pgvector (ONE engine)
+REST / CLI / SDK ─────────────────────────────┘     ├─ 6-arm hybrid recall: pgvector HNSW + BM25 → RRF
+                                                     │   → local cross-encoder rerank (NO LLM at query time)
+                                                     ├─ bi-temporal supersession + git code_anchors drift alerts
+                                                     ├─ coordination bus: @handles · #channels · leases · SSE wakeups
+                                                     ├─ governance: token auth · namespace ACL · audit · usage
+                                                     └─ encrypted secret vault (AES-256-GCM) + ingest redaction
 ```
 
 **Write** (LLM at ingest only): a message becomes a verbatim raw turn **and** structured
@@ -415,13 +416,13 @@ namespace, and provenance links trace facts back to the turns they came from.
 
 ## Status & limitations
 
-memnos is **early (0.1.x)** and changing. Honest scope, so you don't find out the hard way:
+memnos is **`v0.2.8`** and actively evolving. Honest scope, so you don't find out the hard way:
 
-- **Single-org.** Namespaces and ACLs within one deployment — no multi-tenant control
-  plane in the open-source build.
-- **Local-first.** Binds `127.0.0.1` by default; remote access is your reverse proxy's job.
+- **Single-org in OSS.** Namespaces and ACLs within one deployment — multi-tenant workspaces and managed hosting are coming in [Memnos Cloud](https://memnos.net/pricing.html#cloud-access).
+- **Local-first.** Binds `127.0.0.1` by default; use Tailscale, WireGuard, or a TLS reverse proxy for remote access.
+- **Advisory leases & wake cooldowns.** Work leases are advisory (agents cooperate by acquiring before editing), and idle wake-ups enforce anti-loop cooldowns and daily budgets.
 - **Text only.** No image/audio/multimodal memory.
-- **Fact extraction needs an LLM — but not necessarily OpenAI.** Point
+- **Fact extraction needs a model — but not necessarily OpenAI.** Point
   `MEMNOS_EXTRACT_BASE_URL` at any OpenAI-compatible endpoint (Ollama / vLLM / LM Studio)
   to run extraction locally and free, while embeddings stay on the private local-384 path.
   With nothing set, local mode still gives you embeddings + hybrid recall over verbatim
@@ -437,7 +438,7 @@ memnos is **early (0.1.x)** and changing. Honest scope, so you don't find out th
 
 ## License
 
-Apache-2.0. The open-source build is the engine + single-org self-host + the basic
-management console. SSO/advanced RBAC, encrypted-vault key management (KMS/HSM, rotation
-policies), the multi-tenant control plane, the richer enterprise UI, and managed cloud
-are the commercial layer.
+Apache-2.0. The open-source build includes the full memory engine, coordination bus,
+single-org self-hosting, and the native **MEMNOS Desktop** workspace (`memnos app`).
+Multi-tenant workspaces, SSO/enterprise RBAC, KMS key management, and managed cloud
+hosting are the commercial [Memnos Cloud](https://memnos.net/pricing.html) layer.
