@@ -3174,7 +3174,7 @@ impl BrainStore {
                 &format!(
                     "SELECT id, text AS content, observed_at, author_principal AS author, memory_type, session_id \
                      FROM {}.raw_turns \
-                     WHERE namespace=$1 AND memory_type=$2 AND session_id=$3 \
+                     WHERE namespace=$1 AND memory_type=$2 AND session_id=$3 AND constraint_retired_at IS NULL \
                      ORDER BY id {} LIMIT $4",
                     self.schema, dir
                 ),
@@ -3186,7 +3186,7 @@ impl BrainStore {
                 &format!(
                     "SELECT id, text AS content, observed_at, author_principal AS author, memory_type, session_id \
                      FROM {}.raw_turns \
-                     WHERE namespace=$1 AND memory_type=$2 \
+                     WHERE namespace=$1 AND memory_type=$2 AND constraint_retired_at IS NULL \
                      ORDER BY id {} LIMIT $3",
                     self.schema, dir
                 ),
@@ -3198,8 +3198,9 @@ impl BrainStore {
     }
 
     /// Upsert a single per-session `handoff` checkpoint in `raw_turns` (zero LLM, zero embedder).
-    /// Replaces any prior `memory_type='handoff'` row for the same `(namespace, session_id)` so
-    /// repeated `memnos relay` or `PreCompact` firings never accumulate duplicate rows.
+    /// Serializes concurrent firings via `pg_advisory_xact_lock` on `(namespace, session_id)` and
+    /// scopes replacement to the caller's `author_principal` so one principal cannot overwrite
+    /// another principal's session handoff.
     pub async fn upsert_handoff(
         &self,
         namespace: &str,
@@ -3217,12 +3218,21 @@ impl BrainStore {
         }
         let mut c = self.pool.get().await.map_err(|e| format!("db pool: {}", e))?;
         let tx = c.transaction().await.map_err(|e| format!("tx begin: {}", e))?;
+        // Serialize concurrent PreCompact/relay upserts for the same (namespace, session_id)
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            &[&namespace, &sid],
+        )
+        .await
+        .map_err(|e| format!("handoff advisory lock: {}", e))?;
         let del_sql = format!(
-            "DELETE FROM {}.raw_turns WHERE namespace=$1 AND memory_type='handoff' AND session_id=$2",
+            "DELETE FROM {}.raw_turns \
+             WHERE namespace=$1 AND memory_type='handoff' AND session_id=$2 \
+               AND COALESCE(author_principal, '') = COALESCE($3, '')",
             self.schema
         );
         let replaced = tx
-            .execute(&del_sql, &[&namespace, &sid])
+            .execute(&del_sql, &[&namespace, &sid, &author])
             .await
             .map_err(|e| format!("handoff delete prior: {}", e))?;
         let ins_sql = format!(
@@ -3248,12 +3258,13 @@ impl BrainStore {
         }))
     }
 
-    /// Fetch the newest `handoff` checkpoint for `(namespace, session_id)` — or the newest
-    /// namespace-wide handoff when `session_id` is omitted. Zero LLM and zero embedder calls.
+    /// Fetch the newest `handoff` checkpoint for `(namespace, session_id)` scoped to `author` when
+    /// provided so one principal cannot poison another principal's post-compact context.
     pub async fn latest_handoff(
         &self,
         namespace: &str,
         session_id: Option<&str>,
+        author: Option<&str>,
     ) -> Result<Option<Value>, String> {
         let rows = if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
             self.q(
@@ -3261,10 +3272,11 @@ impl BrainStore {
                     "SELECT id, text AS content, observed_at, author_principal AS author, session_id \
                      FROM {}.raw_turns \
                      WHERE namespace=$1 AND memory_type='handoff' AND session_id=$2 \
+                       AND ($3::text IS NULL OR COALESCE(author_principal, '') = $3) \
                      ORDER BY id DESC LIMIT 1",
                     self.schema
                 ),
-                &[&namespace, &sid],
+                &[&namespace, &sid, &author],
             )
             .await?
         } else {
@@ -3273,10 +3285,11 @@ impl BrainStore {
                     "SELECT id, text AS content, observed_at, author_principal AS author, session_id \
                      FROM {}.raw_turns \
                      WHERE namespace=$1 AND memory_type='handoff' \
+                       AND ($2::text IS NULL OR COALESCE(author_principal, '') = $2) \
                      ORDER BY id DESC LIMIT 1",
                     self.schema
                 ),
-                &[&namespace],
+                &[&namespace, &author],
             )
             .await?
         };

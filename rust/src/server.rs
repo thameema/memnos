@@ -406,7 +406,6 @@ fn requires_embedding_setup(path: &str) -> bool {
             | "/remember"
             | "/memory/write"
             | "/memory/search"
-            | "/memory/by_type"
             | "/memory/delete"
             | "/reconcile"
             | "/consolidate"
@@ -4538,7 +4537,11 @@ async fn api_post_handler(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            match st.store.latest_handoff(&ns, sid).await {
+            match st
+                .store
+                .latest_handoff(&ns, sid, principal_name.as_deref())
+                .await
+            {
                 Ok(Some(row)) => Ok((StatusCode::OK, json!({ "ok": true, "handoff": row }))),
                 Ok(None) => Ok((StatusCode::OK, json!({ "ok": true, "handoff": Value::Null }))),
                 Err(e) => Err(json_resp(StatusCode::BAD_REQUEST, json!({ "error": e }))),

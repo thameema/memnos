@@ -18,6 +18,7 @@ use crate::redact::redact;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -71,9 +72,12 @@ pub struct GitSnapshot {
 
 fn run_git_bounded(cwd: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .arg("-c")
+        .arg("color.ui=false")
         .args(args)
         .current_dir(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_PAGER", "cat")
         .output()
         .ok()?;
     if !out.status.success() {
@@ -115,19 +119,13 @@ pub fn capture_git_snapshot(cwd: &Path) -> GitSnapshot {
             .collect();
         if all.len() > MAX_GIT_DIFF_LINES {
             snap.diff_truncated = all.len() - MAX_GIT_DIFF_LINES;
-            snap.diff_lines_push(all.into_iter().take(MAX_GIT_DIFF_LINES).collect());
+            snap.diff_stat_lines = all.into_iter().take(MAX_GIT_DIFF_LINES).collect();
         } else {
             snap.diff_stat_lines = all;
         }
     }
 
     snap
-}
-
-impl GitSnapshot {
-    fn diff_lines_push(&mut self, lines: Vec<String>) {
-        self.diff_stat_lines = lines;
-    }
 }
 
 fn clip_line(s: &str, max_chars: usize) -> String {
@@ -161,7 +159,13 @@ fn post_json_fast(url: &str, token: &str, body: &Value, timeout_ms: u64) -> Resu
     }
 }
 
-fn fetch_recent_by_type(base_url: &str, token: &str, ns: &str, mtype: &str, limit: usize) -> Vec<String> {
+fn fetch_recent_by_type(
+    base_url: &str,
+    token: &str,
+    ns: &str,
+    mtype: &str,
+    limit: usize,
+) -> Result<Vec<String>, String> {
     let url = format!("{}/memory/by_type", base_url.trim_end_matches('/'));
     let body = json!({
         "namespace": ns,
@@ -169,10 +173,8 @@ fn fetch_recent_by_type(base_url: &str, token: &str, ns: &str, mtype: &str, limi
         "order": "desc",
         "limit": limit as i64,
     });
-    let Ok(v) = post_json_fast(&url, token, &body, 1500) else {
-        return Vec::new();
-    };
-    v.get("memories")
+    let v = post_json_fast(&url, token, &body, 1500)?;
+    Ok(v.get("memories")
         .and_then(|m| m.as_array())
         .map(|arr| {
             arr.iter()
@@ -185,7 +187,7 @@ fn fetch_recent_by_type(base_url: &str, token: &str, ns: &str, mtype: &str, limi
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 pub struct RelaySections<'a> {
@@ -253,7 +255,7 @@ pub fn build_redacted_brief(s: &RelaySections<'_>) -> (String, usize) {
     }
 
     if !s.constraints.is_empty() {
-        out.push_str("\n## Active Constraints & Guardrails\n");
+        out.push_str("\n## Recent Active Constraints & Guardrails\n");
         for item in s.constraints {
             out.push_str(&format!("- {}\n", item));
         }
@@ -285,17 +287,53 @@ pub fn build_redacted_brief(s: &RelaySections<'_>) -> (String, usize) {
     redact(&out)
 }
 
+pub fn brief_filename_for_namespace(ns: &str) -> String {
+    let slug: String = ns
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' })
+        .take(40)
+        .collect();
+    let slug = slug.trim_matches('_');
+    if slug.is_empty() {
+        "relay_brief.md".to_string()
+    } else {
+        format!("relay_brief_{}.md", slug)
+    }
+}
+
+/// Atomically create a `0600` brief file via temp-file + rename so there is no umask exposure window.
 pub fn write_brief_file_private(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
     }
-    fs::write(path, content).map_err(|e| format!("write {}: {}", path.display(), e))?;
+    let tmp = path.with_extension(format!("md.tmp.{}", std::process::id()));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        f.sync_all().ok();
     }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, content).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {}", tmp.display(), path.display(), e)
+    })?;
     Ok(())
+}
+
+pub fn should_force_print_only(is_tty: bool, claude_env: bool, codex_env: bool) -> bool {
+    !is_tty || claude_env || codex_env
 }
 
 /// Build the static pointer prompt passed to a target CLI harness.
@@ -383,14 +421,33 @@ pub fn run_relay(
     let lim = limit.clamp(1, 25);
 
     let git = capture_git_snapshot(&cwd);
-    let constraints = fetch_recent_by_type(&base_url, &token, &ns, "constraint", lim);
-    let decisions = fetch_recent_by_type(&base_url, &token, &ns, "decision", lim);
-    let fixes = fetch_recent_by_type(&base_url, &token, &ns, "fix", lim);
+    let mut fetch_warnings: Vec<String> = Vec::new();
+    let constraints = match fetch_recent_by_type(&base_url, &token, &ns, "constraint", lim) {
+        Ok(v) => v,
+        Err(e) => {
+            fetch_warnings.push(format!("constraints: {}", e));
+            Vec::new()
+        }
+    };
+    let decisions = match fetch_recent_by_type(&base_url, &token, &ns, "decision", lim) {
+        Ok(v) => v,
+        Err(e) => {
+            fetch_warnings.push(format!("decisions: {}", e));
+            Vec::new()
+        }
+    };
+    let fixes = match fetch_recent_by_type(&base_url, &token, &ns, "fix", lim) {
+        Ok(v) => v,
+        Err(e) => {
+            fetch_warnings.push(format!("fixes: {}", e));
+            Vec::new()
+        }
+    };
 
     let prior_handoff = post_json_fast(
         &format!("{}/memory/handoff/latest", base_url.trim_end_matches('/')),
         &token,
-        &json!({ "namespace": ns }),
+        &json!({ "namespace": ns, "session_id": session_id }),
         1200,
     )
     .ok()
@@ -413,7 +470,7 @@ pub fn run_relay(
         prior_handoff: prior_handoff.as_deref(),
     });
 
-    let brief_path = config_dir().join("relay_brief.md");
+    let brief_path = config_dir().join(brief_filename_for_namespace(&ns));
     write_brief_file_private(&brief_path, &brief)?;
 
     let saved_server = post_json_fast(
@@ -429,6 +486,12 @@ pub fn run_relay(
     .is_ok();
 
     println!("{}", brief);
+    if !fetch_warnings.is_empty() {
+        eprintln!(
+            "[memnos] warning: some server memory sections could not be fetched ({})",
+            fetch_warnings.join("; ")
+        );
+    }
     eprintln!(
         "[memnos] relay brief written -> {} (ns={}, server_checkpoint={}, redacted={})",
         brief_path.display(),
@@ -442,6 +505,19 @@ pub fn run_relay(
     }
 
     if let Some(tgt) = target {
+        let non_interactive = should_force_print_only(
+            std::io::stdin().is_terminal(),
+            env::var_os("CLAUDECODE").is_some(),
+            env::var_os("CODEX_CI").is_some(),
+        );
+        if non_interactive {
+            eprintln!(
+                "[memnos] non-interactive or nested-agent shell detected — skipping interactive launch of '{}'; open {} directly.",
+                tgt.as_str(),
+                brief_path.display()
+            );
+            return Ok(());
+        }
         if tgt == RelayTarget::Cursor {
             eprintln!(
                 "[memnos] Cursor does not support CLI prompt seeding — paste the brief above or open {} in Cursor.",
@@ -548,5 +624,18 @@ mod tests {
             assert_eq!(mode, 0o600, "relay_brief.md must be 0600");
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn relay_launch_guard_and_per_namespace_filename() {
+        assert!(should_force_print_only(false, false, false));
+        assert!(should_force_print_only(true, true, false));
+        assert!(should_force_print_only(true, false, true));
+        assert!(!should_force_print_only(true, false, false));
+
+        assert_eq!(
+            brief_filename_for_namespace("proj:payments-sync"),
+            "relay_brief_proj_payments-sync.md"
+        );
     }
 }
