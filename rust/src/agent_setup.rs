@@ -1012,6 +1012,10 @@ fn run_agent_setup_impl(
             settings["hooks"].get("PreToolUse"),
             mk_hook_entry("enforce", 10, true),
         );
+        settings["hooks"]["PreCompact"] = merge_hook_entries(
+            settings["hooks"].get("PreCompact"),
+            mk_hook_entry("pre-compact", 10, false),
+        );
 
         let memnos_sl_cmd = make_hook_cmd(&url, &token, &ns, None, &qexe, "hook statusline");
         let existing_sl = settings
@@ -1853,6 +1857,8 @@ mod tests {
         let cs_hooks = serde_json::to_string(&claude_st["hooks"]["SessionStart"]).unwrap();
         assert!(cs_hooks.contains("third-party-claude") && cs_hooks.contains("hook status"));
         assert_eq!(claude_st["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+        let pc_hooks = serde_json::to_string(&claude_st["hooks"]["PreCompact"]).unwrap();
+        assert!(pc_hooks.contains("hook pre-compact"));
 
         let gem_st = read_json_obj(&tmp.join(".gemini").join("settings.json"));
         let gb_hooks = serde_json::to_string(&gem_st["hooks"]["BeforeAgent"]).unwrap();

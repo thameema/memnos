@@ -3154,17 +3154,133 @@ impl BrainStore {
 
     /// Exact, non-ranked enumeration of raw turns tagged `memory_type`, oldest first.
     pub async fn list_by_type(&self, namespace: &str, memory_type: &str, limit: i64) -> Result<Value, String> {
-        let rows = self
-            .q(
+        self.list_by_type_opts(namespace, memory_type, limit, false, None).await
+    }
+
+    /// Exact, non-ranked enumeration of raw turns tagged `memory_type` with optional newest-first
+    /// ordering and optional `session_id` filter. Zero LLM and zero embedder calls.
+    pub async fn list_by_type_opts(
+        &self,
+        namespace: &str,
+        memory_type: &str,
+        limit: i64,
+        desc: bool,
+        session_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let dir = if desc { "DESC" } else { "ASC" };
+        let lim = limit.clamp(1, 1000);
+        let rows = if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.q(
                 &format!(
-                    "SELECT id, text AS content, observed_at, author_principal AS author, memory_type FROM {}.raw_turns \
-                     WHERE namespace=$1 AND memory_type=$2 ORDER BY id ASC LIMIT $3",
+                    "SELECT id, text AS content, observed_at, author_principal AS author, memory_type, session_id \
+                     FROM {}.raw_turns \
+                     WHERE namespace=$1 AND memory_type=$2 AND session_id=$3 \
+                     ORDER BY id {} LIMIT $4",
+                    self.schema, dir
+                ),
+                &[&namespace, &memory_type, &sid, &lim],
+            )
+            .await?
+        } else {
+            self.q(
+                &format!(
+                    "SELECT id, text AS content, observed_at, author_principal AS author, memory_type, session_id \
+                     FROM {}.raw_turns \
+                     WHERE namespace=$1 AND memory_type=$2 \
+                     ORDER BY id {} LIMIT $3",
+                    self.schema, dir
+                ),
+                &[&namespace, &memory_type, &lim],
+            )
+            .await?
+        };
+        Ok(json!({"namespace": namespace, "memory_type": memory_type, "count": rows.len(), "memories": rows}))
+    }
+
+    /// Upsert a single per-session `handoff` checkpoint in `raw_turns` (zero LLM, zero embedder).
+    /// Replaces any prior `memory_type='handoff'` row for the same `(namespace, session_id)` so
+    /// repeated `memnos relay` or `PreCompact` firings never accumulate duplicate rows.
+    pub async fn upsert_handoff(
+        &self,
+        namespace: &str,
+        session_id: &str,
+        text: &str,
+        author: Option<&str>,
+    ) -> Result<Value, String> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err("session_id required for handoff upsert".to_string());
+        }
+        let (clean, redacted_n) = crate::redact::redact(text.trim());
+        if clean.is_empty() {
+            return Err("handoff text must not be empty".to_string());
+        }
+        let mut c = self.pool.get().await.map_err(|e| format!("db pool: {}", e))?;
+        let tx = c.transaction().await.map_err(|e| format!("tx begin: {}", e))?;
+        let del_sql = format!(
+            "DELETE FROM {}.raw_turns WHERE namespace=$1 AND memory_type='handoff' AND session_id=$2",
+            self.schema
+        );
+        let replaced = tx
+            .execute(&del_sql, &[&namespace, &sid])
+            .await
+            .map_err(|e| format!("handoff delete prior: {}", e))?;
+        let ins_sql = format!(
+            "INSERT INTO {}.raw_turns(namespace, session_id, speaker, text, author_principal, memory_type) \
+             VALUES ($1, $2, 'system', $3, $4, 'handoff') RETURNING id, observed_at",
+            self.schema
+        );
+        let row = tx
+            .query_one(&ins_sql, &[&namespace, &sid, &clean, &author])
+            .await
+            .map_err(|e| format!("handoff insert: {}", e))?;
+        tx.commit().await.map_err(|e| format!("tx commit: {}", e))?;
+        let id: i64 = row.get(0);
+        let observed_at: chrono::DateTime<chrono::Utc> = row.get(1);
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "namespace": namespace,
+            "session_id": sid,
+            "replaced": replaced,
+            "redacted": redacted_n,
+            "observed_at": observed_at.to_rfc3339(),
+        }))
+    }
+
+    /// Fetch the newest `handoff` checkpoint for `(namespace, session_id)` — or the newest
+    /// namespace-wide handoff when `session_id` is omitted. Zero LLM and zero embedder calls.
+    pub async fn latest_handoff(
+        &self,
+        namespace: &str,
+        session_id: Option<&str>,
+    ) -> Result<Option<Value>, String> {
+        let rows = if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.q(
+                &format!(
+                    "SELECT id, text AS content, observed_at, author_principal AS author, session_id \
+                     FROM {}.raw_turns \
+                     WHERE namespace=$1 AND memory_type='handoff' AND session_id=$2 \
+                     ORDER BY id DESC LIMIT 1",
                     self.schema
                 ),
-                &[&namespace, &memory_type, &limit.clamp(1, 1000)],
+                &[&namespace, &sid],
             )
-            .await?;
-        Ok(json!({"namespace": namespace, "memory_type": memory_type, "count": rows.len(), "memories": rows}))
+            .await?
+        } else {
+            self.q(
+                &format!(
+                    "SELECT id, text AS content, observed_at, author_principal AS author, session_id \
+                     FROM {}.raw_turns \
+                     WHERE namespace=$1 AND memory_type='handoff' \
+                     ORDER BY id DESC LIMIT 1",
+                    self.schema
+                ),
+                &[&namespace],
+            )
+            .await?
+        };
+        Ok(rows.into_iter().next())
     }
 }
 
