@@ -2,13 +2,14 @@
 //!
 //! Threat model (be honest about boundaries):
 //! - On a single-user laptop where the same OS user owns `~/.memnos/owner.key` and Postgres,
-//!   an unrestricted shell can read the key or write SQL directly; TTY prompts guard against
-//!   accidental self-approval, not a hostile same-user shell.
+//!   an unrestricted shell can read the key or write SQL directly; TTY prompts and agent-env checks
+//!   guard against accidental self-approval, not a hostile same-user shell.
 //! - Signatures provide real cryptographic guarantees in two settings:
 //!   1. Shared or remote Memnos servers where `owner.key` stays on the owner's laptop and only
-//!      the public key lives in `memnos_control.trusted_pubkeys` (admin-registered).
-//!   2. Tamper-evidence at read time (`pinned_constraints` + `enforce_cache`) against direct DB
-//!      writes, bad restores, or compromised writers when `signed_only = true`.
+//!      the public key lives in `memnos_control.trusted_pubkeys` (write-admin registered).
+//!   2. Read-time protection against row injection or content tampering (`pinned_constraints` +
+//!      `enforce_cache`) when `signed_only = true`. Note: DB-level row deletion or rollback of
+//!      `constraint_retired_at` is out of scope until signed tombstones are added.
 
 use crate::config::config_dir;
 use base64::Engine;
@@ -341,9 +342,26 @@ pub fn verify_rule_against_keyset(
         .any(|pk| verify_rule_signature(pk, namespace, subject, text, sig))
 }
 
+pub fn enforce_rule_subject(enforce_level: &str, tool_matcher: &str) -> String {
+    format!("enforce:{}:{}", enforce_level.trim(), tool_matcher.trim())
+}
+
+pub fn check_not_agent_subprocess(claude_env: bool, codex_env: bool) -> Result<(), String> {
+    if claude_env || codex_env {
+        return Err(
+            "refusing interactive rule signing inside an agent subprocess (CLAUDECODE/CODEX_CI detected) — run `memnos review` directly in your own terminal".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Prompt interactively via `/dev/tty` (NOT stdin) so non-interactive agent subprocesses without a
 /// controlling terminal fail closed instead of self-approving rules.
 pub fn prompt_on_tty(prompt: &str) -> Result<String, String> {
+    check_not_agent_subprocess(
+        std::env::var_os("CLAUDECODE").is_some(),
+        std::env::var_os("CODEX_CI").is_some(),
+    )?;
     #[cfg(unix)]
     {
         let mut tty_out = fs::OpenOptions::new()
@@ -464,6 +482,35 @@ mod tests {
             ),
             "retire signature must bind to exact row content hash"
         );
+
+        // Enforce rule subject includes enforce_level so block -> ask downgrade fails verification
+        let enf_subj_block = enforce_rule_subject("block", "Bash(*rm -rf*)");
+        let enf_subj_ask = enforce_rule_subject("ask", "Bash(*rm -rf*)");
+        let enf_sig = owner.sign_rule(ns, &enf_subj_block, "Block destructive rm").unwrap();
+        assert!(verify_rule_against_keyset(
+            &trusted,
+            Some(&owner.fingerprint()),
+            Some(&enf_sig),
+            ns,
+            &enf_subj_block,
+            "Block destructive rm"
+        ));
+        assert!(
+            !verify_rule_against_keyset(
+                &trusted,
+                Some(&owner.fingerprint()),
+                Some(&enf_sig),
+                ns,
+                &enf_subj_ask,
+                "Block destructive rm"
+            ),
+            "downgrading enforce_level from block to ask must fail signature verification"
+        );
+
+        // Agent subprocess guard refuses interactive signing when CLAUDECODE or CODEX_CI is set
+        assert!(check_not_agent_subprocess(true, false).is_err());
+        assert!(check_not_agent_subprocess(false, true).is_err());
+        assert!(check_not_agent_subprocess(false, false).is_ok());
     }
 
     #[test]

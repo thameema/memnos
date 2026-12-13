@@ -3227,21 +3227,23 @@ impl Control {
         }
         // Read-time enforcement choke point for enforce_cache: if a namespace has signed_only=true,
         // drop any enforce rule whose Ed25519 signature does not verify against active trusted_pubkeys.
+        // Fail closed on DB lookup errors rather than silently trusting unsigned rows.
         let ns_list: Vec<String> = items
             .iter()
             .filter_map(|r| r.get("namespace").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
-        let signed_only_set = Self::signed_only_namespaces_on(c, &ns_list).await.unwrap_or_default();
+        let signed_only_set = Self::signed_only_namespaces_on(c, &ns_list).await?;
         if !signed_only_set.is_empty() {
-            let pubkeys = Self::active_trusted_pubkeys_map_on(c).await.unwrap_or_default();
+            let pubkeys = Self::active_trusted_pubkeys_map_on(c).await?;
             items.retain(|r| {
                 let ns = r.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
                 if !signed_only_set.contains(ns) {
                     return true;
                 }
                 let text = r.get("rule_text").and_then(|v| v.as_str()).unwrap_or("");
+                let level = r.get("enforce_level").and_then(|v| v.as_str()).unwrap_or("");
                 let matcher = r.get("tool_matcher").and_then(|v| v.as_str()).unwrap_or("");
-                let subj = format!("enforce:{}", matcher);
+                let subj = crate::signing::enforce_rule_subject(level, matcher);
                 let sig = r.get("rule_sig").and_then(|v| v.as_str());
                 let sb = r.get("signed_by").and_then(|v| v.as_str());
                 crate::signing::verify_rule_against_keyset(&pubkeys, sb, sig, ns, &subj, text)
@@ -3264,14 +3266,28 @@ impl Control {
             .unwrap_or(public_key_b64.trim())
             .to_string();
         let c = conn(pool).await?;
+        // Never silently reinstate a previously revoked public key on re-registration
+        if let Some(existing) = c
+            .query_opt(
+                "SELECT revoked_at FROM memnos_control.trusted_pubkeys WHERE fingerprint = $1",
+                params![fp],
+            )
+            .await?
+        {
+            let rev: Option<chrono::DateTime<chrono::Utc>> = existing.get(0);
+            if rev.is_some() {
+                return bad(format!(
+                    "public key '{}' has been revoked and cannot be re-registered — run `memnos key rotate` to generate a new key",
+                    fp
+                ));
+            }
+        }
         let r = c
             .query_one(
                 "INSERT INTO memnos_control.trusted_pubkeys(fingerprint, public_key_b64, label, added_by, revoked_at)
                  VALUES($1, $2, $3, $4, NULL)
                  ON CONFLICT (fingerprint) DO UPDATE
-                   SET public_key_b64 = EXCLUDED.public_key_b64,
-                       label = COALESCE(EXCLUDED.label, memnos_control.trusted_pubkeys.label),
-                       revoked_at = NULL
+                   SET label = COALESCE(EXCLUDED.label, memnos_control.trusted_pubkeys.label)
                  RETURNING fingerprint, public_key_b64, label, created_at, revoked_at",
                 params![fp, clean_b64, label, added_by],
             )

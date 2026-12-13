@@ -6640,6 +6640,11 @@ fn run_key_cmd(action: KeyAction, cfg: &Config) -> Result<(), String> {
             Ok(())
         }
         KeyAction::Rotate { label } => {
+            let prev_fp = if key_path.exists() {
+                OwnerKey::load_at(&key_path).ok().map(|k| k.fingerprint())
+            } else {
+                None
+            };
             let (fresh, bak) = OwnerKey::rotate_at(&key_path, &pub_path)?;
             if let Some(bp) = bak {
                 println!("[memnos] backed up previous key -> {}", bp.display());
@@ -6651,6 +6656,25 @@ fn run_key_cmd(action: KeyAction, cfg: &Config) -> Result<(), String> {
             );
             ensure_owner_key_registered(cfg, &fresh, label.as_deref())?;
             println!("[memnos] new public key registered on server.");
+            if let Some(old_fp) = prev_fp {
+                let url = format!(
+                    "{}/admin/api/pubkeys?fingerprint={}",
+                    server_url(cfg),
+                    old_fp
+                );
+                let tok = resolve_tok_arg(None, cfg);
+                let mut req = ureq::delete(&url).timeout(Duration::from_secs(10));
+                if !tok.is_empty() {
+                    req = req.set("Authorization", &format!("Bearer {}", tok));
+                }
+                match req.call() {
+                    Ok(_) => println!("[memnos] revoked previous key '{}' on server.", old_fp),
+                    Err(e) => println!(
+                        "[memnos] note: could not revoke previous key '{}' automatically ({}).",
+                        old_fp, e
+                    ),
+                }
+            }
             println!("[memnos] next: run `memnos review --adopt-existing` to re-sign existing constraints with the new key.");
             Ok(())
         }

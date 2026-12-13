@@ -1298,7 +1298,8 @@ async fn admin_api_handler(
             }
             let rule_sig = b.get("rule_sig").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
             let signed_by = b.get("signed_by").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-            match st.store.approve_constraint(tbl, id, rule_sig, signed_by).await {
+            let retire_sig = b.get("retire_sig").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            match st.store.approve_constraint(tbl, id, rule_sig, signed_by, retire_sig).await {
                 Ok(v) => json_resp(StatusCode::OK, v),
                 Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
             }
@@ -4283,7 +4284,10 @@ async fn api_post_handler(
             //   against active `trusted_pubkeys`, and `signed_only` namespaces require a valid signature.
             let mut gov = crate::store::ConstraintGovernance::default();
             if mtype == Some("constraint") {
-                let is_write_admin = Control::is_write_admin(&st.pool, pid).await.unwrap_or(false);
+                let is_write_admin = match Control::is_write_admin(&st.pool, pid).await {
+                    Ok(v) => v,
+                    Err(e) => return ctrl_err_resp(e),
+                };
                 if !is_write_admin {
                     gov.review_status = Some("pending".to_string());
                 } else {
@@ -4298,9 +4302,10 @@ async fn api_post_handler(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let signed_only = Control::namespace_signed_only(&st.pool, &ns)
-                        .await
-                        .unwrap_or(false);
+                    let signed_only = match Control::namespace_signed_only(&st.pool, &ns).await {
+                        Ok(v) => v,
+                        Err(e) => return ctrl_err_resp(e),
+                    };
                     if supplied_sig.is_some() || signed_only {
                         let clean_input = text.replace('\0', "");
                         let (clean_preview, _) = crate::redact::redact(&clean_input);
@@ -4310,9 +4315,10 @@ async fn api_post_handler(
                             &clean_preview,
                         )
                         .unwrap_or_default();
-                        let pubkeys = Control::active_trusted_pubkeys_map(&st.pool)
-                            .await
-                            .unwrap_or_default();
+                        let pubkeys = match Control::active_trusted_pubkeys_map(&st.pool).await {
+                            Ok(m) => m,
+                            Err(e) => return ctrl_err_resp(e),
+                        };
                         let verified = crate::signing::verify_rule_against_keyset(
                             &pubkeys,
                             supplied_by,
@@ -4669,9 +4675,21 @@ async fn api_post_handler(
             if id <= 0 {
                 return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "id required" }));
             }
-            // Capability + content-hash-bound retire signature guard for constraints
-            if let Ok(Some(cons)) = st.store.inspect_constraint_for_delete(&ns, id).await {
-                let is_write_admin = Control::is_write_admin(&st.pool, pid).await.unwrap_or(false);
+            // Fail-closed capability + content-hash-bound retire signature guard across all 3 stores
+            let matched_constraints = match st.store.inspect_constraint_for_delete(&ns, id).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    return json_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": format!("constraint delete guard failed (fail-closed): {}", e) }),
+                    );
+                }
+            };
+            if !matched_constraints.is_empty() {
+                let is_write_admin = match Control::is_write_admin(&st.pool, pid).await {
+                    Ok(v) => v,
+                    Err(e) => return ctrl_err_resp(e),
+                };
                 if !is_write_admin {
                     return json_resp(
                         StatusCode::FORBIDDEN,
@@ -4680,45 +4698,54 @@ async fn api_post_handler(
                         }),
                     );
                 }
-                let has_sig = cons
-                    .get("rule_sig")
+                let retire_sig = req
+                    .get("retire_sig")
                     .and_then(|v| v.as_str())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-                let signed_only = Control::namespace_signed_only(&st.pool, &ns)
-                    .await
-                    .unwrap_or(false);
-                if has_sig && signed_only {
-                    let retire_sig = req
-                        .get("retire_sig")
+                    .map(str::trim)
+                    .unwrap_or("");
+                let any_signed = matched_constraints.iter().any(|c| {
+                    c.get("rule_sig")
                         .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    let exact_text = cons
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let pubkeys = Control::active_trusted_pubkeys_map(&st.pool)
-                        .await
-                        .unwrap_or_default();
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                });
+                if any_signed {
+                    let pubkeys = match Control::active_trusted_pubkeys_map(&st.pool).await {
+                        Ok(m) => m,
+                        Err(e) => return ctrl_err_resp(e),
+                    };
                     let id_str = id.to_string();
-                    let ok_retire = !retire_sig.is_empty()
-                        && pubkeys.values().any(|pk| {
-                            crate::signing::verify_retire_signature(
-                                pk,
-                                &ns,
-                                &id_str,
-                                exact_text,
-                                retire_sig,
-                            )
-                        });
-                    if !ok_retire {
-                        return json_resp(
-                            StatusCode::FORBIDDEN,
-                            json!({
-                                "error": "retiring a signed constraint in a signed_only namespace requires a valid content-hash-bound retire_sig"
-                            }),
-                        );
+                    for cons in &matched_constraints {
+                        let has_sig = cons
+                            .get("rule_sig")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        if !has_sig {
+                            continue;
+                        }
+                        let exact_text = cons
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let ok_retire = !retire_sig.is_empty()
+                            && pubkeys.values().any(|pk| {
+                                crate::signing::verify_retire_signature(
+                                    pk,
+                                    &ns,
+                                    &id_str,
+                                    exact_text,
+                                    retire_sig,
+                                )
+                            });
+                        if !ok_retire {
+                            return json_resp(
+                                StatusCode::FORBIDDEN,
+                                json!({
+                                    "error": "retiring a signed constraint requires a valid content-hash-bound retire_sig"
+                                }),
+                            );
+                        }
                     }
                 }
             }
@@ -5595,17 +5622,34 @@ async fn api_post_handler(
                         } else {
                             "handoff"
                         };
+                        let mut pub_gov = crate::store::ConstraintGovernance::default();
+                        if inferred_type == "constraint" {
+                            // Channel messages never carry an owner Ed25519 signature: quarantine
+                            // whenever the caller is not write-admin OR the namespace is signed_only.
+                            let is_wa = Control::is_write_admin(&st.pool, pid).await.unwrap_or(false);
+                            let so = Control::namespace_signed_only(&st.pool, &ns).await.unwrap_or(true);
+                            if !is_wa || so {
+                                pub_gov.review_status = Some("pending".to_string());
+                            } else {
+                                pub_gov.review_status = Some("approved".to_string());
+                            }
+                        }
                         let _ = st
                             .store
-                            .remember(
+                            .remember_ex_with_governance(
                                 &ns,
                                 &mem_text,
                                 Some("user"),
+                                None,
                                 Some(inferred_type),
                                 None,
                                 principal_name.as_deref(),
+                                Some(pid),
                                 None,
                                 None,
+                                true,
+                                false,
+                                pub_gov,
                             )
                             .await;
                         v["remembered"] = json!(true);

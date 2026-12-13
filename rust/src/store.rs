@@ -3607,31 +3607,52 @@ impl BrainStore {
         }
         let s = &self.schema;
         let lim = (cap * 3).max(50) as i64;
+        let nss_v = nss.to_vec();
+        // Look up signed_only namespaces BEFORE the SQL query so unsigned rows in signed_only
+        // namespaces are filtered in SQL before LIMIT (preventing crowding out of signed rules).
+        // Fail closed on real DB errors; only tolerate missing control table in bare store-only unit tests.
+        let signed_only_nss = match crate::control::Control::signed_only_namespaces(&self.pool, &nss_v).await {
+            Ok(set) => set,
+            Err(e) if e.to_string().contains("does not exist") => HashSet::new(),
+            Err(e) => return Err(format!("signed_only lookup failed (fail-closed): {}", e)),
+        };
+        let signed_only_vec: Vec<String> = signed_only_nss.iter().cloned().collect();
         let sql = format!(
             "SELECT id, content, kind, ts, author, namespace, constraint_subject, review_status, rule_sig, signed_by FROM ( \
                SELECT id, statement AS content, 'fact'::text AS kind, COALESCE(valid_from, created_at) AS ts, \
                       author_principal AS author, namespace, constraint_subject, review_status, rule_sig, signed_by FROM {s}.semantic \
                  WHERE namespace = ANY($1) AND memory_type='constraint' AND valid_to IS NULL AND expired_at IS NULL \
                    AND constraint_retired_at IS NULL AND COALESCE(review_status, 'approved') NOT IN ('pending', 'rejected') \
+                   AND (NOT (namespace = ANY($3)) OR (rule_sig IS NOT NULL AND rule_sig <> '')) \
                    AND (source_turn_ids IS NULL OR cardinality(source_turn_ids)=0) \
                UNION ALL \
                SELECT id, text, 'turn'::text, observed_at, author_principal, namespace, constraint_subject, review_status, rule_sig, signed_by FROM {s}.raw_turns \
                  WHERE namespace = ANY($1) AND memory_type='constraint' AND constraint_retired_at IS NULL \
                    AND COALESCE(review_status, 'approved') NOT IN ('pending', 'rejected') \
+                   AND (NOT (namespace = ANY($3)) OR (rule_sig IS NOT NULL AND rule_sig <> '')) \
                UNION ALL \
                SELECT id, text, 'episode'::text, COALESCE(t_start, observed_at), author_principal, namespace, constraint_subject, review_status, rule_sig, signed_by \
                  FROM {s}.episodic WHERE namespace = ANY($1) AND memory_type='constraint' AND constraint_retired_at IS NULL \
                    AND COALESCE(review_status, 'approved') NOT IN ('pending', 'rejected') \
+                   AND (NOT (namespace = ANY($3)) OR (rule_sig IS NOT NULL AND rule_sig <> '')) \
              ) u ORDER BY ts, content LIMIT $2"
         );
-        let nss_v = nss.to_vec();
-        let rows = self.q(&sql, &[&nss_v, &lim]).await?;
-        let trusted_pubkeys = crate::control::Control::active_trusted_pubkeys_map(&self.pool)
-            .await
-            .unwrap_or_default();
-        let signed_only_nss = crate::control::Control::signed_only_namespaces(&self.pool, &nss_v)
-            .await
-            .unwrap_or_default();
+        let rows = self.q(&sql, &[&nss_v, &lim, &signed_only_vec]).await?;
+        let has_any_sig = rows.iter().any(|r| {
+            r.get("rule_sig")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        });
+        let trusted_pubkeys = if !signed_only_nss.is_empty() || has_any_sig {
+            match crate::control::Control::active_trusted_pubkeys_map(&self.pool).await {
+                Ok(m) => m,
+                Err(e) if e.to_string().contains("does not exist") => HashMap::new(),
+                Err(e) => return Err(format!("trusted_pubkeys lookup failed (fail-closed): {}", e)),
+            }
+        } else {
+            HashMap::new()
+        };
         let rows = filter_and_verify_constraints(rows, &trusted_pubkeys, &signed_only_nss);
         let mut seen = HashSet::new();
         let rows: Vec<Value> = rows.into_iter().filter(|r| seen.insert(s_of(r, "content").to_string())).collect();
@@ -3677,14 +3698,19 @@ impl BrainStore {
         self.q(&sql, &[&ns_opt, &lim]).await
     }
 
-    /// Approve a quarantined (or unsigned existing) constraint, persist optional verified Ed25519
+    /// Approve a quarantined (or unsigned existing) constraint, persist verified Ed25519
     /// signature metadata, and retire any older constraint on the same `constraint_subject`.
+    /// Security invariants:
+    /// - In `signed_only` namespaces, requires a verifying `rule_sig` (fail-closed).
+    /// - Never auto-retires an existing *signed* constraint on the same subject unless a verified
+    ///   content-hash-bound `retire_sig` is supplied.
     pub async fn approve_constraint(
         &self,
         table: &str,
         id: i64,
         rule_sig: Option<&str>,
         signed_by: Option<&str>,
+        retire_sig: Option<&str>,
     ) -> Result<Value, String> {
         let (tbl, kind, text_col) = match table.trim() {
             "raw_turns" | "turn" => ("raw_turns", "turn", "text"),
@@ -3710,10 +3736,26 @@ impl BrainStore {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| derive_constraint_subject(&content));
 
-        if let Some(sig) = rule_sig.map(str::trim).filter(|s| !s.is_empty()) {
-            let pubkeys = crate::control::Control::active_trusted_pubkeys_map(&self.pool)
+        let signed_only = crate::control::Control::namespace_signed_only(&self.pool, &ns)
+            .await
+            .map_err(|e| format!("signed_only lookup failed (fail-closed): {}", e))?;
+        let sig_opt = rule_sig.map(str::trim).filter(|s| !s.is_empty());
+        if signed_only && sig_opt.is_none() {
+            return Err(format!(
+                "namespace '{}' has signed_only=true: a valid Ed25519 rule_sig is required to approve constraints",
+                ns
+            ));
+        }
+
+        let pubkeys = if sig_opt.is_some() || signed_only {
+            crate::control::Control::active_trusted_pubkeys_map(&self.pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| format!("trusted_pubkeys lookup failed (fail-closed): {}", e))?
+        } else {
+            HashMap::new()
+        };
+
+        if let Some(sig) = sig_opt {
             if !crate::signing::verify_rule_against_keyset(
                 &pubkeys,
                 signed_by,
@@ -3728,12 +3770,59 @@ impl BrainStore {
             }
         }
 
+        // Guard against silently retiring an existing *signed* constraint on the same subject
+        let s = &self.schema;
+        let prior_signed_sql = format!(
+            "SELECT id, content, tbl FROM ( \
+               SELECT id, text AS content, 'raw_turns'::text AS tbl FROM {s}.raw_turns \
+                 WHERE namespace=$1 AND memory_type='constraint' AND constraint_subject=$2 \
+                   AND constraint_retired_at IS NULL AND COALESCE(review_status,'approved') NOT IN ('pending','rejected') \
+                   AND rule_sig IS NOT NULL AND rule_sig <> '' AND NOT ($3 = 'raw_turns' AND id = $4) \
+               UNION ALL \
+               SELECT id, statement AS content, 'semantic'::text AS tbl FROM {s}.semantic \
+                 WHERE namespace=$1 AND memory_type='constraint' AND constraint_subject=$2 \
+                   AND valid_to IS NULL AND expired_at IS NULL AND constraint_retired_at IS NULL \
+                   AND COALESCE(review_status,'approved') NOT IN ('pending','rejected') \
+                   AND rule_sig IS NOT NULL AND rule_sig <> '' AND NOT ($3 = 'semantic' AND id = $4) \
+               UNION ALL \
+               SELECT id, text AS content, 'episodic'::text AS tbl FROM {s}.episodic \
+                 WHERE namespace=$1 AND memory_type='constraint' AND constraint_subject=$2 \
+                   AND constraint_retired_at IS NULL AND COALESCE(review_status,'approved') NOT IN ('pending','rejected') \
+                   AND rule_sig IS NOT NULL AND rule_sig <> '' AND NOT ($3 = 'episodic' AND id = $4) \
+             ) u"
+        );
+        let prior_signed = jq(&c, &prior_signed_sql, &[&ns, &eff_subj, &tbl, &id]).await?;
+        if !prior_signed.is_empty() {
+            let rsig = retire_sig.map(str::trim).unwrap_or("");
+            let pks = if pubkeys.is_empty() {
+                crate::control::Control::active_trusted_pubkeys_map(&self.pool)
+                    .await
+                    .map_err(|e| format!("trusted_pubkeys lookup failed (fail-closed): {}", e))?
+            } else {
+                pubkeys
+            };
+            for ps in &prior_signed {
+                let pid_str = i_of(ps, "id").to_string();
+                let ptxt = s_of(ps, "content");
+                let ok_ret = !rsig.is_empty()
+                    && pks.values().any(|pk| {
+                        crate::signing::verify_retire_signature(pk, &ns, &pid_str, ptxt, rsig)
+                    });
+                if !ok_ret {
+                    return Err(format!(
+                        "approving this rule would replace existing signed constraint #{} on subject '{}' — supply a valid retire_sig or retire the existing signed constraint first",
+                        pid_str, eff_subj
+                    ));
+                }
+            }
+        }
+
         let upd = format!(
             "UPDATE {}.{} SET review_status='approved', constraint_subject=$2, \
              rule_sig=COALESCE($3, rule_sig), signed_by=COALESCE($4, signed_by) WHERE id=$1",
             self.schema, tbl
         );
-        c.execute(&upd, &[&id, &eff_subj, &rule_sig, &signed_by])
+        c.execute(&upd, &[&id, &eff_subj, &sig_opt, &signed_by])
             .await
             .map_err(de)?;
         let retired = self.retire_constraints(&c, &ns, &eff_subj, kind, id).await?;
@@ -3744,12 +3833,14 @@ impl BrainStore {
             "namespace": ns,
             "constraint_subject": eff_subj,
             "review_status": "approved",
-            "signed": rule_sig.is_some(),
+            "signed": sig_opt.is_some(),
             "constraints_retired": retired,
         }))
     }
 
-    /// Reject and soft-retire a quarantined constraint so it can never be pinned or enforced.
+    /// Reject and soft-retire a quarantined (`review_status = 'pending'`) constraint so it can
+    /// never be pinned or enforced. Strictly restricted to pending rows so active/signed rules
+    /// cannot be retired via the reject endpoint.
     pub async fn reject_constraint(&self, table: &str, id: i64, actor: Option<&str>) -> Result<bool, String> {
         let tbl = match table.trim() {
             "raw_turns" | "turn" => "raw_turns",
@@ -3761,54 +3852,41 @@ impl BrainStore {
         let upd = format!(
             "UPDATE {}.{} SET review_status='rejected', constraint_retired_at=now(), \
              constraint_retired_by=COALESCE($2, constraint_retired_by) \
-             WHERE id=$1 AND memory_type='constraint' AND constraint_retired_at IS NULL",
+             WHERE id=$1 AND memory_type='constraint' AND review_status='pending' AND constraint_retired_at IS NULL",
             self.schema, tbl
         );
         let n = c.execute(&upd, &[&id, &actor]).await.map_err(de)?;
         Ok(n > 0)
     }
 
-    /// Inspect whether `id` in `namespace` refers to a live constraint row (in `semantic` or
-    /// `raw_turns`) so `/memory/delete` can enforce admin capability + retire signatures before
-    /// deleting.
+    /// Inspect whether `id` in `namespace` matches ANY live constraint row across all three stores
+    /// (`semantic`, `raw_turns`, `episodic`), mirroring `retire_constraint_rows`, so `/memory/delete`
+    /// enforces admin capability + retire signatures fail-closed across every table.
     pub async fn inspect_constraint_for_delete(
         &self,
         namespace: &str,
         id: i64,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Vec<Value>, String> {
         let s = &self.schema;
-        let sem = self
-            .q(
-                &format!(
-                    "SELECT id, 'semantic'::text AS tbl, statement AS content, memory_type, \
-                            constraint_subject, rule_sig, signed_by \
-                     FROM {s}.semantic WHERE id=$1 AND namespace=$2 AND expired_at IS NULL LIMIT 1"
-                ),
-                &[&id, &namespace],
-            )
-            .await?;
-        if let Some(r) = sem.into_iter().next() {
-            if r.get("memory_type").and_then(|v| v.as_str()) == Some("constraint") {
-                return Ok(Some(r));
-            }
-            return Ok(None);
-        }
-        let raw = self
-            .q(
-                &format!(
-                    "SELECT id, 'raw_turns'::text AS tbl, text AS content, memory_type, \
-                            constraint_subject, rule_sig, signed_by \
-                     FROM {s}.raw_turns WHERE id=$1 AND namespace=$2 AND constraint_retired_at IS NULL LIMIT 1"
-                ),
-                &[&id, &namespace],
-            )
-            .await?;
-        if let Some(r) = raw.into_iter().next() {
-            if r.get("memory_type").and_then(|v| v.as_str()) == Some("constraint") {
-                return Ok(Some(r));
-            }
-        }
-        Ok(None)
+        let sql = format!(
+            "SELECT id, tbl, content, memory_type, constraint_subject, rule_sig, signed_by FROM ( \
+               SELECT id, 'semantic'::text AS tbl, statement AS content, memory_type, \
+                      constraint_subject, rule_sig, signed_by \
+                 FROM {s}.semantic WHERE id=$1 AND namespace=$2 AND memory_type='constraint' \
+                   AND expired_at IS NULL AND constraint_retired_at IS NULL \
+               UNION ALL \
+               SELECT id, 'raw_turns'::text AS tbl, text AS content, memory_type, \
+                      constraint_subject, rule_sig, signed_by \
+                 FROM {s}.raw_turns WHERE id=$1 AND namespace=$2 AND memory_type='constraint' \
+                   AND constraint_retired_at IS NULL \
+               UNION ALL \
+               SELECT id, 'episodic'::text AS tbl, text AS content, memory_type, \
+                      constraint_subject, rule_sig, signed_by \
+                 FROM {s}.episodic WHERE id=$1 AND namespace=$2 AND memory_type='constraint' \
+                   AND constraint_retired_at IS NULL \
+             ) u"
+        );
+        self.q(&sql, &[&id, &namespace]).await
     }
 
     async fn ann_fts(
@@ -3825,12 +3903,15 @@ impl BrainStore {
         let (s, vt) = (&self.schema, self.vt());
         let nss_v = nss.to_vec();
         let vec_sql = format!(
-            "SELECT {cols} FROM {s}.{table} {a} WHERE {a}.namespace = ANY($1) {extra} AND {a}.embedding IS NOT NULL \
+            "SELECT {cols} FROM {s}.{table} {a} WHERE {a}.namespace = ANY($1) {extra} \
+             AND COALESCE({a}.review_status, 'approved') NOT IN ('pending', 'rejected') \
+             AND {a}.embedding IS NOT NULL \
              ORDER BY {a}.embedding <=> $2::text::{vt} LIMIT $3",
             a = alias
         );
         let fts_sql = format!(
             "SELECT {cols} FROM {s}.{table} {a} WHERE {a}.namespace = ANY($1) {extra} \
+             AND COALESCE({a}.review_status, 'approved') NOT IN ('pending', 'rejected') \
              AND {a}.fts @@ websearch_to_tsquery('english',$2) \
              ORDER BY ts_rank({a}.fts, websearch_to_tsquery('english',$2)) DESC, {a}.id LIMIT $3",
             a = alias
@@ -6166,9 +6247,10 @@ impl BrainStore {
         let rt = jq(
             &c,
             &format!(
-                "INSERT INTO {s}.raw_turns(namespace,session_id,speaker,text,observed_at,embedding,author_principal,memory_type,constraint_subject,code_anchors) \
-                 SELECT $2,session_id,speaker,text,observed_at,embedding,author_principal,memory_type,constraint_subject,code_anchors FROM {s}.raw_turns r \
+                "INSERT INTO {s}.raw_turns(namespace,session_id,speaker,text,observed_at,embedding,author_principal,memory_type,constraint_subject,code_anchors,review_status) \
+                 SELECT $2,session_id,speaker,text,observed_at,embedding,author_principal,memory_type,constraint_subject,code_anchors,review_status FROM {s}.raw_turns r \
                  WHERE r.namespace=$1 AND (cardinality($3::text[])=0 OR r.memory_type = ANY($3)) AND r.constraint_retired_at IS NULL \
+                 AND COALESCE(r.review_status, 'approved') NOT IN ('pending', 'rejected') \
                  AND NOT EXISTS (SELECT 1 FROM {s}.raw_turns d WHERE d.namespace=$2 AND d.text=r.text AND d.observed_at=r.observed_at) RETURNING id"
             ),
             &[&src_ns, &dst_ns, &types],
@@ -6179,10 +6261,11 @@ impl BrainStore {
             &c,
             &format!(
                 "INSERT INTO {s}.semantic(namespace,kind,statement,subject_entity,predicate,object,valid_from,valid_to,observed_at,confidence,salience,embedding,\
-                 source_speaker,author_principal,memory_type,constraint_subject,constraint_since,constraint_until,code_anchors) \
+                 source_speaker,author_principal,memory_type,constraint_subject,constraint_since,constraint_until,code_anchors,review_status) \
                  SELECT $2,kind,statement,subject_entity,predicate,object,valid_from,valid_to,observed_at,confidence,salience,embedding,\
-                 source_speaker,author_principal,memory_type,constraint_subject,constraint_since,constraint_until,code_anchors FROM {s}.semantic f \
+                 source_speaker,author_principal,memory_type,constraint_subject,constraint_since,constraint_until,code_anchors,review_status FROM {s}.semantic f \
                  WHERE f.namespace=$1 AND f.expired_at IS NULL AND f.constraint_retired_at IS NULL AND (cardinality($3::text[])=0 OR f.memory_type = ANY($3)) \
+                 AND COALESCE(f.review_status, 'approved') NOT IN ('pending', 'rejected') \
                  AND NOT EXISTS (SELECT 1 FROM {s}.semantic d WHERE d.namespace=$2 AND d.statement=f.statement AND d.observed_at=f.observed_at) \
                  RETURNING id, subject_entity, object"
             ),
@@ -6257,9 +6340,9 @@ impl BrainStore {
         let rt = jq_g(
             c,
             &format!(
-                "INSERT INTO {s}.raw_turns(namespace,session_id,speaker,text,observed_at,embedding,author_principal,memory_type,constraint_subject,constraint_retired_at,code_anchors) \
-                 SELECT $2,session_id,speaker,text,observed_at,embedding,author_principal,memory_type,constraint_subject,constraint_retired_at,code_anchors FROM {s}.raw_turns r \
-                 WHERE r.namespace=$1 AND ($3::text IS NULL OR r.text ILIKE $3 ESCAPE '\\') AND ($4::bool OR r.constraint_retired_at IS NULL) \
+                "INSERT INTO {s}.raw_turns(namespace,session_id,speaker,text,observed_at,embedding,author_principal,memory_type,constraint_subject,constraint_retired_at,code_anchors,review_status) \
+                 SELECT $2,session_id,speaker,text,observed_at,embedding,author_principal,memory_type,constraint_subject,constraint_retired_at,code_anchors,review_status FROM {s}.raw_turns r \
+                 WHERE r.namespace=$1 AND ($3::text IS NULL OR r.text ILIKE $3 ESCAPE '\\') AND ($4::bool OR (r.constraint_retired_at IS NULL AND COALESCE(r.review_status, 'approved') NOT IN ('pending', 'rejected'))) \
                  AND NOT EXISTS (SELECT 1 FROM {s}.raw_turns d WHERE d.namespace=$2 AND d.text=r.text AND d.observed_at=r.observed_at) RETURNING id"
             ),
             &[&src_ns, &dst_ns, &pat, &is_move],
@@ -6269,10 +6352,10 @@ impl BrainStore {
             c,
             &format!(
                 "INSERT INTO {s}.semantic(namespace,kind,statement,subject_entity,predicate,object,valid_from,valid_to,observed_at,confidence,salience,embedding,\
-                 source_speaker,author_principal,memory_type,constraint_subject,constraint_since,constraint_until,constraint_retired_at,code_anchors) \
+                 source_speaker,author_principal,memory_type,constraint_subject,constraint_since,constraint_until,constraint_retired_at,code_anchors,review_status) \
                  SELECT $2,kind,statement,subject_entity,predicate,object,valid_from,valid_to,observed_at,confidence,salience,embedding,\
-                 source_speaker,author_principal,memory_type,constraint_subject,constraint_since,constraint_until,constraint_retired_at,code_anchors FROM {s}.semantic f \
-                 WHERE f.namespace=$1 AND f.expired_at IS NULL AND ($4::bool OR f.constraint_retired_at IS NULL) AND ($3::text IS NULL OR f.statement ILIKE $3 ESCAPE '\\') \
+                 source_speaker,author_principal,memory_type,constraint_subject,constraint_since,constraint_until,constraint_retired_at,code_anchors,review_status FROM {s}.semantic f \
+                 WHERE f.namespace=$1 AND f.expired_at IS NULL AND ($4::bool OR (f.constraint_retired_at IS NULL AND COALESCE(f.review_status, 'approved') NOT IN ('pending', 'rejected'))) AND ($3::text IS NULL OR f.statement ILIKE $3 ESCAPE '\\') \
                  AND NOT EXISTS (SELECT 1 FROM {s}.semantic d WHERE d.namespace=$2 AND d.statement=f.statement AND d.observed_at=f.observed_at) \
                  RETURNING id, subject_entity, object"
             ),
@@ -6282,9 +6365,9 @@ impl BrainStore {
         let eps = jq_g(
             c,
             &format!(
-                "INSERT INTO {s}.episodic(namespace,session_id,text,summary,t_start,t_end,observed_at,salience,embedding,author_principal,memory_type,constraint_subject,constraint_retired_at) \
-                 SELECT $2,session_id,text,summary,t_start,t_end,observed_at,salience,embedding,author_principal,memory_type,constraint_subject,constraint_retired_at FROM {s}.episodic e \
-                 WHERE e.namespace=$1 AND ($4::bool OR e.constraint_retired_at IS NULL) AND ($3::text IS NULL OR e.text ILIKE $3 ESCAPE '\\') \
+                "INSERT INTO {s}.episodic(namespace,session_id,text,summary,t_start,t_end,observed_at,salience,embedding,author_principal,memory_type,constraint_subject,constraint_retired_at,review_status) \
+                 SELECT $2,session_id,text,summary,t_start,t_end,observed_at,salience,embedding,author_principal,memory_type,constraint_subject,constraint_retired_at,review_status FROM {s}.episodic e \
+                 WHERE e.namespace=$1 AND ($4::bool OR (e.constraint_retired_at IS NULL AND COALESCE(e.review_status, 'approved') NOT IN ('pending', 'rejected'))) AND ($3::text IS NULL OR e.text ILIKE $3 ESCAPE '\\') \
                  AND NOT EXISTS (SELECT 1 FROM {s}.episodic d WHERE d.namespace=$2 AND d.text=e.text AND d.observed_at=e.observed_at) \
                  RETURNING id"
             ),
