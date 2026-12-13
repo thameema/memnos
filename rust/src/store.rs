@@ -1987,12 +1987,13 @@ impl BrainStore {
             .map_err(de)?;
         let turn_id: i64 = row.get(0);
         self.register_namespace(&c, namespace).await;
-        // Quarantined (`pending`) constraints MUST NOT retire existing active constraints.
+        // Quarantined (`pending`) constraints MUST NOT retire existing active constraints, and
+        // plain writes without a verified retire_sig MUST NOT retire existing *signed* constraints.
         let retired = if is_quarantined {
             vec![]
         } else {
             match &cs {
-                Some(s) => self.retire_constraints(&c, namespace, s, "turn", turn_id).await?,
+                Some(s) => self.retire_constraints_opts(&c, namespace, s, "turn", turn_id, false).await?,
                 None => vec![],
             }
         };
@@ -3193,8 +3194,23 @@ impl BrainStore {
     }
 
     /// Retire every OTHER live constraint in `ns` sharing `subject`, superseded by `keep_kind:keep_id`.
-    async fn retire_constraints(&self, c: &Client, ns: &str, subject: &str, keep_kind: &str, keep_id: i64) -> Result<Vec<Value>, String> {
+    /// When `allow_retire_signed` is false, signed rows (`rule_sig IS NOT NULL`) are preserved so
+    /// an unsigned overwrite cannot silently retire a signed owner rule.
+    async fn retire_constraints_opts(
+        &self,
+        c: &Client,
+        ns: &str,
+        subject: &str,
+        keep_kind: &str,
+        keep_id: i64,
+        allow_retire_signed: bool,
+    ) -> Result<Vec<Value>, String> {
         let by = format!("{}:{}", keep_kind, keep_id);
+        let sig_guard = if allow_retire_signed {
+            ""
+        } else {
+            "AND (rule_sig IS NULL OR rule_sig = '')"
+        };
         let mut retired = vec![];
         for (tbl, kind) in [("raw_turns", "turn"), ("semantic", "fact"), ("episodic", "episode")] {
             let excl = if kind == keep_kind { "AND id <> $4" } else { "AND $4::bigint IS NOT NULL" };
@@ -3203,7 +3219,7 @@ impl BrainStore {
                 &format!(
                     "UPDATE {s}.{tbl} SET constraint_retired_at=now(), constraint_retired_by=$3 \
                      WHERE namespace=$1 AND memory_type='constraint' AND constraint_subject=$2 \
-                     AND constraint_retired_at IS NULL {excl} RETURNING id",
+                     AND constraint_retired_at IS NULL {sig_guard} {excl} RETURNING id",
                     s = self.schema
                 ),
                 &[&ns, &subject, &by, &keep_id],
@@ -3212,6 +3228,10 @@ impl BrainStore {
             retired.extend(rows.iter().map(|r| json!({"kind": kind, "id": r["id"]})));
         }
         Ok(retired)
+    }
+
+    async fn retire_constraints(&self, c: &Client, ns: &str, subject: &str, keep_kind: &str, keep_id: i64) -> Result<Vec<Value>, String> {
+        self.retire_constraints_opts(c, ns, subject, keep_kind, keep_id, true).await
     }
 
     /// Standalone retirement of a live pinned constraint. `id` is a digit string or `kind:id`
@@ -3266,7 +3286,8 @@ impl BrainStore {
                 &c,
                 &format!(
                     "SELECT id, {col} AS content, constraint_subject FROM {s}.{tbl} WHERE namespace=$1 \
-                     AND memory_type='constraint' AND constraint_retired_at IS NULL ORDER BY id",
+                     AND memory_type='constraint' AND constraint_retired_at IS NULL \
+                     AND COALESCE(review_status, 'approved') NOT IN ('pending', 'rejected') ORDER BY id",
                     s = self.schema
                 ),
                 &[&namespace],

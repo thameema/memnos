@@ -294,7 +294,7 @@ pub fn verify_rule_signature(
     let Ok(msg) = canonical_rule_bytes(namespace, subject, text) else {
         return false;
     };
-    vk.verify(&msg, &sig).is_ok()
+    vk.verify_strict(&msg, &sig).is_ok()
 }
 
 pub fn verify_retire_signature(
@@ -316,7 +316,7 @@ pub fn verify_retire_signature(
     let Ok(msg) = canonical_retire_bytes(namespace, id, exact_text) else {
         return false;
     };
-    vk.verify(&msg, &sig).is_ok()
+    vk.verify_strict(&msg, &sig).is_ok()
 }
 
 /// Verify a stored constraint row against the map of active `trusted_pubkeys` (`fingerprint -> pubkey_b64`).
