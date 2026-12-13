@@ -2,7 +2,10 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 use memnos_core::{
-    agent_setup::{auto_sync_installed_agents, is_agent_target, run_agent_setup, run_autostart},
+    agent_setup::{
+        auto_sync_installed_agents, is_agent_target, run_agent_setup, run_agent_setup_with_profile,
+        run_autostart,
+    },
     code_anchors::extract_code_anchors,
     config::{
         config_dir, config_path, dsn, load_config, redact_dsn_target, save_config, server_port,
@@ -261,6 +264,9 @@ enum Commands {
     Mcp {
         #[arg(long)]
         namespace: Option<String>,
+        /// MCP tool surface profile: core (6 tools), collab (19 tools), or full (55 tools, default)
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// LLM-API capture proxy (point ANTHROPIC_BASE_URL / OPENAI_BASE_URL at it)
     Proxy {
@@ -481,6 +487,9 @@ enum Commands {
         agent_dir: Option<String>,
         #[arg(long)]
         transport: Option<String>,
+        /// MCP tool profile to write into generated config: core (6), collab (19, default), or full (55)
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// wire memnos into a server-wide extension point (omnigent)
     ServerSetup {
@@ -502,6 +511,9 @@ enum Commands {
         force: bool,
         #[arg(long)]
         transport: Option<String>,
+        /// MCP tool profile to write into generated config: core (6), collab (19, default), or full (55)
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Agent hook entry (stdin JSON; wired by agent-setup)
     Hook {
@@ -2958,8 +2970,8 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             run_hook(&which, reset, &cfg);
             Ok(())
         }
-        Commands::Mcp { namespace } => {
-            let code = tokio::task::spawn_blocking(move || run_stdio(namespace))
+        Commands::Mcp { namespace, profile } => {
+            let code = tokio::task::spawn_blocking(move || run_stdio(namespace, profile))
                 .await
                 .unwrap_or(1);
             std::process::exit(code);
@@ -5640,10 +5652,12 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             force,
             agent_dir,
             transport,
-        } => run_agent_setup(
+            profile,
+        } => run_agent_setup_with_profile(
             &agent,
             namespace.as_deref(),
             transport.as_deref(),
+            profile.as_deref(),
             force,
             agent_dir.as_deref(),
             &cfg,
@@ -5652,10 +5666,12 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             namespace,
             force,
             transport,
-        } => run_agent_setup(
+            profile,
+        } => run_agent_setup_with_profile(
             "claude-code",
             namespace.as_deref(),
             transport.as_deref(),
+            profile.as_deref(),
             force,
             None,
             &cfg,

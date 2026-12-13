@@ -627,7 +627,7 @@ pub fn auto_sync_installed_agents(cfg: &Config) -> Vec<&'static str> {
     let detected = detect_installed_agents();
     let mut synced = Vec::new();
     for name in detected {
-        if run_agent_setup_impl(name, Some("auto"), None, true, None, cfg, true).is_ok() {
+        if run_agent_setup_impl(name, Some("auto"), None, None, true, None, cfg, true).is_ok() {
             synced.push(name);
         }
     }
@@ -642,10 +642,31 @@ pub fn run_agent_setup(
     agent_dir: Option<&str>,
     cfg: &Config,
 ) -> Result<(), String> {
+    run_agent_setup_with_profile(
+        agent_raw,
+        namespace_opt,
+        transport_opt,
+        None,
+        force,
+        agent_dir,
+        cfg,
+    )
+}
+
+pub fn run_agent_setup_with_profile(
+    agent_raw: &str,
+    namespace_opt: Option<&str>,
+    transport_opt: Option<&str>,
+    profile_opt: Option<&str>,
+    force: bool,
+    agent_dir: Option<&str>,
+    cfg: &Config,
+) -> Result<(), String> {
     run_agent_setup_impl(
         agent_raw,
         namespace_opt,
         transport_opt,
+        profile_opt,
         force,
         agent_dir,
         cfg,
@@ -653,15 +674,150 @@ pub fn run_agent_setup(
     )
 }
 
+fn extract_existing_mcp_profile(entry: &Value) -> Option<crate::mcp::McpProfile> {
+    if let Some(url_str) = entry.get("url").and_then(|v| v.as_str()) {
+        if let Ok(parsed) = url::Url::parse(url_str) {
+            for (k, v) in parsed.query_pairs() {
+                if k == "profile" {
+                    if let Ok(p) = crate::mcp::McpProfile::parse(&v) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(args) = entry.get("args").and_then(|v| v.as_array()) {
+        let mut iter = args.iter().filter_map(|x| x.as_str());
+        while let Some(arg) = iter.next() {
+            if arg == "--profile" {
+                if let Some(val) = iter.next() {
+                    if let Ok(p) = crate::mcp::McpProfile::parse(val) {
+                        return Some(p);
+                    }
+                }
+            } else if let Some(val) = arg.strip_prefix("--profile=") {
+                if let Ok(p) = crate::mcp::McpProfile::parse(val) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the MCP profile to write for a harness entry:
+/// - Explicit `--profile <p>` always applies `Some(p)`.
+/// - When `explicit` is `None` and an existing `memnos` entry already exists, preserve whatever
+///   profile it currently uses (`Some(existing_p)` or `None` for legacy unset/`full`), so
+///   `auto_sync_installed_agents` and `agent-setup` without `--profile` NEVER demote existing
+///   `full` configs or overwrite an explicit `core` choice.
+/// - For a brand-new `memnos` entry (`existing.is_none()`), default to `Some(Collab)`.
+fn resolve_entry_profile(
+    explicit: Option<crate::mcp::McpProfile>,
+    existing_entry: Option<&Value>,
+) -> Option<crate::mcp::McpProfile> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    match existing_entry {
+        Some(entry) if entry.is_object() => extract_existing_mcp_profile(entry),
+        _ => Some(crate::mcp::McpProfile::Collab),
+    }
+}
+
+fn format_mcp_http_url(base_url: &str, profile: Option<crate::mcp::McpProfile>) -> String {
+    match profile {
+        Some(p) => format!("{}/mcp?profile={}", base_url, p.as_str()),
+        None => format!("{}/mcp", base_url),
+    }
+}
+
+fn format_mcp_stdio_args(profile: Option<crate::mcp::McpProfile>) -> Value {
+    match profile {
+        Some(p) => json!(["mcp", "--profile", p.as_str()]),
+        None => json!(["mcp"]),
+    }
+}
+
+/// Safely rewrite a single-line `args = [...]` inside `[mcp_servers.memnos]` while preserving any
+/// custom flags (such as `--namespace ...`). Returns `None` if multi-line or absent so TOML is
+/// never corrupted.
+fn update_codex_toml_profile(existing: &str, profile: crate::mcp::McpProfile) -> Option<String> {
+    let mut in_section = false;
+    let mut updated = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        let header = trimmed.split('#').next().unwrap_or("").trim();
+        if header.starts_with('[') && header.ends_with(']') {
+            in_section = header == "[mcp_servers.memnos]" || header == "[mcp_servers.\"memnos\"]";
+        }
+        if in_section && trimmed.starts_with("args") && trimmed.contains('=') {
+            let eq_idx = line.find('=')?;
+            let rhs = line[eq_idx + 1..].trim();
+            // Only edit clean single-line JSON-compatible string arrays; leave multi-line untouched
+            if rhs.starts_with('[') && rhs.ends_with(']') {
+                if let Ok(mut arr) = serde_json::from_str::<Vec<String>>(rhs) {
+                    let mut next: Vec<String> = Vec::new();
+                    let mut i = 0;
+                    while i < arr.len() {
+                        if arr[i] == "--profile" {
+                            i += 2;
+                            continue;
+                        }
+                        if arr[i].starts_with("--profile=") {
+                            i += 1;
+                            continue;
+                        }
+                        next.push(arr[i].clone());
+                        i += 1;
+                    }
+                    if next.is_empty() {
+                        next.push("mcp".to_string());
+                    }
+                    next.push("--profile".to_string());
+                    next.push(profile.as_str().to_string());
+                    arr = next;
+                    let rendered = format!(
+                        "[{}]",
+                        arr.iter()
+                            .map(|s| format!("{:?}", s))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    out_lines.push(format!("args = {}", rendered));
+                    updated = true;
+                    continue;
+                }
+            }
+            return None;
+        }
+        out_lines.push(line.to_string());
+    }
+    if !updated {
+        return None;
+    }
+    let mut rebuilt = out_lines.join("\n");
+    if existing.ends_with('\n') {
+        rebuilt.push('\n');
+    }
+    Some(rebuilt)
+}
+
 fn run_agent_setup_impl(
     agent_raw: &str,
     namespace_opt: Option<&str>,
     transport_opt: Option<&str>,
+    profile_opt: Option<&str>,
     force: bool,
     agent_dir: Option<&str>,
     cfg: &Config,
     quiet: bool,
 ) -> Result<(), String> {
+    let explicit_profile = match profile_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(crate::mcp::McpProfile::parse(raw)?),
+        None => None,
+    };
     let Some(agent) = canonical_agent_name(agent_raw) else {
         return Err(format!(
             "unknown agent '{}' — choose: {}, all",
@@ -704,9 +860,16 @@ fn run_agent_setup_impl(
             if !quiet {
                 println!("── {} ──────────────────────────────", name);
             }
-            if let Err(e) =
-                run_agent_setup_impl(name, namespace_opt, None, force, agent_dir, cfg, quiet)
-            {
+            if let Err(e) = run_agent_setup_impl(
+                name,
+                namespace_opt,
+                transport_opt,
+                profile_opt,
+                force,
+                agent_dir,
+                cfg,
+                quiet,
+            ) {
                 if !quiet {
                     println!("  warning: {} setup error: {}", name, e);
                 }
@@ -786,10 +949,14 @@ fn run_agent_setup_impl(
         if !cj.get("mcpServers").map(|v| v.is_object()).unwrap_or(false) {
             cj["mcpServers"] = json!({});
         }
+        let eff_profile = resolve_entry_profile(
+            explicit_profile,
+            cj["mcpServers"].get("memnos"),
+        );
         cj["mcpServers"]["memnos"] = if transport == "http" {
             json!({
                 "type": "http",
-                "url": format!("{}/mcp", url),
+                "url": format_mcp_http_url(&url, eff_profile),
                 "headers": {
                     "Authorization": format!("Bearer {}", token),
                     "X-Memnos-Namespace": ns,
@@ -799,7 +966,7 @@ fn run_agent_setup_impl(
             json!({
                 "type": "stdio",
                 "command": exe,
-                "args": ["mcp"],
+                "args": format_mcp_stdio_args(eff_profile),
                 "env": {
                     "MEMNOS_URL": url,
                     "MEMNOS_TOKEN": token,
@@ -908,9 +1075,13 @@ fn run_agent_setup_impl(
         if !d.get("mcpServers").map(|v| v.is_object()).unwrap_or(false) {
             d["mcpServers"] = json!({});
         }
+        let eff_profile = resolve_entry_profile(
+            explicit_profile,
+            d["mcpServers"].get("memnos"),
+        );
         d["mcpServers"]["memnos"] = if transport == "http" {
             json!({
-                "url": format!("{}/mcp", url),
+                "url": format_mcp_http_url(&url, eff_profile),
                 "headers": {
                     "Authorization": format!("Bearer {}", token),
                     "X-Memnos-Namespace": ns,
@@ -919,7 +1090,7 @@ fn run_agent_setup_impl(
         } else {
             json!({
                 "command": exe,
-                "args": ["mcp"],
+                "args": format_mcp_stdio_args(eff_profile),
                 "env": {
                     "MEMNOS_URL": url,
                     "MEMNOS_TOKEN": token,
@@ -1017,11 +1188,24 @@ fn run_agent_setup_impl(
         let existing = fs::read_to_string(&toml_path).unwrap_or_default();
         if !existing.contains("[mcp_servers.memnos]") {
             backup_file(&toml_path);
+            let new_profile = explicit_profile.unwrap_or(crate::mcp::McpProfile::Collab);
             let block = format!(
-                "\n[mcp_servers.memnos]\ncommand = {:?}\nargs = [\"mcp\"]\n\n[mcp_servers.memnos.env]\nMEMNOS_URL = {:?}\nMEMNOS_TOKEN = {:?}\nMEMNOS_NS = {:?}\n",
-                exe, url, token, ns
+                "\n[mcp_servers.memnos]\ncommand = {:?}\nargs = [\"mcp\", \"--profile\", {:?}]\n\n[mcp_servers.memnos.env]\nMEMNOS_URL = {:?}\nMEMNOS_TOKEN = {:?}\nMEMNOS_NS = {:?}\n",
+                exe, new_profile.as_str(), url, token, ns
             );
             fs::write(&toml_path, format!("{}{}", existing, block)).map_err(|e| e.to_string())?;
+        } else if let Some(req_profile) = explicit_profile {
+            // Only modify existing Codex TOML when user explicitly passed --profile
+            if let Some(rebuilt) = update_codex_toml_profile(&existing, req_profile) {
+                backup_file(&toml_path);
+                fs::write(&toml_path, rebuilt).map_err(|e| e.to_string())?;
+            } else if !quiet {
+                println!(
+                    "[memnos] note: existing [mcp_servers.memnos] in {} has multi-line or missing `args`; update `--profile {}` manually.",
+                    toml_path.display(),
+                    req_profile.as_str()
+                );
+            }
         }
         let agents_md = codex_dir.join("AGENTS.md");
         let cur = fs::read_to_string(&agents_md).unwrap_or_default();
@@ -1117,9 +1301,13 @@ fn run_agent_setup_impl(
     if !doc.get(top_key).map(|v| v.is_object()).unwrap_or(false) {
         doc[top_key] = json!({});
     }
+    let eff_profile = resolve_entry_profile(
+        explicit_profile,
+        doc[top_key].get("memnos"),
+    );
     doc[top_key]["memnos"] = json!({
         "command": exe,
-        "args": ["mcp"],
+        "args": format_mcp_stdio_args(eff_profile),
         "env": {
             "MEMNOS_URL": url,
             "MEMNOS_TOKEN": token,
@@ -1173,7 +1361,8 @@ fn run_agent_setup_impl(
         let _ = run_agent_setup_impl(
             "antigravity",
             namespace_opt,
-            None,
+            transport_opt,
+            profile_opt,
             force,
             agent_dir,
             cfg,
@@ -1679,6 +1868,90 @@ mod tests {
 
         let cur_hk = read_json_obj(&tmp.join(".cursor").join("hooks.json"));
         assert_eq!(cur_hk["hooks"]["sessionStart"].as_array().unwrap().len(), 2);
+
+        // Verify MCP profile defaults to collab for new agent setups and honors explicit overrides
+        let expected_base_url = server_url(&cfg);
+        let claude_json = read_json_obj(&tmp.join(".claude.json"));
+        assert_eq!(
+            claude_json["mcpServers"]["memnos"]["url"],
+            format!("{}/mcp?profile=collab", expected_base_url)
+        );
+        let cursor_mcp = read_json_obj(&tmp.join(".cursor").join("mcp.json"));
+        assert_eq!(
+            cursor_mcp["mcpServers"]["memnos"]["args"],
+            json!(["mcp", "--profile", "collab"])
+        );
+        let codex_toml = fs::read_to_string(tmp.join(".codex").join("config.toml")).unwrap();
+        assert!(
+            codex_toml.contains("args = [\"mcp\", \"--profile\", \"collab\"]"),
+            "codex config.toml missing default collab profile: {}",
+            codex_toml
+        );
+
+        // Explicit --profile core override works and invalid profile is rejected
+        run_agent_setup_with_profile("claude-code", None, Some("http"), Some("core"), true, None, &cfg)
+            .unwrap();
+        let claude_json_core = read_json_obj(&tmp.join(".claude.json"));
+        assert_eq!(
+            claude_json_core["mcpServers"]["memnos"]["url"],
+            format!("{}/mcp?profile=core", expected_base_url)
+        );
+        run_agent_setup_with_profile("codex", None, None, Some("core"), true, None, &cfg).unwrap();
+        let codex_toml_core = fs::read_to_string(tmp.join(".codex").join("config.toml")).unwrap();
+        assert!(
+            codex_toml_core.contains("args = [\"mcp\", \"--profile\", \"core\"]"),
+            "codex config.toml did not update to core profile: {}",
+            codex_toml_core
+        );
+        run_agent_setup_with_profile("cursor", None, None, Some("core"), true, None, &cfg).unwrap();
+        let cursor_mcp_core = read_json_obj(&tmp.join(".cursor").join("mcp.json"));
+        assert_eq!(
+            cursor_mcp_core["mcpServers"]["memnos"]["args"],
+            json!(["mcp", "--profile", "core"])
+        );
+        assert!(
+            run_agent_setup_with_profile("cursor", None, None, Some("bogus"), true, None, &cfg)
+                .is_err(),
+            "unknown MCP profile must be rejected by agent-setup"
+        );
+
+        // Regression test (Claude review blocker): re-running auto_sync_installed_agents or
+        // agent-setup without --profile MUST preserve existing explicit `core` AND legacy unset (`full`)
+        // configs — NEVER silently demoting them to `collab`!
+        let _ = auto_sync_installed_agents(&cfg);
+        let claude_after_sync = read_json_obj(&tmp.join(".claude.json"));
+        assert_eq!(
+            claude_after_sync["mcpServers"]["memnos"]["url"],
+            format!("{}/mcp?profile=core", expected_base_url),
+            "auto_sync must preserve existing explicit core profile"
+        );
+        let cursor_after_sync = read_json_obj(&tmp.join(".cursor").join("mcp.json"));
+        assert_eq!(
+            cursor_after_sync["mcpServers"]["memnos"]["args"],
+            json!(["mcp", "--profile", "core"]),
+            "auto_sync must preserve existing cursor core profile"
+        );
+        // Simulate a legacy pre-profile config (no --profile / no ?profile= => full)
+        let mut legacy_cursor = cursor_after_sync;
+        legacy_cursor["mcpServers"]["memnos"]["args"] = json!(["mcp"]);
+        write_json_pretty(&tmp.join(".cursor").join("mcp.json"), &legacy_cursor).unwrap();
+        let _ = auto_sync_installed_agents(&cfg);
+        let cursor_legacy_after = read_json_obj(&tmp.join(".cursor").join("mcp.json"));
+        assert_eq!(
+            cursor_legacy_after["mcpServers"]["memnos"]["args"],
+            json!(["mcp"]),
+            "auto_sync must NOT demote a legacy unset (full) config to collab"
+        );
+
+        // Codex TOML safe single-line edit preserves custom flags and never corrupts multi-line args
+        let toml_custom = "[mcp_servers.memnos]\ncommand = \"memnos\"\nargs = [\"mcp\", \"--namespace\", \"proj:demo\"]\n";
+        let toml_upd = update_codex_toml_profile(toml_custom, crate::mcp::McpProfile::Core).unwrap();
+        assert!(toml_upd.contains("\"--namespace\", \"proj:demo\", \"--profile\", \"core\""));
+        let toml_multiline = "[mcp_servers.memnos]\ncommand = \"memnos\"\nargs = [\n  \"mcp\",\n]\n";
+        assert!(
+            update_codex_toml_profile(toml_multiline, crate::mcp::McpProfile::Core).is_none(),
+            "multi-line args array must not be corrupted"
+        );
 
         // Restore env
         match prev_home {

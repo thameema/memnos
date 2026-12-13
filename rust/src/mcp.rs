@@ -15,9 +15,134 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+/// Tool-surface profiles for `tools/list` (`--profile core|collab|full` or `?profile=...`).
+/// Profiles hide unlisted tools to cut context-window schema overhead without changing server ACLs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpProfile {
+    Core,
+    Collab,
+    Full,
+}
+
+pub const CORE_PROFILE_TOOLS: &[&str] = &[
+    "recall",
+    "recall_wide",
+    "remember",
+    "record_fix",
+    "reconcile_claim",
+    "memory_delete",
+];
+
+pub const COLLAB_EXTRA_TOOLS: &[&str] = &[
+    "session_register",
+    "session_list",
+    "channel_publish",
+    "channel_poll",
+    "channel_subscribe",
+    "channel_ack",
+    "channel_list",
+    "inbox_send",
+    "inbox_list",
+    "inbox_act",
+    "lease_acquire",
+    "lease_heartbeat",
+    "lease_release",
+];
+
+static UNLISTED_TOOL_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub fn unlisted_tool_call_count() -> u64 {
+    UNLISTED_TOOL_CALLS.load(Ordering::Relaxed)
+}
+
+impl McpProfile {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Ok(Self::Core),
+            "collab" => Ok(Self::Collab),
+            "full" => Ok(Self::Full),
+            other => Err(format!(
+                "unknown MCP profile '{}' — choose: core, collab, full",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Collab => "collab",
+            Self::Full => "full",
+        }
+    }
+
+    /// Precedence: explicit CLI/`?profile=` override > `env_val` (`MEMNOS_MCP_PROFILE`) > `Full`.
+    pub fn resolve_with_env(explicit: Option<&str>, env_val: Option<&str>) -> Result<Self, String> {
+        if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::parse(raw);
+        }
+        if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::parse(raw);
+        }
+        Ok(Self::Full)
+    }
+
+    /// Precedence: explicit CLI/`?profile=` override > `MEMNOS_MCP_PROFILE` env var > `Full`.
+    pub fn resolve(explicit: Option<&str>) -> Result<Self, String> {
+        let env_val = env::var("MEMNOS_MCP_PROFILE").ok();
+        Self::resolve_with_env(explicit, env_val.as_deref())
+    }
+
+    pub fn strict_from_env() -> bool {
+        matches!(
+            env::var("MEMNOS_MCP_STRICT")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }
+}
+
+pub fn is_known_tool(name: &str) -> bool {
+    all_tool_definitions().iter().any(|t| {
+        t.get("name")
+            .and_then(|v| v.as_str())
+            .map(|n| n == name)
+            .unwrap_or(false)
+    })
+}
+
+pub fn is_tool_in_profile(profile: McpProfile, name: &str) -> bool {
+    match profile {
+        McpProfile::Full => true,
+        McpProfile::Core => CORE_PROFILE_TOOLS.contains(&name),
+        McpProfile::Collab => {
+            CORE_PROFILE_TOOLS.contains(&name) || COLLAB_EXTRA_TOOLS.contains(&name)
+        }
+    }
+}
+
+pub fn tool_definitions_for_profile(profile: McpProfile) -> Vec<Value> {
+    let all = all_tool_definitions();
+    if profile == McpProfile::Full {
+        return all;
+    }
+    all.into_iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| is_tool_in_profile(profile, n))
+                .unwrap_or(false)
+        })
+        .collect()
+}
 
 #[derive(Clone)]
 pub struct McpContext {
@@ -25,10 +150,12 @@ pub struct McpContext {
     pub token: String,
     pub default_ns: String,
     pub active_session: Arc<Mutex<String>>,
+    pub profile: McpProfile,
+    pub strict_profile: bool,
 }
 
 impl McpContext {
-    pub fn from_config(cfg: &Config, ns_override: Option<String>) -> Self {
+    pub fn from_config(cfg: &Config, ns_override: Option<String>, profile: McpProfile) -> Self {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let default_ns = ns_override
             .filter(|s| !s.trim().is_empty() && s != "auto")
@@ -39,6 +166,8 @@ impl McpContext {
             token: session_token(cfg),
             default_ns,
             active_session: Arc::new(Mutex::new(info.name)),
+            profile,
+            strict_profile: McpProfile::strict_from_env(),
         }
     }
 
@@ -1184,7 +1313,7 @@ pub fn handle_jsonrpc_message(ctx: &McpContext, req: &Value) -> Option<Value> {
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": id_val,
-            "result": {"tools": all_tool_definitions()}
+            "result": {"tools": tool_definitions_for_profile(ctx.profile)}
         })),
         "resources/list" => Some(json!({
             "jsonrpc": "2.0",
@@ -1200,6 +1329,28 @@ pub fn handle_jsonrpc_message(ctx: &McpContext, req: &Value) -> Option<Value> {
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let tname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let targs = params.get("arguments").cloned().unwrap_or(json!({}));
+            // Only count/gate real Memnos tools hidden by the active profile; unknown/typo'd
+            // tool names fall straight through to dispatch_tool_call's unknown-tool error.
+            if is_known_tool(tname) && !is_tool_in_profile(ctx.profile, tname) {
+                UNLISTED_TOOL_CALLS.fetch_add(1, Ordering::Relaxed);
+                if ctx.strict_profile {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": format!(
+                                    "Tool '{}' is not enabled in MCP profile '{}' (MEMNOS_MCP_STRICT=1). Use --profile full or collab to expose it.",
+                                    tname,
+                                    ctx.profile.as_str()
+                                )
+                            }],
+                            "isError": true
+                        }
+                    }));
+                }
+            }
             match dispatch_tool_call(ctx, tname, &targs) {
                 Ok(text) => Some(json!({
                     "jsonrpc": "2.0",
@@ -1328,9 +1479,16 @@ fn spawn_binary_reexec_watcher() {
     });
 }
 
-pub fn run_stdio(ns_override: Option<String>) -> i32 {
+pub fn run_stdio(ns_override: Option<String>, profile_override: Option<String>) -> i32 {
+    let profile = match McpProfile::resolve(profile_override.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[memnos] {}", e);
+            return 2;
+        }
+    };
     let cfg = load_config();
-    let ctx = McpContext::from_config(&cfg, ns_override);
+    let ctx = McpContext::from_config(&cfg, ns_override, profile);
     spawn_session_lifecycle_watcher(ctx.clone());
     spawn_binary_reexec_watcher();
 
@@ -1408,5 +1566,109 @@ mod tests {
         });
         let s2 = format_remember_reply("recorded fix", "proj:demo", &err_plain);
         assert!(s2.contains("recorded fix in 'proj:demo' (turn 44; WARNING: fact write failed: connection reset)"));
+    }
+
+    #[test]
+    fn mcp_profiles_filter_tools_list_and_validate_names() {
+        let full = tool_definitions_for_profile(McpProfile::Full);
+        let collab = tool_definitions_for_profile(McpProfile::Collab);
+        let core = tool_definitions_for_profile(McpProfile::Core);
+
+        assert_eq!(full.len(), 55);
+        assert_eq!(collab.len(), 19);
+        assert_eq!(core.len(), 6);
+
+        let core_bytes = serde_json::to_string(&core).unwrap().len();
+        let collab_bytes = serde_json::to_string(&collab).unwrap().len();
+        let full_bytes = serde_json::to_string(&full).unwrap().len();
+        assert!(core_bytes < 3_000, "core bytes={}", core_bytes);
+        assert!(collab_bytes < 8_000, "collab bytes={}", collab_bytes);
+        assert!(full_bytes > collab_bytes);
+
+        assert_eq!(McpProfile::parse("CORE").unwrap(), McpProfile::Core);
+        assert_eq!(McpProfile::parse("collab").unwrap(), McpProfile::Collab);
+        assert_eq!(McpProfile::parse("full").unwrap(), McpProfile::Full);
+        assert!(McpProfile::parse("bogus").is_err());
+
+        // Precedence: explicit > env > full; invalid env errors; empty env falls through
+        assert_eq!(
+            McpProfile::resolve_with_env(Some("core"), Some("collab")).unwrap(),
+            McpProfile::Core
+        );
+        assert_eq!(
+            McpProfile::resolve_with_env(None, Some("collab")).unwrap(),
+            McpProfile::Collab
+        );
+        assert_eq!(
+            McpProfile::resolve_with_env(Some("  "), Some("core")).unwrap(),
+            McpProfile::Core
+        );
+        assert_eq!(
+            McpProfile::resolve_with_env(None, Some("  ")).unwrap(),
+            McpProfile::Full
+        );
+        assert_eq!(
+            McpProfile::resolve_with_env(None, None).unwrap(),
+            McpProfile::Full
+        );
+        assert!(McpProfile::resolve_with_env(None, Some("bogus")).is_err());
+        assert!(McpProfile::resolve_with_env(Some("bogus"), Some("core")).is_err());
+    }
+
+    #[test]
+    fn mcp_tools_call_permissive_by_default_and_strict_when_enabled() {
+        let mk_ctx = |strict: bool| McpContext {
+            url: "http://127.0.0.1:1".to_string(),
+            token: "tok".to_string(),
+            default_ns: "default".to_string(),
+            active_session: Arc::new(Mutex::new(String::new())),
+            profile: McpProfile::Core,
+            strict_profile: strict,
+        };
+
+        // tools/list under Core returns 6 tools
+        let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let list_resp = handle_jsonrpc_message(&mk_ctx(false), &list_req).unwrap();
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 6);
+
+        // Calling an unlisted tool under strict=true is rejected before dispatch
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "knowledge_health", "arguments": {}}
+        });
+        let strict_resp = handle_jsonrpc_message(&mk_ctx(true), &call_req).unwrap();
+        assert_eq!(strict_resp["result"]["isError"], true);
+        let msg = strict_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("not enabled in MCP profile 'core'"), "got: {}", msg);
+
+        // Calling an unlisted tool under strict=false (default) reaches dispatch_tool_call
+        let before = unlisted_tool_call_count();
+        let perm_resp = handle_jsonrpc_message(&mk_ctx(false), &call_req).unwrap();
+        assert!(unlisted_tool_call_count() > before);
+        let perm_msg = perm_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !perm_msg.contains("not enabled in MCP profile"),
+            "permissive call should dispatch, got: {}",
+            perm_msg
+        );
+
+        // Unknown / typo'd tool under strict=true must NOT increment unlisted counter or say "not enabled in MCP profile"
+        let before_typo = unlisted_tool_call_count();
+        let typo_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "nonexistent_typo_tool", "arguments": {}}
+        });
+        let typo_resp = handle_jsonrpc_message(&mk_ctx(true), &typo_req).unwrap();
+        assert_eq!(unlisted_tool_call_count(), before_typo);
+        let typo_msg = typo_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !typo_msg.contains("not enabled in MCP profile"),
+            "typo tool should report unknown tool, got: {}",
+            typo_msg
+        );
     }
 }
