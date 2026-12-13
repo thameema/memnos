@@ -3349,6 +3349,7 @@ impl BrainStore {
                     "SELECT id, text AS content, observed_at, author_principal AS author, memory_type, session_id \
                      FROM {}.raw_turns \
                      WHERE namespace=$1 AND memory_type=$2 AND session_id=$3 AND constraint_retired_at IS NULL \
+                       AND COALESCE(review_status, 'approved') NOT IN ('pending', 'rejected') \
                      ORDER BY id {} LIMIT $4",
                     self.schema, dir
                 ),
@@ -3361,6 +3362,7 @@ impl BrainStore {
                     "SELECT id, text AS content, observed_at, author_principal AS author, memory_type, session_id \
                      FROM {}.raw_turns \
                      WHERE namespace=$1 AND memory_type=$2 AND constraint_retired_at IS NULL \
+                       AND COALESCE(review_status, 'approved') NOT IN ('pending', 'rejected') \
                      ORDER BY id {} LIMIT $3",
                     self.schema, dir
                 ),
