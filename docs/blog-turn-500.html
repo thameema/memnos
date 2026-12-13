@@ -143,7 +143,7 @@
 
           <h3>Code anchors</h3>
 
-          <p>When a stored fact mentions files or identifiers, Memnos records <code>code_anchors</code>: the file path, the git blob SHA of that file at the time, and the identifiers mentioned (function names, snake_case and CamelCase symbols). At recall, given a repo root, it recomputes the blob SHA. If the file changed or disappeared, the recalled line carries a notice: <code>(code changed: &lt;file&gt; modified since recorded)</code>.</p>
+          <p>When a stored fact mentions files or identifiers, Memnos records <code>code_anchors</code>: the file path, the git blob SHA of that file at the time, and the identifiers mentioned (function names, snake_case and CamelCase symbols). At recall, given a repo root, it compares against the working tree: a deleted file triggers a notice, a changed SHA with no recorded identifiers flags the file as modified, and a changed SHA with recorded identifiers warns only if one of those identifiers no longer appears in the file (a plain substring check, not a parse).</p>
 
           <p>That does not fix the stale note. It makes the staleness visible at the moment the agent would have trusted it, which is enough to send the agent to read the file before acting.</p>
 
