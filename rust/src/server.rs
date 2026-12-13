@@ -1167,6 +1167,160 @@ async fn admin_api_handler(
                 Err(e) => ctrl_err_resp(e),
             }
         }
+        ("namespaces/signed-only", Method::POST) => {
+            if !Control::is_write_admin(&st.pool, pid).await.unwrap_or(false) {
+                return json_resp(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "write-admin principal required to toggle signed_only" }),
+                );
+            }
+            let name = b.get("name").or_else(|| b.get("namespace")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let Some(signed_only) = b.get("signed_only").and_then(|v| v.as_bool()) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "name and signed_only (bool) required" }),
+                );
+            };
+            match Control::set_namespace_signed_only(&st.pool, name, signed_only, Some(pid)).await {
+                Ok(v) => {
+                    if let Ok(mut g) = st.ns_cache.lock() {
+                        *g = None;
+                    }
+                    json_resp(StatusCode::OK, json!({ "ok": true, "namespace": v }))
+                }
+                Err(e) => ctrl_err_resp(e),
+            }
+        }
+        ("pubkeys", Method::GET) => {
+            let active_only = qs
+                .get("active_only")
+                .map(|s| !matches!(s.as_str(), "0" | "false"))
+                .unwrap_or(true);
+            match Control::list_trusted_pubkeys(&st.pool, active_only).await {
+                Ok(keys) => json_resp(StatusCode::OK, json!({ "ok": true, "pubkeys": keys })),
+                Err(e) => ctrl_err_resp(e),
+            }
+        }
+        ("pubkeys", Method::POST) => {
+            if !Control::is_write_admin(&st.pool, pid).await.unwrap_or(false) {
+                return json_resp(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "write-admin principal required to register trusted public keys" }),
+                );
+            }
+            let pk = b
+                .get("public_key_b64")
+                .or_else(|| b.get("public_key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if pk.is_empty() {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "public_key_b64 required" }),
+                );
+            }
+            let label = b.get("label").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            match Control::register_trusted_pubkey(&st.pool, pk, label, Some(pid)).await {
+                Ok(row) => json_resp(StatusCode::OK, json!({ "ok": true, "pubkey": row })),
+                Err(e) => ctrl_err_resp(e),
+            }
+        }
+        ("pubkeys", Method::DELETE) => {
+            if !Control::is_write_admin(&st.pool, pid).await.unwrap_or(false) {
+                return json_resp(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "write-admin principal required to revoke trusted public keys" }),
+                );
+            }
+            let fp = qs
+                .get("fingerprint")
+                .map(|s| s.as_str())
+                .or_else(|| b.get("fingerprint").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim();
+            if fp.is_empty() {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "fingerprint required" }),
+                );
+            }
+            match Control::revoke_trusted_pubkey(&st.pool, fp).await {
+                Ok(revoked) => json_resp(StatusCode::OK, json!({ "ok": true, "revoked": revoked })),
+                Err(e) => ctrl_err_resp(e),
+            }
+        }
+        ("constraints/pending", Method::GET) | ("constraints/pending", Method::POST) => {
+            let fns = qs
+                .get("namespace")
+                .map(|s| s.as_str())
+                .or_else(|| b.get("namespace").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let adopt_existing = qs
+                .get("adopt_existing")
+                .map(|s| matches!(s.as_str(), "1" | "true"))
+                .or_else(|| b.get("adopt_existing").and_then(|v| v.as_bool()))
+                .unwrap_or(false);
+            let limit = qs
+                .get("limit")
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| b.get("limit").and_then(|v| v.as_i64()))
+                .unwrap_or(100);
+            match st
+                .store
+                .list_constraints_for_review(fns, adopt_existing, limit)
+                .await
+            {
+                Ok(items) => json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "adopt_existing": adopt_existing,
+                        "count": items.len(),
+                        "constraints": items
+                    }),
+                ),
+                Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
+            }
+        }
+        ("constraints/approve", Method::POST) => {
+            if !Control::is_write_admin(&st.pool, pid).await.unwrap_or(false) {
+                return json_resp(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "write-admin principal required to approve constraints" }),
+                );
+            }
+            let tbl = b.get("table").or_else(|| b.get("tbl")).and_then(|v| v.as_str()).unwrap_or("raw_turns");
+            let id = b.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if id <= 0 {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "id required" }));
+            }
+            let rule_sig = b.get("rule_sig").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let signed_by = b.get("signed_by").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            match st.store.approve_constraint(tbl, id, rule_sig, signed_by).await {
+                Ok(v) => json_resp(StatusCode::OK, v),
+                Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
+            }
+        }
+        ("constraints/reject", Method::POST) => {
+            if !Control::is_write_admin(&st.pool, pid).await.unwrap_or(false) {
+                return json_resp(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "write-admin principal required to reject constraints" }),
+                );
+            }
+            let tbl = b.get("table").or_else(|| b.get("tbl")).and_then(|v| v.as_str()).unwrap_or("raw_turns");
+            let id = b.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if id <= 0 {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "id required" }));
+            }
+            let actor = format!("principal:{}", pid);
+            match st.store.reject_constraint(tbl, id, Some(&actor)).await {
+                Ok(rejected) => json_resp(StatusCode::OK, json!({ "ok": true, "rejected": rejected, "id": id })),
+                Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
+            }
+        }
         ("principals", Method::GET) => match Control::list_principals(&st.pool).await {
             Ok(p) => json_resp(StatusCode::OK, json!({ "principals": p, "caller_id": pid })),
             Err(e) => ctrl_err_resp(e),
@@ -4122,9 +4276,72 @@ async fn api_post_handler(
 
             let _ = Control::create_namespace(&st.pool, &ns, Some(pid), None).await;
 
+            // Rule Quarantine + Ed25519 signature governance for `memory_type == "constraint"`:
+            // - Non-write-admin agent tokens always land in `review_status = 'pending'` (quarantined)
+            //   so agents cannot silently pin or replace owner guardrails.
+            // - Write-admin tokens create active constraints; if `rule_sig` is supplied it must verify
+            //   against active `trusted_pubkeys`, and `signed_only` namespaces require a valid signature.
+            let mut gov = crate::store::ConstraintGovernance::default();
+            if mtype == Some("constraint") {
+                let is_write_admin = Control::is_write_admin(&st.pool, pid).await.unwrap_or(false);
+                if !is_write_admin {
+                    gov.review_status = Some("pending".to_string());
+                } else {
+                    gov.review_status = Some("approved".to_string());
+                    let supplied_sig = req
+                        .get("rule_sig")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let supplied_by = req
+                        .get("signed_by")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let signed_only = Control::namespace_signed_only(&st.pool, &ns)
+                        .await
+                        .unwrap_or(false);
+                    if supplied_sig.is_some() || signed_only {
+                        let clean_input = text.replace('\0', "");
+                        let (clean_preview, _) = crate::redact::redact(&clean_input);
+                        let eff_subj = crate::store::effective_constraint_subject(
+                            mtype,
+                            csubj,
+                            &clean_preview,
+                        )
+                        .unwrap_or_default();
+                        let pubkeys = Control::active_trusted_pubkeys_map(&st.pool)
+                            .await
+                            .unwrap_or_default();
+                        let verified = crate::signing::verify_rule_against_keyset(
+                            &pubkeys,
+                            supplied_by,
+                            supplied_sig,
+                            &ns,
+                            &eff_subj,
+                            &clean_preview,
+                        );
+                        if !verified {
+                            return json_resp(
+                                StatusCode::FORBIDDEN,
+                                json!({
+                                    "error": if signed_only {
+                                        "namespace has signed_only=true: a valid Ed25519 rule_sig from a trusted owner key is required (run `memnos key init` / `memnos review`)"
+                                    } else {
+                                        "supplied rule_sig failed verification against active trusted_pubkeys"
+                                    }
+                                }),
+                            );
+                        }
+                        gov.rule_sig = supplied_sig.map(|s| s.to_string());
+                        gov.signed_by = supplied_by.map(|s| s.to_string());
+                    }
+                }
+            }
+
             match st
                 .store
-                .remember_ex_with_principal(
+                .remember_ex_with_governance(
                     &ns,
                     text,
                     speaker,
@@ -4137,6 +4354,7 @@ async fn api_post_handler(
                     code_anchors,
                     do_extract,
                     async_mode,
+                    gov,
                 )
                 .await
             {
@@ -4450,6 +4668,59 @@ async fn api_post_handler(
                 .unwrap_or(0);
             if id <= 0 {
                 return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "id required" }));
+            }
+            // Capability + content-hash-bound retire signature guard for constraints
+            if let Ok(Some(cons)) = st.store.inspect_constraint_for_delete(&ns, id).await {
+                let is_write_admin = Control::is_write_admin(&st.pool, pid).await.unwrap_or(false);
+                if !is_write_admin {
+                    return json_resp(
+                        StatusCode::FORBIDDEN,
+                        json!({
+                            "error": "only a write-admin principal can retire or delete constraints"
+                        }),
+                    );
+                }
+                let has_sig = cons
+                    .get("rule_sig")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let signed_only = Control::namespace_signed_only(&st.pool, &ns)
+                    .await
+                    .unwrap_or(false);
+                if has_sig && signed_only {
+                    let retire_sig = req
+                        .get("retire_sig")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let exact_text = cons
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let pubkeys = Control::active_trusted_pubkeys_map(&st.pool)
+                        .await
+                        .unwrap_or_default();
+                    let id_str = id.to_string();
+                    let ok_retire = !retire_sig.is_empty()
+                        && pubkeys.values().any(|pk| {
+                            crate::signing::verify_retire_signature(
+                                pk,
+                                &ns,
+                                &id_str,
+                                exact_text,
+                                retire_sig,
+                            )
+                        });
+                    if !ok_retire {
+                        return json_resp(
+                            StatusCode::FORBIDDEN,
+                            json!({
+                                "error": "retiring a signed constraint in a signed_only namespace requires a valid content-hash-bound retire_sig"
+                            }),
+                        );
+                    }
+                }
             }
             match st.store.memory_delete(&ns, id).await {
                 Ok(v) => {

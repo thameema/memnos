@@ -57,6 +57,34 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum KeyAction {
+    /// Generate (or load) ~/.memnos/owner.key (0600) and register its public key on the server
+    Init {
+        /// Optional human label stored alongside the trusted public key
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Show the local owner key fingerprint and trusted public keys registered on the server
+    Show,
+    /// Back up the old owner key, generate a new Ed25519 keypair, and register it on the server
+    Rotate {
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Enable or disable read-time Ed25519 signature enforcement on a namespace
+    SignedOnly {
+        /// Target namespace (e.g. proj:payments)
+        namespace: String,
+        /// Enable signed_only (only rules with valid Ed25519 signatures are pinned or enforced)
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Disable signed_only (allow unsigned active rules again)
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// save a memory (data client — talks to the server)
     Remember {
@@ -541,6 +569,26 @@ enum Commands {
         /// Max recent items per type (constraint/decision/fix) to include (default: 8)
         #[arg(long, default_value_t = 8)]
         limit: usize,
+    },
+    /// Manage Ed25519 owner signing keys & per-namespace signed-only enforcement
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+    /// Review and sign quarantined agent rules (or bulk-sign existing rules with --adopt-existing)
+    Review {
+        /// Restrict to a single namespace (default: all namespaces)
+        #[arg(long, short = 'n')]
+        namespace: Option<String>,
+        /// Bulk-sign existing active unsigned rules before enabling signed_only
+        #[arg(long)]
+        adopt_existing: bool,
+        /// Approve & sign all listed rules after a single /dev/tty confirmation
+        #[arg(long)]
+        approve_all: bool,
+        /// Print pending rules as JSON (read-only)
+        #[arg(long)]
+        json: bool,
     },
     /// show or mint the local admin token for the desktop app & CLI (direct DB, no server needed)
     Admin {
@@ -3040,6 +3088,13 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             limit,
             &cfg,
         ),
+        Commands::Key { action } => run_key_cmd(action, &cfg),
+        Commands::Review {
+            namespace,
+            adopt_existing,
+            approve_all,
+            json: as_json,
+        } => run_review_cmd(namespace.as_deref(), adopt_existing, approve_all, as_json, &cfg),
         Commands::Mcp { namespace, profile } => {
             let code = tokio::task::spawn_blocking(move || run_stdio(namespace, profile))
                 .await
@@ -6517,4 +6572,292 @@ mod upgrade_plan_tests {
         assert!(p_mirror.needs_backup_and_apply);
         assert_eq!(p_mirror.target_swap_ver.as_deref(), Some("0.2.8"));
     }
+}
+
+fn ensure_owner_key_registered(
+    cfg: &Config,
+    key: &memnos_core::signing::OwnerKey,
+    label: Option<&str>,
+) -> Result<(), String> {
+    let body = json!({
+        "public_key_b64": key.public_key_b64(),
+        "label": label.unwrap_or("owner-default"),
+    });
+    let _ = http_post_json(cfg, "/admin/api/pubkeys", None, &body, 10)?;
+    Ok(())
+}
+
+fn run_key_cmd(action: KeyAction, cfg: &Config) -> Result<(), String> {
+    use memnos_core::signing::{owner_key_path, owner_pub_path, OwnerKey};
+    let key_path = owner_key_path();
+    let pub_path = owner_pub_path();
+
+    match action {
+        KeyAction::Init { label } => {
+            let (key, created) = OwnerKey::load_or_create_at(&key_path, &pub_path)?;
+            println!(
+                "[memnos] {} owner key: {} ({})",
+                if created { "generated" } else { "loaded existing" },
+                key.fingerprint(),
+                key_path.display()
+            );
+            match ensure_owner_key_registered(cfg, &key, label.as_deref()) {
+                Ok(()) => println!("[memnos] public key registered on server."),
+                Err(e) => println!(
+                    "[memnos] local key ready, but server registration skipped ({}) — run `memnos key init` once `memnos start` is running.",
+                    e
+                ),
+            }
+            Ok(())
+        }
+        KeyAction::Show => {
+            if key_path.exists() {
+                let key = OwnerKey::load_at(&key_path)?;
+                println!("Local owner key: {}", key_path.display());
+                println!("  fingerprint: {}", key.fingerprint());
+                println!("  public_key:  {}", key.public_key_b64());
+            } else {
+                println!("No local owner key yet. Run `memnos key init` to generate one.");
+            }
+            match http_get_json(cfg, "/admin/api/pubkeys", None, 10) {
+                Ok(v) => {
+                    let keys = v
+                        .get("pubkeys")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    println!("\nTrusted public keys on server ({}):", keys.len());
+                    for k in keys {
+                        println!(
+                            "  - {} ({})",
+                            k.get("fingerprint").and_then(|x| x.as_str()).unwrap_or("-"),
+                            k.get("label").and_then(|x| x.as_str()).unwrap_or("unlabeled")
+                        );
+                    }
+                }
+                Err(e) => println!("\n(Could not query server pubkeys: {})", e),
+            }
+            Ok(())
+        }
+        KeyAction::Rotate { label } => {
+            let (fresh, bak) = OwnerKey::rotate_at(&key_path, &pub_path)?;
+            if let Some(bp) = bak {
+                println!("[memnos] backed up previous key -> {}", bp.display());
+            }
+            println!(
+                "[memnos] rotated owner key: {} ({})",
+                fresh.fingerprint(),
+                key_path.display()
+            );
+            ensure_owner_key_registered(cfg, &fresh, label.as_deref())?;
+            println!("[memnos] new public key registered on server.");
+            println!("[memnos] next: run `memnos review --adopt-existing` to re-sign existing constraints with the new key.");
+            Ok(())
+        }
+        KeyAction::SignedOnly { namespace, on, off } => {
+            if !on && !off {
+                return Err("specify either --on or --off".to_string());
+            }
+            let enabled = on;
+            let resp = http_post_json(
+                cfg,
+                "/admin/api/namespaces/signed-only",
+                None,
+                &json!({ "name": namespace, "signed_only": enabled }),
+                10,
+            )?;
+            println!(
+                "[memnos] namespace '{}' signed_only={}",
+                resp.get("namespace")
+                    .and_then(|n| n.get("name"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&namespace),
+                enabled
+            );
+            if enabled {
+                println!("         Only constraints with a valid Ed25519 signature from a trusted key will be pinned or enforced.");
+                println!("         Tip: run `memnos review --adopt-existing -n {}` to sign existing rules first.", namespace);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_review_cmd(
+    namespace_opt: Option<&str>,
+    adopt_existing: bool,
+    approve_all: bool,
+    as_json: bool,
+    cfg: &Config,
+) -> Result<(), String> {
+    use memnos_core::signing::{owner_key_path, owner_pub_path, prompt_on_tty, OwnerKey};
+    use memnos_core::store::derive_constraint_subject;
+
+    let req_body = json!({
+        "namespace": namespace_opt,
+        "adopt_existing": adopt_existing,
+        "limit": 200,
+    });
+    let resp = http_post_json(cfg, "/admin/api/constraints/pending", None, &req_body, 10)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).unwrap_or_else(|_| resp.to_string())
+        );
+        return Ok(());
+    }
+
+    let items = resp
+        .get("constraints")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if items.is_empty() {
+        if adopt_existing {
+            println!("[memnos] No unsigned active constraints found.");
+        } else {
+            println!("[memnos] Quarantine queue is empty — no pending constraints to review.");
+        }
+        return Ok(());
+    }
+
+    // Load or auto-create owner key on first review & register its pubkey on the server
+    let (key, created) = OwnerKey::load_or_create_at(&owner_key_path(), &owner_pub_path())?;
+    if created {
+        println!(
+            "[memnos] created owner signing key {} ({})",
+            key.fingerprint(),
+            owner_key_path().display()
+        );
+    }
+    ensure_owner_key_registered(cfg, &key, Some("owner-review"))?;
+
+    let mode_label = if adopt_existing {
+        "unsigned active rule(s) to adopt & sign"
+    } else {
+        "quarantined rule(s) awaiting review"
+    };
+    println!(
+        "\n=== MEMNOS Rule Review ({} {}, signing key {}) ===\n",
+        items.len(),
+        mode_label,
+        key.fingerprint()
+    );
+
+    if approve_all {
+        for (idx, item) in items.iter().enumerate() {
+            let ns = item.get("namespace").and_then(|v| v.as_str()).unwrap_or("-");
+            let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let author = item.get("author").and_then(|v| v.as_str()).unwrap_or("unknown");
+            println!("  [{}/{}] {} (by {}): {}", idx + 1, items.len(), ns, author, content);
+        }
+        let ans = prompt_on_tty(&format!(
+            "\nApprove & sign all {} rule(s) with {}? [y/N]: ",
+            items.len(),
+            key.fingerprint()
+        ))?;
+        if !matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Aborted (nothing signed).");
+            return Ok(());
+        }
+        let mut signed_n = 0usize;
+        for item in &items {
+            let tbl = item.get("tbl").and_then(|v| v.as_str()).unwrap_or("raw_turns");
+            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let ns = item.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
+            let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let subj = item
+                .get("constraint_subject")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| derive_constraint_subject(content));
+            let sig = key.sign_rule(ns, &subj, content)?;
+            http_post_json(
+                cfg,
+                "/admin/api/constraints/approve",
+                None,
+                &json!({
+                    "table": tbl,
+                    "id": id,
+                    "rule_sig": sig,
+                    "signed_by": key.fingerprint(),
+                }),
+                10,
+            )?;
+            signed_n += 1;
+        }
+        println!("[memnos] Approved & signed {} rule(s).", signed_n);
+        return Ok(());
+    }
+
+    let mut approved_n = 0usize;
+    let mut dropped_n = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        let tbl = item.get("tbl").and_then(|v| v.as_str()).unwrap_or("raw_turns");
+        let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ns = item.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
+        let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let author = item.get("author").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let subj = item
+            .get("constraint_subject")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| derive_constraint_subject(content));
+
+        println!(
+            "[{}/{}] namespace={}  subject={}  author={}\n  {}\n",
+            idx + 1,
+            items.len(),
+            ns,
+            subj,
+            author,
+            content
+        );
+        let choice = prompt_on_tty("[a]pprove & sign  [d]rop  [s]kip  [q]uit: ")?;
+        match choice.to_ascii_lowercase().as_str() {
+            "a" | "approve" => {
+                let sig = key.sign_rule(ns, &subj, content)?;
+                http_post_json(
+                    cfg,
+                    "/admin/api/constraints/approve",
+                    None,
+                    &json!({
+                        "table": tbl,
+                        "id": id,
+                        "rule_sig": sig,
+                        "signed_by": key.fingerprint(),
+                    }),
+                    10,
+                )?;
+                approved_n += 1;
+                println!("  -> approved & signed ({})\n", key.fingerprint());
+            }
+            "d" | "drop" | "r" | "reject" => {
+                if adopt_existing {
+                    println!("  -> skipped (use `memnos delete` to retire an existing active rule)\n");
+                } else {
+                    http_post_json(
+                        cfg,
+                        "/admin/api/constraints/reject",
+                        None,
+                        &json!({ "table": tbl, "id": id }),
+                        10,
+                    )?;
+                    dropped_n += 1;
+                    println!("  -> rejected & retired\n");
+                }
+            }
+            "q" | "quit" => break,
+            _ => println!("  -> skipped\n"),
+        }
+    }
+    println!(
+        "[memnos] review complete: approved_and_signed={}, dropped={}",
+        approved_n, dropped_n
+    );
+    Ok(())
 }

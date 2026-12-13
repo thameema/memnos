@@ -23,6 +23,7 @@ pub mod relay;
 pub mod repo_init;
 pub mod rerank;
 pub mod server;
+pub mod signing;
 pub mod spawner;
 pub mod store;
 pub mod temporal;

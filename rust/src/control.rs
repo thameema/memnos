@@ -414,6 +414,17 @@ CREATE TABLE IF NOT EXISTS memnos_control.constraint_enforcement(
     created_at timestamptz NOT NULL DEFAULT now(),
     active boolean NOT NULL DEFAULT true);
 CREATE INDEX IF NOT EXISTS constraint_enforcement_ns ON memnos_control.constraint_enforcement(namespace) WHERE active;
+ALTER TABLE memnos_control.constraint_enforcement ADD COLUMN IF NOT EXISTS review_status text;
+ALTER TABLE memnos_control.constraint_enforcement ADD COLUMN IF NOT EXISTS rule_sig text;
+ALTER TABLE memnos_control.constraint_enforcement ADD COLUMN IF NOT EXISTS signed_by text;
+ALTER TABLE memnos_control.namespaces ADD COLUMN IF NOT EXISTS signed_only boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS memnos_control.trusted_pubkeys(
+    fingerprint text PRIMARY KEY,
+    public_key_b64 text NOT NULL,
+    label text,
+    added_by bigint REFERENCES memnos_control.principals(id),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    revoked_at timestamptz);
 CREATE TABLE IF NOT EXISTS memnos_control.constraint_overrides(
     id bigserial PRIMARY KEY,
     child_namespace text NOT NULL,
@@ -1385,6 +1396,11 @@ impl Control {
             )
             .await?;
         Ok(r.is_some())
+    }
+
+    pub async fn is_write_admin(pool: &Pool, principal_id: i64) -> CResult<bool> {
+        let c = conn(pool).await?;
+        Self::is_owner_admin_on(&**c, principal_id).await
     }
 
     /// Owner/write-admin = `principals.kind = 'admin'` OR a `*` WRITE grant (direct or via a role).
@@ -3195,13 +3211,178 @@ impl Control {
     ) -> CResult<Vec<Value>> {
         let rows = c
             .query(
-                "SELECT id, namespace, rule_text, enforce_level, tool_matcher, created_at, active
+                "SELECT id, namespace, rule_text, enforce_level, tool_matcher, created_at, active,
+                        review_status, rule_sig, signed_by
                  FROM memnos_control.constraint_enforcement
-                 WHERE ($1::text IS NULL OR namespace=$1) AND (NOT $2::bool OR active) ORDER BY namespace, id",
+                 WHERE ($1::text IS NULL OR namespace=$1)
+                   AND (NOT $2::bool OR active)
+                   AND COALESCE(review_status, 'approved') NOT IN ('pending', 'rejected')
+                 ORDER BY namespace, id",
                 params![namespace, active_only],
             )
             .await?;
+        let mut items = rows_json(&rows);
+        if items.is_empty() {
+            return Ok(items);
+        }
+        // Read-time enforcement choke point for enforce_cache: if a namespace has signed_only=true,
+        // drop any enforce rule whose Ed25519 signature does not verify against active trusted_pubkeys.
+        let ns_list: Vec<String> = items
+            .iter()
+            .filter_map(|r| r.get("namespace").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        let signed_only_set = Self::signed_only_namespaces_on(c, &ns_list).await.unwrap_or_default();
+        if !signed_only_set.is_empty() {
+            let pubkeys = Self::active_trusted_pubkeys_map_on(c).await.unwrap_or_default();
+            items.retain(|r| {
+                let ns = r.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
+                if !signed_only_set.contains(ns) {
+                    return true;
+                }
+                let text = r.get("rule_text").and_then(|v| v.as_str()).unwrap_or("");
+                let matcher = r.get("tool_matcher").and_then(|v| v.as_str()).unwrap_or("");
+                let subj = format!("enforce:{}", matcher);
+                let sig = r.get("rule_sig").and_then(|v| v.as_str());
+                let sb = r.get("signed_by").and_then(|v| v.as_str());
+                crate::signing::verify_rule_against_keyset(&pubkeys, sb, sig, ns, &subj, text)
+            });
+        }
+        Ok(items)
+    }
+
+    pub async fn register_trusted_pubkey(
+        pool: &Pool,
+        public_key_b64: &str,
+        label: Option<&str>,
+        added_by: Option<i64>,
+    ) -> CResult<Value> {
+        let fp = crate::signing::fingerprint_from_b64(public_key_b64)
+            .map_err(ControlError::BadRequest)?;
+        let clean_b64 = public_key_b64
+            .trim()
+            .strip_prefix("ed25519:")
+            .unwrap_or(public_key_b64.trim())
+            .to_string();
+        let c = conn(pool).await?;
+        let r = c
+            .query_one(
+                "INSERT INTO memnos_control.trusted_pubkeys(fingerprint, public_key_b64, label, added_by, revoked_at)
+                 VALUES($1, $2, $3, $4, NULL)
+                 ON CONFLICT (fingerprint) DO UPDATE
+                   SET public_key_b64 = EXCLUDED.public_key_b64,
+                       label = COALESCE(EXCLUDED.label, memnos_control.trusted_pubkeys.label),
+                       revoked_at = NULL
+                 RETURNING fingerprint, public_key_b64, label, created_at, revoked_at",
+                params![fp, clean_b64, label, added_by],
+            )
+            .await?;
+        Ok(row_to_json(&r))
+    }
+
+    pub async fn list_trusted_pubkeys(pool: &Pool, active_only: bool) -> CResult<Vec<Value>> {
+        let c = conn(pool).await?;
+        let rows = c
+            .query(
+                "SELECT fingerprint, public_key_b64, label, added_by, created_at, revoked_at
+                 FROM memnos_control.trusted_pubkeys
+                 WHERE (NOT $1::bool OR revoked_at IS NULL)
+                 ORDER BY created_at DESC",
+                params![active_only],
+            )
+            .await?;
         Ok(rows_json(&rows))
+    }
+
+    pub async fn revoke_trusted_pubkey(pool: &Pool, fingerprint: &str) -> CResult<bool> {
+        let c = conn(pool).await?;
+        Ok(c.execute(
+            "UPDATE memnos_control.trusted_pubkeys SET revoked_at = now()
+             WHERE fingerprint = $1 AND revoked_at IS NULL",
+            params![fingerprint.trim()],
+        )
+        .await?
+            > 0)
+    }
+
+    async fn active_trusted_pubkeys_map_on(
+        c: &impl GenericClient,
+    ) -> CResult<std::collections::HashMap<String, String>> {
+        let rows = c
+            .query(
+                "SELECT fingerprint, public_key_b64 FROM memnos_control.trusted_pubkeys WHERE revoked_at IS NULL",
+                &[],
+            )
+            .await?;
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            let fp: String = r.get(0);
+            let pk: String = r.get(1);
+            map.insert(fp, pk);
+        }
+        Ok(map)
+    }
+
+    pub async fn active_trusted_pubkeys_map(
+        pool: &Pool,
+    ) -> CResult<std::collections::HashMap<String, String>> {
+        let c = conn(pool).await?;
+        Self::active_trusted_pubkeys_map_on(&**c).await
+    }
+
+    pub async fn set_namespace_signed_only(
+        pool: &Pool,
+        namespace: &str,
+        signed_only: bool,
+        created_by: Option<i64>,
+    ) -> CResult<Value> {
+        let ns = namespace.trim();
+        if ns.is_empty() {
+            return bad("namespace required");
+        }
+        let _ = Self::create_namespace(pool, ns, created_by, None).await;
+        let c = conn(pool).await?;
+        let r = c
+            .query_one(
+                "UPDATE memnos_control.namespaces SET signed_only = $2 WHERE name = $1 RETURNING name, signed_only",
+                params![ns, signed_only],
+            )
+            .await?;
+        Ok(row_to_json(&r))
+    }
+
+    pub async fn namespace_signed_only(pool: &Pool, namespace: &str) -> CResult<bool> {
+        let c = conn(pool).await?;
+        let row = c
+            .query_opt(
+                "SELECT COALESCE(signed_only, false) FROM memnos_control.namespaces WHERE name = $1",
+                params![namespace.trim()],
+            )
+            .await?;
+        Ok(row.map(|r| r.get::<_, bool>(0)).unwrap_or(false))
+    }
+
+    async fn signed_only_namespaces_on(
+        c: &impl GenericClient,
+        namespaces: &[String],
+    ) -> CResult<std::collections::HashSet<String>> {
+        if namespaces.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let rows = c
+            .query(
+                "SELECT name FROM memnos_control.namespaces WHERE name = ANY($1) AND COALESCE(signed_only, false)",
+                &[&namespaces],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+    }
+
+    pub async fn signed_only_namespaces(
+        pool: &Pool,
+        namespaces: &[String],
+    ) -> CResult<std::collections::HashSet<String>> {
+        let c = conn(pool).await?;
+        Self::signed_only_namespaces_on(&**c, namespaces).await
     }
 
     pub async fn list_constraint_enforcement(
