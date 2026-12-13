@@ -1225,12 +1225,40 @@ def test_single_backup_retention_and_failed_dump_safety() -> None:
             f"dumps={dumps_1} cfgs={cfgs_1} err={r1.stderr}",
         )
 
-        # 2) Run `memnos upgrade --no-restart` -> replaces previous manual dump with 1 `pre-upgrade` dump
-        r2 = subprocess.run([MEMNOS_BIN, "upgrade", "--no-restart"], env=env, cwd=home, capture_output=True, text=True, timeout=20)
+        # 1b) Run `memnos upgrade --no-restart` when already up to date -> MUST skip DB backup (issue #264)
+        ver_raw = subprocess.run([MEMNOS_BIN, "--version"], env=env, cwd=home, capture_output=True, text=True, timeout=10)
+        installed_ver = ver_raw.stdout.strip().split()[-1].lstrip("vV")
+        r_noop = subprocess.run(
+            [MEMNOS_BIN, "upgrade", "--no-restart"],
+            env={**env, "MEMNOS_VERSION": installed_ver},
+            cwd=home,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        dumps_noop = [x for x in os.listdir(bdir) if x.endswith(".dump")]
+        check(
+            "No-op `memnos upgrade` when already up to date skips DB backup and preserves existing dump",
+            r_noop.returncode == 0
+            and "already up to date" in r_noop.stdout
+            and "taking mandatory database backup" not in r_noop.stdout
+            and dumps_noop == dumps_1,
+            f"rc={r_noop.returncode} dumps={dumps_noop} out={r_noop.stdout} err={r_noop.stderr}",
+        )
+
+        # 2) Run `memnos upgrade --no-restart --force` -> replaces previous manual dump with 1 `pre-upgrade` dump
+        r2 = subprocess.run(
+            [MEMNOS_BIN, "upgrade", "--no-restart", "--force"],
+            env={**env, "MEMNOS_VERSION": installed_ver},
+            cwd=home,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
         dumps_2 = [x for x in os.listdir(bdir) if x.endswith(".dump")]
         cfgs_2 = [x for x in os.listdir(bdir) if x.endswith(".config.json")]
         check(
-            "`memnos upgrade` replaces previous dump and retains ONLY 1 verified `.dump` + 1 `.config.json`",
+            "`memnos upgrade --force` replaces previous dump and retains ONLY 1 verified `.dump` + 1 `.config.json`",
             r2.returncode == 0 and len(dumps_2) == 1 and len(cfgs_2) == 1 and dumps_2[0].startswith("memnos-pre-upgrade-"),
             f"dumps={dumps_2} cfgs={cfgs_2} err={r2.stderr}",
         )
@@ -1242,8 +1270,8 @@ def test_single_backup_retention_and_failed_dump_safety() -> None:
             f.write("#!/bin/sh\necho simulated-disk-full >&2\nexit 1\n")
         os.chmod(fail_dump_sh, 0o755)
         r3 = subprocess.run(
-            [MEMNOS_BIN, "upgrade", "--no-restart"],
-            env={**env, "MEMNOS_PG_DUMP": fail_dump_sh},
+            [MEMNOS_BIN, "upgrade", "--no-restart", "--force"],
+            env={**env, "MEMNOS_VERSION": installed_ver, "MEMNOS_PG_DUMP": fail_dump_sh},
             cwd=home,
             capture_output=True,
             text=True,
