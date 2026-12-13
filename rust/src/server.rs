@@ -311,6 +311,7 @@ fn is_write_op(path: &str) -> bool {
             | "/consolidate"
             | "/memory/write"
             | "/memory/delete"
+            | "/memory/handoff"
             | "/corpus/ingest"
             | "/corpus/deviation"
             | "/ingest/file"
@@ -405,7 +406,6 @@ fn requires_embedding_setup(path: &str) -> bool {
             | "/remember"
             | "/memory/write"
             | "/memory/search"
-            | "/memory/by_type"
             | "/memory/delete"
             | "/reconcile"
             | "/consolidate"
@@ -4487,8 +4487,63 @@ async fn api_post_handler(
                 );
             }
             let limit = req.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
-            match st.store.list_by_type(&ns, mtype, limit).await {
+            let desc = req
+                .get("order")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("desc"))
+                .unwrap_or(false);
+            let sid = req
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match st.store.list_by_type_opts(&ns, mtype, limit, desc, sid).await {
                 Ok(v) => Ok((StatusCode::OK, v)),
+                Err(e) => Err(json_resp(StatusCode::BAD_REQUEST, json!({ "error": e }))),
+            }
+        }
+        "/memory/handoff" => {
+            let sid = req
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let text = req
+                .get("text")
+                .or_else(|| req.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "text required" }),
+                );
+            }
+            let _ = Control::create_namespace(&st.pool, &ns, Some(pid), None).await;
+            match st
+                .store
+                .upsert_handoff(&ns, sid, text, principal_name.as_deref())
+                .await
+            {
+                Ok(v) => Ok((StatusCode::OK, v)),
+                Err(e) => Err(json_resp(StatusCode::BAD_REQUEST, json!({ "error": e }))),
+            }
+        }
+        "/memory/handoff/latest" => {
+            let sid = req
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match st
+                .store
+                .latest_handoff(&ns, sid, principal_name.as_deref())
+                .await
+            {
+                Ok(Some(row)) => Ok((StatusCode::OK, json!({ "ok": true, "handoff": row }))),
+                Ok(None) => Ok((StatusCode::OK, json!({ "ok": true, "handoff": Value::Null }))),
                 Err(e) => Err(json_resp(StatusCode::BAD_REQUEST, json!({ "error": e }))),
             }
         }

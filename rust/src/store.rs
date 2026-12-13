@@ -3154,17 +3154,146 @@ impl BrainStore {
 
     /// Exact, non-ranked enumeration of raw turns tagged `memory_type`, oldest first.
     pub async fn list_by_type(&self, namespace: &str, memory_type: &str, limit: i64) -> Result<Value, String> {
-        let rows = self
-            .q(
+        self.list_by_type_opts(namespace, memory_type, limit, false, None).await
+    }
+
+    /// Exact, non-ranked enumeration of raw turns tagged `memory_type` with optional newest-first
+    /// ordering and optional `session_id` filter. Zero LLM and zero embedder calls.
+    pub async fn list_by_type_opts(
+        &self,
+        namespace: &str,
+        memory_type: &str,
+        limit: i64,
+        desc: bool,
+        session_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let dir = if desc { "DESC" } else { "ASC" };
+        let lim = limit.clamp(1, 1000);
+        let rows = if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.q(
                 &format!(
-                    "SELECT id, text AS content, observed_at, author_principal AS author, memory_type FROM {}.raw_turns \
-                     WHERE namespace=$1 AND memory_type=$2 ORDER BY id ASC LIMIT $3",
+                    "SELECT id, text AS content, observed_at, author_principal AS author, memory_type, session_id \
+                     FROM {}.raw_turns \
+                     WHERE namespace=$1 AND memory_type=$2 AND session_id=$3 AND constraint_retired_at IS NULL \
+                     ORDER BY id {} LIMIT $4",
+                    self.schema, dir
+                ),
+                &[&namespace, &memory_type, &sid, &lim],
+            )
+            .await?
+        } else {
+            self.q(
+                &format!(
+                    "SELECT id, text AS content, observed_at, author_principal AS author, memory_type, session_id \
+                     FROM {}.raw_turns \
+                     WHERE namespace=$1 AND memory_type=$2 AND constraint_retired_at IS NULL \
+                     ORDER BY id {} LIMIT $3",
+                    self.schema, dir
+                ),
+                &[&namespace, &memory_type, &lim],
+            )
+            .await?
+        };
+        Ok(json!({"namespace": namespace, "memory_type": memory_type, "count": rows.len(), "memories": rows}))
+    }
+
+    /// Upsert a single per-session `handoff` checkpoint in `raw_turns` (zero LLM, zero embedder).
+    /// Serializes concurrent firings via `pg_advisory_xact_lock` on `(namespace, session_id)` and
+    /// scopes replacement to the caller's `author_principal` so one principal cannot overwrite
+    /// another principal's session handoff.
+    pub async fn upsert_handoff(
+        &self,
+        namespace: &str,
+        session_id: &str,
+        text: &str,
+        author: Option<&str>,
+    ) -> Result<Value, String> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err("session_id required for handoff upsert".to_string());
+        }
+        let (clean, redacted_n) = crate::redact::redact(text.trim());
+        if clean.is_empty() {
+            return Err("handoff text must not be empty".to_string());
+        }
+        let mut c = self.pool.get().await.map_err(|e| format!("db pool: {}", e))?;
+        let tx = c.transaction().await.map_err(|e| format!("tx begin: {}", e))?;
+        // Serialize concurrent PreCompact/relay upserts for the same (namespace, session_id)
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            &[&namespace, &sid],
+        )
+        .await
+        .map_err(|e| format!("handoff advisory lock: {}", e))?;
+        let del_sql = format!(
+            "DELETE FROM {}.raw_turns \
+             WHERE namespace=$1 AND memory_type='handoff' AND session_id=$2 \
+               AND COALESCE(author_principal, '') = COALESCE($3, '')",
+            self.schema
+        );
+        let replaced = tx
+            .execute(&del_sql, &[&namespace, &sid, &author])
+            .await
+            .map_err(|e| format!("handoff delete prior: {}", e))?;
+        let ins_sql = format!(
+            "INSERT INTO {}.raw_turns(namespace, session_id, speaker, text, author_principal, memory_type) \
+             VALUES ($1, $2, 'system', $3, $4, 'handoff') RETURNING id, observed_at",
+            self.schema
+        );
+        let row = tx
+            .query_one(&ins_sql, &[&namespace, &sid, &clean, &author])
+            .await
+            .map_err(|e| format!("handoff insert: {}", e))?;
+        tx.commit().await.map_err(|e| format!("tx commit: {}", e))?;
+        let id: i64 = row.get(0);
+        let observed_at: chrono::DateTime<chrono::Utc> = row.get(1);
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "namespace": namespace,
+            "session_id": sid,
+            "replaced": replaced,
+            "redacted": redacted_n,
+            "observed_at": observed_at.to_rfc3339(),
+        }))
+    }
+
+    /// Fetch the newest `handoff` checkpoint for `(namespace, session_id)` scoped to `author` when
+    /// provided so one principal cannot poison another principal's post-compact context.
+    pub async fn latest_handoff(
+        &self,
+        namespace: &str,
+        session_id: Option<&str>,
+        author: Option<&str>,
+    ) -> Result<Option<Value>, String> {
+        let rows = if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.q(
+                &format!(
+                    "SELECT id, text AS content, observed_at, author_principal AS author, session_id \
+                     FROM {}.raw_turns \
+                     WHERE namespace=$1 AND memory_type='handoff' AND session_id=$2 \
+                       AND ($3::text IS NULL OR COALESCE(author_principal, '') = $3) \
+                     ORDER BY id DESC LIMIT 1",
                     self.schema
                 ),
-                &[&namespace, &memory_type, &limit.clamp(1, 1000)],
+                &[&namespace, &sid, &author],
             )
-            .await?;
-        Ok(json!({"namespace": namespace, "memory_type": memory_type, "count": rows.len(), "memories": rows}))
+            .await?
+        } else {
+            self.q(
+                &format!(
+                    "SELECT id, text AS content, observed_at, author_principal AS author, session_id \
+                     FROM {}.raw_turns \
+                     WHERE namespace=$1 AND memory_type='handoff' \
+                       AND ($2::text IS NULL OR COALESCE(author_principal, '') = $2) \
+                     ORDER BY id DESC LIMIT 1",
+                    self.schema
+                ),
+                &[&namespace, &author],
+            )
+            .await?
+        };
+        Ok(rows.into_iter().next())
     }
 }
 

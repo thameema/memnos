@@ -521,6 +521,24 @@ enum Commands {
         #[arg(long)]
         reset: bool,
     },
+    /// Instant zero-LLM cross-harness handoff brief (Claude Code <-> Codex <-> Gemini <-> Cursor)
+    Relay {
+        /// Target harness to launch with a pointer to ~/.memnos/relay_brief.md (claude, codex, gemini, cursor)
+        #[arg(long)]
+        to: Option<String>,
+        /// Short human note added to the top of the handoff brief (redacted automatically)
+        #[arg(long)]
+        note: Option<String>,
+        /// Override namespace (defaults to cwd resolution)
+        #[arg(long, short = 'n')]
+        namespace: Option<String>,
+        /// Print and save the brief without launching any target harness
+        #[arg(long)]
+        print_only: bool,
+        /// Max recent items per type (constraint/decision/fix) to include (default: 8)
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+    },
     /// show or mint the local admin token for the desktop app & CLI (direct DB, no server needed)
     Admin {
         /// mint a fresh admin token even if an active one already exists in ~/.memnos/config.json
@@ -2970,6 +2988,20 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             run_hook(&which, reset, &cfg);
             Ok(())
         }
+        Commands::Relay {
+            to,
+            note,
+            namespace,
+            print_only,
+            limit,
+        } => memnos_core::relay::run_relay(
+            to.as_deref(),
+            note.as_deref(),
+            namespace.as_deref(),
+            print_only,
+            limit,
+            &cfg,
+        ),
         Commands::Mcp { namespace, profile } => {
             let code = tokio::task::spawn_blocking(move || run_stdio(namespace, profile))
                 .await

@@ -19,6 +19,7 @@ pub mod offline_queue;
 pub mod predicates;
 pub mod proxy;
 pub mod redact;
+pub mod relay;
 pub mod repo_init;
 pub mod rerank;
 pub mod server;
