@@ -435,7 +435,8 @@ async fn healthz_handler() -> Response {
         json!({
             "ok": true,
             "version": VERSION,
-            "build": BUILD_SHA
+            "build": BUILD_SHA,
+            "mcp_unlisted_tool_calls": crate::mcp::unlisted_tool_call_count(),
         }),
     )
 }
@@ -576,6 +577,9 @@ async fn mcp_http_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if method == Method::DELETE {
+        return (StatusCode::NO_CONTENT, "").into_response();
+    }
     let profile = match McpProfile::resolve(query.get("profile").map(|s| s.as_str())) {
         Ok(p) => p,
         Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
@@ -586,9 +590,6 @@ async fn mcp_http_handler(
             StatusCode::OK,
             json!({ "ok": true, "transport": "streamable-http", "profile": profile.as_str() }),
         );
-    }
-    if method == Method::DELETE {
-        return (StatusCode::NO_CONTENT, "").into_response();
     }
     if method != Method::POST {
         return json_resp(
@@ -7751,6 +7752,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_bad_post.status(), StatusCode::BAD_REQUEST);
+
+        // DELETE session teardown succeeds cleanly even with invalid query profile
+        let r_del = client
+            .delete(format!("{}/mcp?profile=bogus", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_del.status(), StatusCode::NO_CONTENT);
 
         srv.abort();
         match prev_profile {

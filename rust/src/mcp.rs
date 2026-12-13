@@ -81,18 +81,21 @@ impl McpProfile {
         }
     }
 
-    /// Precedence: explicit CLI/`?profile=` override > `MEMNOS_MCP_PROFILE` env var > `Full`.
-    pub fn resolve(explicit: Option<&str>) -> Result<Self, String> {
+    /// Precedence: explicit CLI/`?profile=` override > `env_val` (`MEMNOS_MCP_PROFILE`) > `Full`.
+    pub fn resolve_with_env(explicit: Option<&str>, env_val: Option<&str>) -> Result<Self, String> {
         if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return Self::parse(raw);
         }
-        if let Ok(env_val) = env::var("MEMNOS_MCP_PROFILE") {
-            let trimmed = env_val.trim();
-            if !trimmed.is_empty() {
-                return Self::parse(trimmed);
-            }
+        if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::parse(raw);
         }
         Ok(Self::Full)
+    }
+
+    /// Precedence: explicit CLI/`?profile=` override > `MEMNOS_MCP_PROFILE` env var > `Full`.
+    pub fn resolve(explicit: Option<&str>) -> Result<Self, String> {
+        let env_val = env::var("MEMNOS_MCP_PROFILE").ok();
+        Self::resolve_with_env(explicit, env_val.as_deref())
     }
 
     pub fn strict_from_env() -> bool {
@@ -105,6 +108,15 @@ impl McpProfile {
             "1" | "true" | "yes" | "on"
         )
     }
+}
+
+pub fn is_known_tool(name: &str) -> bool {
+    all_tool_definitions().iter().any(|t| {
+        t.get("name")
+            .and_then(|v| v.as_str())
+            .map(|n| n == name)
+            .unwrap_or(false)
+    })
 }
 
 pub fn is_tool_in_profile(profile: McpProfile, name: &str) -> bool {
@@ -1317,7 +1329,9 @@ pub fn handle_jsonrpc_message(ctx: &McpContext, req: &Value) -> Option<Value> {
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let tname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let targs = params.get("arguments").cloned().unwrap_or(json!({}));
-            if !is_tool_in_profile(ctx.profile, tname) {
+            // Only count/gate real Memnos tools hidden by the active profile; unknown/typo'd
+            // tool names fall straight through to dispatch_tool_call's unknown-tool error.
+            if is_known_tool(tname) && !is_tool_in_profile(ctx.profile, tname) {
                 UNLISTED_TOOL_CALLS.fetch_add(1, Ordering::Relaxed);
                 if ctx.strict_profile {
                     return Some(json!({
@@ -1575,6 +1589,30 @@ mod tests {
         assert_eq!(McpProfile::parse("collab").unwrap(), McpProfile::Collab);
         assert_eq!(McpProfile::parse("full").unwrap(), McpProfile::Full);
         assert!(McpProfile::parse("bogus").is_err());
+
+        // Precedence: explicit > env > full; invalid env errors; empty env falls through
+        assert_eq!(
+            McpProfile::resolve_with_env(Some("core"), Some("collab")).unwrap(),
+            McpProfile::Core
+        );
+        assert_eq!(
+            McpProfile::resolve_with_env(None, Some("collab")).unwrap(),
+            McpProfile::Collab
+        );
+        assert_eq!(
+            McpProfile::resolve_with_env(Some("  "), Some("core")).unwrap(),
+            McpProfile::Core
+        );
+        assert_eq!(
+            McpProfile::resolve_with_env(None, Some("  ")).unwrap(),
+            McpProfile::Full
+        );
+        assert_eq!(
+            McpProfile::resolve_with_env(None, None).unwrap(),
+            McpProfile::Full
+        );
+        assert!(McpProfile::resolve_with_env(None, Some("bogus")).is_err());
+        assert!(McpProfile::resolve_with_env(Some("bogus"), Some("core")).is_err());
     }
 
     #[test]
@@ -1614,6 +1652,23 @@ mod tests {
             !perm_msg.contains("not enabled in MCP profile"),
             "permissive call should dispatch, got: {}",
             perm_msg
+        );
+
+        // Unknown / typo'd tool under strict=true must NOT increment unlisted counter or say "not enabled in MCP profile"
+        let before_typo = unlisted_tool_call_count();
+        let typo_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "nonexistent_typo_tool", "arguments": {}}
+        });
+        let typo_resp = handle_jsonrpc_message(&mk_ctx(true), &typo_req).unwrap();
+        assert_eq!(unlisted_tool_call_count(), before_typo);
+        let typo_msg = typo_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !typo_msg.contains("not enabled in MCP profile"),
+            "typo tool should report unknown tool, got: {}",
+            typo_msg
         );
     }
 }
