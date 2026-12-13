@@ -627,7 +627,7 @@ pub fn auto_sync_installed_agents(cfg: &Config) -> Vec<&'static str> {
     let detected = detect_installed_agents();
     let mut synced = Vec::new();
     for name in detected {
-        if run_agent_setup_impl(name, Some("auto"), None, true, None, cfg, true).is_ok() {
+        if run_agent_setup_impl(name, Some("auto"), None, None, true, None, cfg, true).is_ok() {
             synced.push(name);
         }
     }
@@ -642,10 +642,31 @@ pub fn run_agent_setup(
     agent_dir: Option<&str>,
     cfg: &Config,
 ) -> Result<(), String> {
+    run_agent_setup_with_profile(
+        agent_raw,
+        namespace_opt,
+        transport_opt,
+        None,
+        force,
+        agent_dir,
+        cfg,
+    )
+}
+
+pub fn run_agent_setup_with_profile(
+    agent_raw: &str,
+    namespace_opt: Option<&str>,
+    transport_opt: Option<&str>,
+    profile_opt: Option<&str>,
+    force: bool,
+    agent_dir: Option<&str>,
+    cfg: &Config,
+) -> Result<(), String> {
     run_agent_setup_impl(
         agent_raw,
         namespace_opt,
         transport_opt,
+        profile_opt,
         force,
         agent_dir,
         cfg,
@@ -657,11 +678,17 @@ fn run_agent_setup_impl(
     agent_raw: &str,
     namespace_opt: Option<&str>,
     transport_opt: Option<&str>,
+    profile_opt: Option<&str>,
     force: bool,
     agent_dir: Option<&str>,
     cfg: &Config,
     quiet: bool,
 ) -> Result<(), String> {
+    let profile = match profile_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => crate::mcp::McpProfile::parse(raw)?,
+        None => crate::mcp::McpProfile::Collab,
+    };
+    let profile_str = profile.as_str();
     let Some(agent) = canonical_agent_name(agent_raw) else {
         return Err(format!(
             "unknown agent '{}' — choose: {}, all",
@@ -704,9 +731,16 @@ fn run_agent_setup_impl(
             if !quiet {
                 println!("── {} ──────────────────────────────", name);
             }
-            if let Err(e) =
-                run_agent_setup_impl(name, namespace_opt, None, force, agent_dir, cfg, quiet)
-            {
+            if let Err(e) = run_agent_setup_impl(
+                name,
+                namespace_opt,
+                transport_opt,
+                Some(profile_str),
+                force,
+                agent_dir,
+                cfg,
+                quiet,
+            ) {
                 if !quiet {
                     println!("  warning: {} setup error: {}", name, e);
                 }
@@ -789,7 +823,7 @@ fn run_agent_setup_impl(
         cj["mcpServers"]["memnos"] = if transport == "http" {
             json!({
                 "type": "http",
-                "url": format!("{}/mcp", url),
+                "url": format!("{}/mcp?profile={}", url, profile_str),
                 "headers": {
                     "Authorization": format!("Bearer {}", token),
                     "X-Memnos-Namespace": ns,
@@ -799,7 +833,7 @@ fn run_agent_setup_impl(
             json!({
                 "type": "stdio",
                 "command": exe,
-                "args": ["mcp"],
+                "args": ["mcp", "--profile", profile_str],
                 "env": {
                     "MEMNOS_URL": url,
                     "MEMNOS_TOKEN": token,
@@ -910,7 +944,7 @@ fn run_agent_setup_impl(
         }
         d["mcpServers"]["memnos"] = if transport == "http" {
             json!({
-                "url": format!("{}/mcp", url),
+                "url": format!("{}/mcp?profile={}", url, profile_str),
                 "headers": {
                     "Authorization": format!("Bearer {}", token),
                     "X-Memnos-Namespace": ns,
@@ -919,7 +953,7 @@ fn run_agent_setup_impl(
         } else {
             json!({
                 "command": exe,
-                "args": ["mcp"],
+                "args": ["mcp", "--profile", profile_str],
                 "env": {
                     "MEMNOS_URL": url,
                     "MEMNOS_TOKEN": token,
@@ -1018,10 +1052,35 @@ fn run_agent_setup_impl(
         if !existing.contains("[mcp_servers.memnos]") {
             backup_file(&toml_path);
             let block = format!(
-                "\n[mcp_servers.memnos]\ncommand = {:?}\nargs = [\"mcp\"]\n\n[mcp_servers.memnos.env]\nMEMNOS_URL = {:?}\nMEMNOS_TOKEN = {:?}\nMEMNOS_NS = {:?}\n",
-                exe, url, token, ns
+                "\n[mcp_servers.memnos]\ncommand = {:?}\nargs = [\"mcp\", \"--profile\", {:?}]\n\n[mcp_servers.memnos.env]\nMEMNOS_URL = {:?}\nMEMNOS_TOKEN = {:?}\nMEMNOS_NS = {:?}\n",
+                exe, profile_str, url, token, ns
             );
             fs::write(&toml_path, format!("{}{}", existing, block)).map_err(|e| e.to_string())?;
+        } else if profile_opt.is_some() || force {
+            // Update `args = [...]` inside `[mcp_servers.memnos]` without disturbing other sections
+            let mut in_section = false;
+            let mut updated = false;
+            let mut out_lines: Vec<String> = Vec::new();
+            for line in existing.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    in_section = trimmed == "[mcp_servers.memnos]";
+                }
+                if in_section && trimmed.starts_with("args") && trimmed.contains('=') {
+                    out_lines.push(format!("args = [\"mcp\", \"--profile\", {:?}]", profile_str));
+                    updated = true;
+                } else {
+                    out_lines.push(line.to_string());
+                }
+            }
+            if updated {
+                backup_file(&toml_path);
+                let mut rebuilt = out_lines.join("\n");
+                if existing.ends_with('\n') {
+                    rebuilt.push('\n');
+                }
+                fs::write(&toml_path, rebuilt).map_err(|e| e.to_string())?;
+            }
         }
         let agents_md = codex_dir.join("AGENTS.md");
         let cur = fs::read_to_string(&agents_md).unwrap_or_default();
@@ -1119,7 +1178,7 @@ fn run_agent_setup_impl(
     }
     doc[top_key]["memnos"] = json!({
         "command": exe,
-        "args": ["mcp"],
+        "args": ["mcp", "--profile", profile_str],
         "env": {
             "MEMNOS_URL": url,
             "MEMNOS_TOKEN": token,
@@ -1173,7 +1232,8 @@ fn run_agent_setup_impl(
         let _ = run_agent_setup_impl(
             "antigravity",
             namespace_opt,
-            None,
+            transport_opt,
+            Some(profile_str),
             force,
             agent_dir,
             cfg,
@@ -1679,6 +1739,52 @@ mod tests {
 
         let cur_hk = read_json_obj(&tmp.join(".cursor").join("hooks.json"));
         assert_eq!(cur_hk["hooks"]["sessionStart"].as_array().unwrap().len(), 2);
+
+        // Verify MCP profile defaults to collab for new agent setups and honors explicit overrides
+        let expected_base_url = server_url(&cfg);
+        let claude_json = read_json_obj(&tmp.join(".claude.json"));
+        assert_eq!(
+            claude_json["mcpServers"]["memnos"]["url"],
+            format!("{}/mcp?profile=collab", expected_base_url)
+        );
+        let cursor_mcp = read_json_obj(&tmp.join(".cursor").join("mcp.json"));
+        assert_eq!(
+            cursor_mcp["mcpServers"]["memnos"]["args"],
+            json!(["mcp", "--profile", "collab"])
+        );
+        let codex_toml = fs::read_to_string(tmp.join(".codex").join("config.toml")).unwrap();
+        assert!(
+            codex_toml.contains("args = [\"mcp\", \"--profile\", \"collab\"]"),
+            "codex config.toml missing default collab profile: {}",
+            codex_toml
+        );
+
+        // Explicit --profile core override works and invalid profile is rejected
+        run_agent_setup_with_profile("claude-code", None, Some("http"), Some("core"), true, None, &cfg)
+            .unwrap();
+        let claude_json_core = read_json_obj(&tmp.join(".claude.json"));
+        assert_eq!(
+            claude_json_core["mcpServers"]["memnos"]["url"],
+            format!("{}/mcp?profile=core", expected_base_url)
+        );
+        run_agent_setup_with_profile("codex", None, None, Some("core"), true, None, &cfg).unwrap();
+        let codex_toml_core = fs::read_to_string(tmp.join(".codex").join("config.toml")).unwrap();
+        assert!(
+            codex_toml_core.contains("args = [\"mcp\", \"--profile\", \"core\"]"),
+            "codex config.toml did not update to core profile: {}",
+            codex_toml_core
+        );
+        run_agent_setup_with_profile("cursor", None, None, Some("core"), true, None, &cfg).unwrap();
+        let cursor_mcp_core = read_json_obj(&tmp.join(".cursor").join("mcp.json"));
+        assert_eq!(
+            cursor_mcp_core["mcpServers"]["memnos"]["args"],
+            json!(["mcp", "--profile", "core"])
+        );
+        assert!(
+            run_agent_setup_with_profile("cursor", None, None, Some("bogus"), true, None, &cfg)
+                .is_err(),
+            "unknown MCP profile must be rejected by agent-setup"
+        );
 
         // Restore env
         match prev_home {

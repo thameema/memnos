@@ -12,7 +12,7 @@ use crate::control::{
 use crate::db::{build_pool, spawn_channel_listener};
 use crate::embed::Embedder;
 use crate::extract::Extractor;
-use crate::mcp::{handle_jsonrpc_message, McpContext};
+use crate::mcp::{handle_jsonrpc_message, McpContext, McpProfile};
 use crate::nsresolve::is_local_pid_alive;
 use crate::store::{BrainStore, RecallOpts};
 use crate::vault::{Vault, VaultError};
@@ -572,13 +572,19 @@ async fn root_status_handler() -> Response {
 async fn mcp_http_handler(
     State(st): State<AppState>,
     method: Method,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let profile = match McpProfile::resolve(query.get("profile").map(|s| s.as_str())) {
+        Ok(p) => p,
+        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
+    };
+
     if method == Method::GET {
         return json_resp(
             StatusCode::OK,
-            json!({ "ok": true, "transport": "streamable-http" }),
+            json!({ "ok": true, "transport": "streamable-http", "profile": profile.as_str() }),
         );
     }
     if method == Method::DELETE {
@@ -663,6 +669,8 @@ async fn mcp_http_handler(
         token: tok,
         default_ns,
         active_session,
+        profile,
+        strict_profile: McpProfile::strict_from_env(),
     };
 
     let resp_opt = tokio::task::spawn_blocking(move || {
@@ -7655,5 +7663,99 @@ mod tests {
         assert_eq!(live_n, 2, "failed background backup must leave DB completely untouched");
 
         conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_http_query_profile_resolution_and_validation() {
+        let prev_profile = env::var_os("MEMNOS_MCP_PROFILE");
+        env::remove_var("MEMNOS_MCP_PROFILE");
+
+        // Lazy pool (never opens a PG connection on GET /mcp or invalid ?profile= 400s)
+        let pool = crate::db::build_pool("postgresql://memnos:ci@127.0.0.1:1/memnos", 1).unwrap();
+        let emb = Arc::new(Embedder::synthetic_for_test(384, "test"));
+        let ext = Arc::new(Extractor::from_env(None));
+        let store = Arc::new(BrainStore::new(pool.clone(), None, emb.clone(), ext.clone()).unwrap());
+        let (event_tx, _) = tokio::sync::broadcast::channel::<Value>(8);
+        let (wake_tx, _) = tokio::sync::broadcast::channel::<crate::control::WakeStreamEvent>(8);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            port: 0,
+            pg_dsn: String::new(),
+            pool,
+            store,
+            embedder: emb,
+            extractor: ext,
+            channel_notify: Arc::new(Notify::new()),
+            event_tx,
+            wake_tx,
+            wake_streams_by_principal: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_rx,
+            warm_proven: Arc::new(AtomicBool::new(true)),
+            embed_configured: Arc::new(AtomicBool::new(true)),
+            setup_reason: Arc::new(Mutex::new(String::new())),
+            ns_cache: Arc::new(Mutex::new(None)),
+            mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_semaphore: Arc::new(Semaphore::new(4)),
+            spawner: crate::spawner::HeadlessSpawner::new(),
+            copilot: crate::copilot::CopilotEngine::new(),
+            started_at: Instant::now(),
+            last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
+        };
+        let app = Router::new()
+            .route("/mcp", any(mcp_http_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}", addr);
+
+        // Bare GET /mcp defaults to "full"
+        let r_default = client.get(format!("{}/mcp", base)).send().await.unwrap();
+        assert_eq!(r_default.status(), StatusCode::OK);
+        let body_default: Value = r_default.json().await.unwrap();
+        assert_eq!(body_default["profile"], "full");
+
+        // ?profile=core and ?profile=collab resolve cleanly
+        for p in ["core", "collab", "full"] {
+            let r = client
+                .get(format!("{}/mcp?profile={}", base, p))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(body["profile"], p);
+        }
+
+        // Unknown ?profile= returns 400 on both GET and POST (hard error, never silent fallback)
+        let r_bad_get = client
+            .get(format!("{}/mcp?profile=bogus", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_get.status(), StatusCode::BAD_REQUEST);
+        let bad_body: Value = r_bad_get.json().await.unwrap();
+        assert!(bad_body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown MCP profile"));
+
+        let r_bad_post = client
+            .post(format!("{}/mcp?profile=bogus", base))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_post.status(), StatusCode::BAD_REQUEST);
+
+        srv.abort();
+        match prev_profile {
+            Some(v) => env::set_var("MEMNOS_MCP_PROFILE", v),
+            None => env::remove_var("MEMNOS_MCP_PROFILE"),
+        }
     }
 }
