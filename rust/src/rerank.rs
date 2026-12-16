@@ -2330,6 +2330,7 @@ enum InferJob {
         query: String,
         texts: Vec<String>,
         deadline: Option<Instant>,
+        cap_override: Option<usize>,
         reply: tokio::sync::oneshot::Sender<Result<Vec<(usize, f64)>, String>>,
     },
 }
@@ -2351,6 +2352,7 @@ static INFER_WORKER_TX: Lazy<std::sync::mpsc::Sender<InferJob>> = Lazy::new(|| {
                         query,
                         texts,
                         deadline,
+                        cap_override,
                         reply,
                     } => {
                         if deadline.map_or(false, |dl| Instant::now() >= dl) {
@@ -2358,7 +2360,7 @@ static INFER_WORKER_TX: Lazy<std::sync::mpsc::Sender<InferJob>> = Lazy::new(|| {
                             continue;
                         }
                         let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-                        let res = rerank_candidates_until(&query, &refs, deadline);
+                        let res = rerank_candidates_until_cap(&query, &refs, deadline, cap_override);
                         let _ = reply.send(res);
                     }
                 }
@@ -2372,6 +2374,15 @@ pub async fn rerank_async(
     texts: Vec<String>,
     deadline: Option<Instant>,
 ) -> Result<Vec<(usize, f64)>, String> {
+    rerank_async_with_cap(query, texts, deadline, None).await
+}
+
+pub async fn rerank_async_with_cap(
+    query: String,
+    texts: Vec<String>,
+    deadline: Option<Instant>,
+    cap_override: Option<usize>,
+) -> Result<Vec<(usize, f64)>, String> {
     if texts.is_empty() {
         return Ok(vec![]);
     }
@@ -2384,6 +2395,7 @@ pub async fn rerank_async(
             query,
             texts,
             deadline,
+            cap_override,
             reply: tx,
         })
         .map_err(|_| "inference worker unavailable".to_string())?;
@@ -2399,10 +2411,20 @@ pub fn rerank_candidates_until(
     candidates: &[&str],
     deadline: Option<Instant>,
 ) -> Result<Vec<(usize, f64)>, String> {
+    rerank_candidates_until_cap(query, candidates, deadline, None)
+}
+
+pub fn rerank_candidates_until_cap(
+    query: &str,
+    candidates: &[&str],
+    deadline: Option<Instant>,
+    cap_override: Option<usize>,
+) -> Result<Vec<(usize, f64)>, String> {
     if candidates.is_empty() {
         return Ok(vec![]);
     }
-    let cap = rerank_cap().min(candidates.len());
+    let eff_cap = cap_override.unwrap_or_else(rerank_cap);
+    let cap = eff_cap.min(candidates.len());
     let head = &candidates[..cap];
     let head_scores = score_with_active_reranker(query, head, deadline)?;
     let min_score = head_scores
@@ -2417,8 +2439,15 @@ pub fn rerank_candidates_until(
             .then(a.0.cmp(&b.0))
     });
     if cap < candidates.len() {
+        // Strictly below min_score even for tiny sigmoids (never jumps above confident negatives).
+        let base = if min_score.is_finite() && min_score > 0.0 {
+            min_score * 0.9
+        } else {
+            0.0
+        };
         for i in cap..candidates.len() {
-            let tail_score = (min_score - 1e-4 * ((i - cap + 1) as f64)).max(0.0);
+            let offset = (i - cap + 1) as f64;
+            let tail_score = base / (1.0 + 0.05 * offset);
             out.push((i, tail_score));
         }
     }

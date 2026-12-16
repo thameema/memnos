@@ -4274,6 +4274,43 @@ async fn api_post_handler(
             let code_anchors = req.get("code_anchors").cloned();
             let do_extract = req.get("extract").and_then(|v| v.as_bool()).unwrap_or(true);
             let async_mode = req.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
+            let source_ref = req
+                .get("source_ref")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let extract_profile = req
+                .get("profile")
+                .or_else(|| req.get("extract_profile"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let turn_ts: Option<chrono::DateTime<chrono::Utc>> = match req
+                .get("observed_at")
+                .or_else(|| req.get("ts"))
+            {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => match chrono::DateTime::parse_from_rfc3339(s.trim()) {
+                    Ok(dt) => {
+                        let utc = dt.with_timezone(&chrono::Utc);
+                        let max_future = chrono::Utc::now() + chrono::Duration::hours(24);
+                        Some(if utc > max_future { max_future } else { utc })
+                    }
+                    Err(_) => {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "observed_at must be a valid RFC3339 timestamp" }),
+                        );
+                    }
+                },
+                _ => {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": "observed_at must be an RFC3339 string" }),
+                    );
+                }
+            };
 
             let _ = Control::create_namespace(&st.pool, &ns, Some(pid), None).await;
 
@@ -4347,7 +4384,7 @@ async fn api_post_handler(
 
             match st
                 .store
-                .remember_ex_with_governance(
+                .remember_ex_with_opts(
                     &ns,
                     text,
                     speaker,
@@ -4356,11 +4393,13 @@ async fn api_post_handler(
                     csubj,
                     principal_name.as_deref(),
                     Some(pid),
-                    None,
+                    turn_ts,
                     code_anchors,
                     do_extract,
                     async_mode,
                     gov,
+                    source_ref,
+                    extract_profile,
                 )
                 .await
             {
@@ -4455,6 +4494,24 @@ async fn api_post_handler(
                 .get("compact")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let budget_auto = req
+                .get("budget")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().eq_ignore_ascii_case("auto"))
+                .unwrap_or(false);
+            let expand = req
+                .get("expand")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(budget_auto);
+            let include_profile = req
+                .get("include_profile")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(budget_auto);
+            let deep_mode = req
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().eq_ignore_ascii_case("deep"))
+                .unwrap_or(false);
             let exclude_keys: HashSet<String> = req
                 .get("exclude_keys")
                 .and_then(|v| v.as_array())
@@ -4538,6 +4595,10 @@ async fn api_post_handler(
                     max_said_chars,
                     compact,
                     exclude_keys: exclude_keys.clone(),
+                    budget_auto,
+                    expand,
+                    include_profile,
+                    deep_mode,
                 };
                 match st.store.recall_wide(&ordered, query, &opts).await {
                     Ok(v) => Ok((StatusCode::OK, v)),
@@ -4608,6 +4669,10 @@ async fn api_post_handler(
                     max_said_chars,
                     compact,
                     exclude_keys,
+                    budget_auto,
+                    expand,
+                    include_profile,
+                    deep_mode,
                 };
                 let res = match path {
                     "/memory/search" => st.store.memory_search(&ns, query, &opts).await,
@@ -5026,8 +5091,13 @@ async fn api_post_handler(
             let max_ep = req
                 .get("max_episodes")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(20) as usize;
-            match st.store.segment_episodes(&ns, gap, max_ep).await {
+                .unwrap_or(50)
+                .clamp(1, 200) as usize;
+            let summarize = req
+                .get("summarize")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match st.store.segment_episodes_opts(&ns, gap, max_ep, summarize).await {
                 Ok(v) => Ok((StatusCode::OK, v)),
                 Err(e) => Err(json_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,

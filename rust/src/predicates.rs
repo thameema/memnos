@@ -4,42 +4,73 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashSet;
 
-const SINGLE_VALUED_CUES: &[&str] = &[
-    "live",
-    "reside",
-    "home",
-    "based",
-    "located",
+const SINGLE_VALUED_PREFIXES: &[&str] = &[
     "current_",
-    "work_at",
-    "works_at",
-    "employ",
-    "employer",
-    "job_title",
-    "occupation",
-    "role_at",
-    "age",
-    "marital",
-    "married",
-    "spouse",
-    "status",
-    "blocked",
-    "runs_on",
-    "can_handle",
-    "capacity",
     "deployed_",
-    "version",
-    "recommended_action",
-    "quota",
-    "threshold",
-    "timeout",
     "max_",
     "min_",
     "count_of",
 ];
 
-const SINGLE_VALUED_EXACT: &[&str] = &["uses", "recommended", "recommendation"];
-const SINGLE_VALUED_TOKENS: &[&str] = &["rate", "limit"];
+const SINGLE_VALUED_PHRASES: &[&str] = &[
+    "work_at",
+    "works_at",
+    "worked_at",
+    "works_for",
+    "works_as",
+    "role_at",
+    "job_title",
+    "runs_on",
+    "can_handle",
+    "recommended_action",
+    "lives_in",
+    "live_in",
+    "lives_at",
+    "resides_in",
+    "reside_in",
+    "based_in",
+    "located_in",
+    "located_at",
+    "home_city",
+    "home_country",
+    "home_address",
+    "employed_by",
+    "employed_at",
+    "married_to",
+    "is_married_to",
+    "marital_status",
+    "relationship_status",
+];
+
+const SINGLE_VALUED_EXACT: &[&str] = &[
+    "uses",
+    "recommended",
+    "recommendation",
+    "home",
+    "based",
+    "lives",
+    "resides",
+    "status",
+    "rate",
+];
+
+const SINGLE_VALUED_TOKENS: &[&str] = &[
+    "reside",
+    "resides",
+    "employer",
+    "occupation",
+    "age",
+    "marital",
+    "married",
+    "spouse",
+    "blocked",
+    "capacity",
+    "version",
+    "quota",
+    "threshold",
+    "timeout",
+    "limit",
+];
 
 const MULTI_VALUED_TOKENS: &[&str] = &[
     "visited",
@@ -89,7 +120,21 @@ pub fn is_single_valued(pred: &str) -> bool {
     if SINGLE_VALUED_EXACT.contains(&p.as_str()) {
         return true;
     }
-    if SINGLE_VALUED_CUES.iter().any(|cue| p.contains(cue)) {
+    if SINGLE_VALUED_PREFIXES.iter().any(|pre| p.starts_with(pre)) {
+        return true;
+    }
+    // Normalized underscore form for multi-token phrase matching (avoids substring hits like "age" in "encourages").
+    let norm = SPLIT_RE
+        .split(&p)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    if SINGLE_VALUED_PHRASES.iter().any(|ph| {
+        norm == *ph
+            || norm.starts_with(&format!("{}_", ph))
+            || norm.ends_with(&format!("_{}", ph))
+            || norm.contains(&format!("_{}_", ph))
+    }) {
         return true;
     }
     let toks = pred_tokens(&p);
@@ -110,4 +155,53 @@ pub fn supersedable(pred: &str, obj: Option<&str>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_based_cues_avoid_substring_false_positives() {
+        // Real single-valued predicates MUST remain supersedable
+        for p in [
+            "lives_in",
+            "lives",
+            "resides",
+            "works_at",
+            "works_for",
+            "works_as",
+            "current_role",
+            "age",
+            "marital_status",
+            "relationship_status",
+            "status",
+            "deployed_version",
+            "max_retries",
+            "rate_limit",
+            "uses",
+            "is_blocked_by",
+            "runs_on",
+            "based_in",
+        ] {
+            assert!(is_single_valued(p), "expected {} to be single-valued", p);
+        }
+        // Multi-valued / unrelated predicates containing substrings like "age"/"live"/"home" MUST NOT supersede
+        for p in [
+            "encourages",
+            "encouraged",
+            "manages_team",
+            "language_spoken",
+            "delivered_to",
+            "wants_to_live_near",
+            "lives_for",
+            "homework",
+            "has_status_update",
+            "likes",
+            "did_activity",
+            "visited",
+        ] {
+            assert!(!is_single_valued(p), "expected {} NOT to be single-valued", p);
+        }
+    }
 }

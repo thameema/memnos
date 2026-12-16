@@ -8,9 +8,17 @@
   (raw⊕facts) + timeline (temporal) + entity-guarantee (aggregation). No query-time LLM.
 
 ## LoCoMo — FULL 10 (n=1542) — REPRODUCED FROM SCRATCH 2026-06-09
-| judge | single_hop | multi_hop | temporal | open_domain | OVERALL |
-|-------|-----------|-----------|----------|-------------|---------|
+| judge | multi_hop (cat 1) | temporal (cat 2) | open_domain (cat 3) | single_hop (cat 4) | OVERALL |
+|-------|-------------------|------------------|---------------------|--------------------|---------|
 | gpt-4o | 26% (72/282) | 57% (182/321) | 46% (44/96) | 68% (574/841) | **57% (874/1542)** |
+
+> **Category label correction (2026-12-16):** The original 2026-06-09 table header labeled the
+> four counts as `single_hop / multi_hop / temporal / open_domain`, which was permuted relative
+> to the official LoCoMo integer schema (`1 = multi_hop [282]`, `2 = temporal [321]`,
+> `3 = open_domain [96]`, `4 = single_hop [841]`). The numbers above are unchanged; only the
+> column labels are corrected. See [`README.md`](README.md) for the current single-binary HTTP
+> LoCoMo results (`73.3%` on `gpt-4o-mini`, `82.2%` on `gpt-4.1`, `95.3%` Retrieval Hit@Context,
+> 0 query-time LLM calls).
 
 `python benchmarks/locomo_eval.py --sample-ids 0,1,2,3,4,5,6,7,8,9` on a fresh clone + fresh
 DB, gpt-4o judge, $1.81, **ONNX reranker** (fastembed; no torch — bit-identical ranking to the
