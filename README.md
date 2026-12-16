@@ -308,6 +308,20 @@ memnos app            # launch the native MEMNOS Desktop app
 
 ## Benchmarks (and how we report them)
 
+### Single-Binary Engine, Latency & Security Bench (`v0.2.9`, `benchmarks/v029_engine_bench.py`)
+
+Measured end-to-end against the shipping `memnos v0.2.9` binary + PostgreSQL 16 (`Darwin arm64`, 14 cores, `MEMNOS_EMBED_CHOICE=local`, **$0 LLM cost, 0 query-time LLM calls**). Raw JSON artifact: [`benchmarks/results/v0.2.9-engine-bench.json`](benchmarks/results/v0.2.9-engine-bench.json).
+
+| Benchmark Suite | Measured Result (`v0.2.9`) | Why It Matters |
+| :--- | :--- | :--- |
+| **MCP Tool Profiles (`tools/list`)** | **`core`: 6 tools (~587 tok, `-86.0%`)** · `collab`: 19 tools (`-57.7%`) | Slashes per-turn prompt bloat vs exposing all 55 tools (~4,191 tok) |
+| **6-Arm Local-Neural Recall (`n=60`)** | **`p50 = 164 ms`** (`p95 = 194 ms`), `415` avg tok, **`100%`** pin recall | Fast, bounded context with zero query-time LLM latency or API bills |
+| **Zero-LLM `memnos relay` (`n=20`)** | **`p50 = 138 ms`** (`p95 = 198 ms`), **`100%`** secret redaction | Instant cross-session handoffs with secrets stripped deterministically |
+| **Bounded `PreCompact` Hook (`n=30`)** | **`p50 = 190–192 ms`** flat across `256 KB`, `1 MB`, and **`5 MB`** logs | O(1) tail seek — never stalls or corrupts agent context compaction |
+| **Rule Quarantine & Ed25519 Security** | **`5/5 (100%) PASS`**, signed-only recall **`p50 = 7.4 ms`** | Blocks prompt-injected rules & drops unsigned DB rows at read time |
+
+See [`benchmarks/README.md`](benchmarks/README.md) for exact hardware, configuration, and one-command reproduce instructions (including `benchmarks/locomo_v029_http.py`).
+
 ### Coding-Agent Memory Bench (`benchmarks/coding_agent_bench.py`)
 
 General chat benchmarks (LoCoMo, LongMemEval) don't test what actually breaks AI coding agents in real repositories: **code drifting away from stored decisions, architecture rules flipping across sprints, debugging fixes buried under status chatter, and cross-agent prompt injection.**
@@ -336,10 +350,7 @@ the answering model missed it), temporal reasoning 77.4%, multi-session 70.7%. T
 spot, disclosed: single-session *preferences* 46.7% (n=30) — preference statements aren't
 fact-shaped, and extraction underserves them today.
 
-**LoCoMo: 64–65% under the gpt-4o judge** on the full benchmark (10 conversations,
-1,542 QA), reproduced across **three independent from-scratch ingests** (the small spread
-is non-deterministic extraction, not the engine). Every prediction file is published
-under [`benchmarks/results/`](benchmarks/results/).
+**LoCoMo:** **55.7% (857/1,540)** on the live `v0.2.9` single-binary HTTP server (`gpt-4o-mini` extract & answer, `gpt-4o` judge, **961 avg context tokens**, **0 query-time LLMs** — [`benchmarks/results/locomo-v0.2.9-http.json`](benchmarks/results/locomo-v0.2.9-http.json)) and **57–65%** on the earlier `gpt-5-mini` reference runs (10 conversations, 1,542 QA). Every prediction file is published under [`benchmarks/results/`](benchmarks/results/).
 
 We care more about *credibility* than a big headline:
 

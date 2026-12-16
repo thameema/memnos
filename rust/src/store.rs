@@ -3927,6 +3927,7 @@ impl BrainStore {
         let nss_v = nss.to_vec();
         let vec_sql = format!(
             "SELECT {cols} FROM {s}.{table} {a} WHERE {a}.namespace = ANY($1) {extra} \
+             AND COALESCE({a}.memory_type, '') <> 'constraint' \
              AND COALESCE({a}.review_status, 'approved') NOT IN ('pending', 'rejected') \
              AND {a}.embedding IS NOT NULL \
              ORDER BY {a}.embedding <=> $2::text::{vt} LIMIT $3",
@@ -3934,6 +3935,7 @@ impl BrainStore {
         );
         let fts_sql = format!(
             "SELECT {cols} FROM {s}.{table} {a} WHERE {a}.namespace = ANY($1) {extra} \
+             AND COALESCE({a}.memory_type, '') <> 'constraint' \
              AND COALESCE({a}.review_status, 'approved') NOT IN ('pending', 'rejected') \
              AND {a}.fts @@ websearch_to_tsquery('english',$2) \
              ORDER BY ts_rank({a}.fts, websearch_to_tsquery('english',$2)) DESC, {a}.id LIMIT $3",
@@ -4125,6 +4127,8 @@ impl BrainStore {
                    SELECT CASE WHEN g.src_entity=r.id THEN g.dst_entity ELSE g.src_entity END, r.hop+1 \
                    FROM reach r JOIN {s}.edges g ON (g.src_entity=r.id OR g.dst_entity=r.id) WHERE r.hop < 2) \
                  SELECT {SEM_COLS} FROM {s}.semantic s WHERE s.namespace = ANY($1) AND s.expired_at IS NULL {valid} \
+                 AND COALESCE(s.memory_type, '') <> 'constraint' \
+                 AND COALESCE(s.review_status, 'approved') NOT IN ('pending', 'rejected') \
                  AND s.id IN (SELECT m.memory_id FROM {s}.mentions m WHERE m.memory_kind='semantic' \
                               AND m.entity_id IN (SELECT id FROM reach)) \
                  ORDER BY s.valid_from DESC NULLS LAST LIMIT 20"
@@ -4140,6 +4144,8 @@ impl BrainStore {
             let dir = if intent.order == Some("desc") { "DESC" } else { "ASC" };
             let sql = format!(
                 "SELECT {SEM_COLS} FROM {s}.semantic s WHERE s.namespace = ANY($1) AND s.expired_at IS NULL \
+                 AND COALESCE(s.memory_type, '') <> 'constraint' \
+                 AND COALESCE(s.review_status, 'approved') NOT IN ('pending', 'rejected') \
                  AND s.valid_from >= $2 AND s.valid_from <= $3 ORDER BY s.valid_from {dir} LIMIT 12"
             );
             let res = self.q(&sql, &[&nss, &a, &b]).await;
