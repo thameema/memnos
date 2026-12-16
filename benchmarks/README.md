@@ -1,6 +1,43 @@
 # memnos benchmarks
 
-## What a benchmark is (and what it isn't)
+## v0.2.9 Single-Binary Engine, Latency & Security Benchmarks
+
+Conversational QA benchmarks alone don't measure the engineering properties that govern daily coding-agent workflows: **MCP tool-surface token overhead, live 6-arm hybrid recall latency with zero query-time LLMs, zero-LLM session handoff speed, bounded `PreCompact` hook latency on large transcripts, and read-time cryptographic rule enforcement.**
+
+`benchmarks/v029_engine_bench.py` runs 5 live end-to-end suites directly against the shipping `memnos v0.2.9` binary + PostgreSQL 16 + `pgvector` at **$0 LLM cost** (`MEMNOS_EMBED_CHOICE=local` with `intfloat/multilingual-e5-small` + `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, 0 query-time LLM calls, 0 external API calls).
+
+**Latest run** (`2026-12-16`, `memnos 0.2.9`, `Darwin arm64`, 14 cores) — raw verified artifact in [`results/v0.2.9-engine-bench.json`](results/v0.2.9-engine-bench.json):
+
+| Suite | Metric | Measured Result (`v0.2.9`) |
+| :--- | :--- | :--- |
+| **1. MCP Tool Profiles (`tools/list` stdio)** | `core` profile (`6` tools) | **`2,351 B` (~587 tokens) — `-86.0%`** vs `full` (`55` tools, ~4,191 tokens) |
+| | `collab` profile (`19` tools) | **`7,087 B` (~1,771 tokens) — `-57.7%`** vs `full` |
+| **2. 6-Arm Local-Neural Hybrid Recall** | Server total (`n=60`, `0` query-time LLMs) | **`p50 = 164.0 ms`**, **`p95 = 194.0 ms`** (`min 115 ms`, `max 259 ms`) |
+| | Wall HTTP round-trip (`n=60`) | **`p50 = 171.9 ms`**, **`p95 = 214.7 ms`** |
+| | Mean returned context & pin accuracy | **`414.9` est. tokens** (`1,659.5` chars), **`60/60 (100.0%)`** pinned constraints |
+| **3. Zero-LLM `memnos relay`** | End-to-end CLI wall time (`n=20`) | **`p50 = 138.0 ms`**, **`p95 = 198.3 ms`**, **`100%`** secret redaction, `0` LLMs |
+| **4. Bounded `PreCompact` Hook** | `256 KB` JSONL transcript (`n=10`) | **`p50 = 191.7 ms`**, `100%` exit 0 + silent stdout |
+| | `1 MB` JSONL transcript (`n=10`) | **`p50 = 189.9 ms`**, `100%` exit 0 + silent stdout |
+| | `5 MB` JSONL transcript (`n=10`, 20× size) | **`p50 = 192.1 ms`** — flat **O(1)** tail-seek latency |
+| **5. Rule Quarantine & Ed25519 Signed Rules** | Quarantine, 403 guards, read-time SQL-injection drop | **`5/5 (100%) PASS`** — unsigned/injected rules dropped before recall |
+| | `signed_only` Ed25519 verify + recall (`n=20`) | **`p50 = 7.44 ms`**, **`p95 = 12.80 ms`** |
+
+> **Security verification catch:** Suite 5's direct Postgres SQL-injection probe (inserting an unsigned `memory_type='constraint'` row into a `signed_only=true` namespace while bypassing the API) initially exposed a read-time leak where non-pin recall arms (`ann_fts`, `ent_arm`, `tl_arm`) could still surface injected constraint rows outside `pinned_constraints`. All non-pin recall arms now exclude `memory_type = 'constraint'` at the SQL layer so constraints can only enter recall through verified `pinned_constraints`.
+
+### Reproduce the `v0.2.9` Engine Suite ($0, no API key)
+
+```bash
+# Start a local Postgres+pgvector instance and memnos server (local neural models)
+python benchmarks/v029_engine_bench.py \
+  --memnos-bin "$(which memnos)" \
+  --url http://127.0.0.1:8900 \
+  --dsn postgresql://memnos:...@127.0.0.1:5432/memnos \
+  --out benchmarks/results/v0.2.9-engine-bench.json
+```
+
+---
+
+## Conversational Memory Benchmarks — What a benchmark is (and what it isn't)
 
 A **benchmark** is a fixed, public dataset of questions with known answers, run through a
 memory system end-to-end, and scored by a judge. It measures one thing: **given a long
@@ -63,10 +100,22 @@ gpt-4o, via the same recall path production uses. The reranker runs on ONNX Runt
 The benchmark and the shipping product run the **same engine** (`core` / `MemnosMemory`) —
 there is no separate "benchmark build."
 
-## Reproduce
+## Reproduce LoCoMo
 
 Prerequisite: a running Postgres+pgvector and an `OPENAI_API_KEY` (the run calls OpenAI for
 extraction, embeddings and answering). From the repo root:
+
+**Option A — Against the shipping `v0.2.9+` HTTP server (`benchmarks/locomo_v029_http.py`):**
+
+```bash
+export OPENAI_API_KEY=sk-...
+python benchmarks/locomo_v029_http.py \
+  --url http://127.0.0.1:8900 \
+  --sample-ids 0,1,2,3,4,5,6,7,8,9 \
+  --out benchmarks/results/locomo-v0.2.9.json
+```
+
+**Option B — Legacy Python reference driver (`benchmarks/locomo_eval.py`):**
 
 ```bash
 export MEMNOS_DSN=postgresql://memnos:...@localhost:5432/memnos
