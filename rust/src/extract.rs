@@ -817,6 +817,99 @@ impl Extractor {
         Ok((sub_queries, entities, tin, tout))
     }
 
+    /// Opt-in Round-2 sufficiency & missing-hop check for `mode: "deep"` recall.
+    /// Given the user's question and a compact preview of Round-1 retrieved memories,
+    /// returns `(sufficient, follow_up_queries, extra_entities, prompt_tokens, completion_tokens)`.
+    pub async fn check_recall_sufficiency(
+        &self,
+        query: &str,
+        context_preview: &str,
+    ) -> Result<(bool, Vec<String>, Vec<String>, u32, u32), String> {
+        let Some(ref key) = self.api_key else {
+            return Err("extractor not configured".into());
+        };
+        let sys = "You are checking whether a memory retrieval result already has enough evidence \
+                   to fully answer a user's question. Be thorough on multi-hop, list, comparative, \
+                   and inferential questions: if the question asks for multiple items, compares two \
+                   entities, or requires a second-hop detail (e.g., an event date, location, preference, \
+                   or related person mentioned indirectly) that is NOT yet complete in the retrieved \
+                   snippet, set sufficient=false and emit 1 to 2 concise follow-up search queries \
+                   targeting ONLY the missing piece(s) plus any newly discovered entity names. \
+                   If the retrieved snippet already contains complete evidence, set sufficient=true \
+                   with empty arrays. Return ONLY JSON: \
+                   {\"sufficient\": true/false, \"follow_up_queries\": [\"...\"], \"entities\": [\"...\"]}.";
+        let user_msg = format!(
+            "Question: {}\n\nRetrieved snippet:\n{}",
+            query,
+            if context_preview.len() > 4000 {
+                &context_preview[..context_preview.floor_char_boundary(4000)]
+            } else {
+                context_preview
+            }
+        );
+        let resp = self
+            .http
+            .post(format!("{}/chat/completions", self.base_url))
+            .bearer_auth(key)
+            .json(&json!({
+                "model": self.model,
+                "temperature": 0.0,
+                "max_tokens": 180,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": user_msg}
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("check_recall_sufficiency request failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("check_recall_sufficiency HTTP {}", status));
+        }
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("check_recall_sufficiency JSON parse error: {}", e))?;
+        let tin = val.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+        let tout = val.get("usage").and_then(|u| u.get("completion_tokens")).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+        let content = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(content).unwrap_or_else(|_| json!({}));
+        let sufficient = parsed.get("sufficient").and_then(|v| v.as_bool()).unwrap_or(true);
+        let follow_ups: Vec<String> = parsed
+            .get("follow_up_queries")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .take(2)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entities: Vec<String> = parsed
+            .get("entities")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .take(4)
+                    .map(|s| s.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((sufficient, follow_ups, entities, tin, tout))
+    }
+
     pub async fn try_extract_facts(
         &self,
         text: &str,

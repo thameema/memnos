@@ -201,23 +201,32 @@ def ingest_sample(
         s_zero = 0
         s_map: dict[int, str] = {}
         for _, spk, dia_id, ts_iso, txt in sturns:
-            try:
-                res = http_json(
-                    base_url.rstrip("/") + "/remember",
-                    token=token,
-                    body={
-                        "namespace": ns,
-                        "session_id": sk,
-                        "speaker": spk,
-                        "text": txt,
-                        "observed_at": ts_iso,
-                        "source_ref": dia_id or None,
-                        "profile": "conversation",
-                        "extract": True,
-                        "async": False,
-                    },
-                    timeout=90,
-                )
+            res = None
+            last_err = None
+            for attempt in range(4):
+                try:
+                    res = http_json(
+                        base_url.rstrip("/") + "/remember",
+                        token=token,
+                        body={
+                            "namespace": ns,
+                            "session_id": sk,
+                            "speaker": spk,
+                            "text": txt,
+                            "observed_at": ts_iso,
+                            "source_ref": dia_id or None,
+                            "profile": "conversation",
+                            "extract": True,
+                            "async": False,
+                        },
+                        timeout=90,
+                    )
+                    break
+                except Exception as e:
+                    last_err = e
+                    if attempt < 3:
+                        time.sleep(1.5 * (attempt + 1))
+            if res is not None:
                 s_done += 1
                 fw = int(res.get("facts_written") or 0)
                 s_facts += fw
@@ -226,10 +235,10 @@ def ingest_sample(
                 tid = res.get("turn_id")
                 if tid is not None and dia_id:
                     s_map[int(tid)] = dia_id
-            except Exception as e:
+            else:
                 s_err += 1
                 if s_err <= 2:
-                    print(f"[{idx}/{sk}] ingest err: {e}", flush=True)
+                    print(f"[{idx}/{sk}] ingest err: {last_err}", flush=True)
         return s_done, s_err, s_facts, s_zero, s_map
 
     with ThreadPoolExecutor(max_workers=session_workers) as ex:
@@ -519,7 +528,7 @@ def main() -> None:
         "config": {
             "extractor": "gpt-4o-mini (Conversation profile + 3-turn context window)",
             "embeddings": "text-embedding-3-small (1536-d)",
-            "query_time_llm_calls": 1 if args.recall_mode == "deep" else 0,
+            "query_time_llm_calls": "1-2 (decompose + sufficiency check)" if args.recall_mode == "deep" else 0,
             "recall_mode": args.recall_mode,
             "prompt_mode": args.prompt_mode,
             "answer_model": args.answer_model,

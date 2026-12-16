@@ -4545,20 +4545,37 @@ impl BrainStore {
         });
         let has_tl = !tl.is_empty();
 
-        // --- Stage 1 RRF fusion (+ optional deep sub-query arms) -----------------------------
+        // --- Stage 1 RRF fusion (+ optional parallel deep sub-query arms) --------------------
         let mut sem_lists: Vec<Vec<Value>> = vec![sem_v, sem_f, tl, ent];
         let mut raw_lists: Vec<Vec<Value>> = vec![raw_v, raw_f];
+        let mut epi_lists: Vec<Vec<Value>> = vec![epi_v, epi_f];
         if !deep_sub_queries.is_empty() {
             let sub_k = (k / 2).clamp(15, 30);
-            for (_sq, sq_lit, sq_qt, sq_or) in &deep_sub_queries {
-                let (s_sub, r_sub) = tokio::join!(
-                    self.ann_fts("semantic", "s", SEM_COLS, valid, &nss, sq_lit, sq_qt, sq_or, false, sub_k),
-                    self.ann_fts("raw_turns", "t", RAW_COLS, "", &nss, sq_lit, sq_qt, sq_or, false, sub_k),
-                );
+            let nss_ref: &[String] = &nss;
+            let epi_ref: &str = &epi_extra;
+            let run_sub = |idx: usize| {
+                let item = deep_sub_queries.get(idx);
+                async move {
+                    let Some((_, sq_lit, sq_qt, sq_or)) = item else {
+                        return None;
+                    };
+                    let (s_sub, r_sub, e_sub) = tokio::join!(
+                        self.ann_fts("semantic", "s", SEM_COLS, valid, nss_ref, sq_lit, sq_qt, sq_or, false, sub_k),
+                        self.ann_fts("raw_turns", "t", RAW_COLS, "", nss_ref, sq_lit, sq_qt, sq_or, false, sub_k),
+                        self.ann_fts("episodic", "e", EPI_COLS, epi_ref, nss_ref, sq_lit, sq_qt, sq_or, false, 12),
+                    );
+                    Some((s_sub, r_sub, e_sub))
+                }
+            };
+            let (r0, r1, r2) = tokio::join!(run_sub(0), run_sub(1), run_sub(2));
+            for res in [r0, r1, r2].into_iter().flatten() {
+                let (s_sub, r_sub, e_sub) = res;
                 if let Ok(rows) = s_sub.0 { sem_lists.push(rows); }
                 if let Ok(rows) = s_sub.1 { sem_lists.push(rows); }
                 if let Ok(rows) = r_sub.0 { raw_lists.push(rows); }
                 if let Ok(rows) = r_sub.1 { raw_lists.push(rows); }
+                if let Ok(rows) = e_sub.0 { epi_lists.push(rows); }
+                if let Ok(rows) = e_sub.1 { epi_lists.push(rows); }
             }
             arm_counts["deep_sub_queries"] = json!(deep_sub_queries.len());
         }
@@ -4948,8 +4965,164 @@ impl BrainStore {
         let stale_turns: Vec<Value> = turns.iter().filter(|t| is_stale(t)).cloned().collect();
         turns.retain(|t| !is_stale(t));
 
+        // --- Opt-in Round-2 sufficiency & missing-hop check (deep_mode ONLY; 0-LLM standard skips) --
+        let mut deep_check_ms: u64 = 0;
+        if opts.deep_mode && self.extractor.enabled() && !past_deadline {
+            let t_chk = Instant::now();
+            let mut preview = String::with_capacity(2800);
+            preview.push_str("Facts:\n");
+            for f in facts.iter().take(16) {
+                let d = s_of(f, "valid_from");
+                let c = s_of(f, "content");
+                if !c.is_empty() {
+                    if !d.is_empty() {
+                        preview.push_str(&format!("- [{}] {}\n", &d[..d.len().min(10)], c));
+                    } else {
+                        preview.push_str(&format!("- {}\n", c));
+                    }
+                }
+            }
+            preview.push_str("\nTurns:\n");
+            for t in turns.iter().take(8) {
+                let c = s_of(t, "content");
+                if !c.is_empty() {
+                    let clip = if c.len() > 240 { &c[..c.floor_char_boundary(240)] } else { c };
+                    preview.push_str(&format!("- {}\n", clip));
+                }
+            }
+            if let Ok((sufficient, follow_ups, extra_ents, tin, tout)) =
+                self.extractor.check_recall_sufficiency(&q_clamped_cow, &preview).await
+            {
+                if tin > 0 || tout > 0 {
+                    let cost = estimate_cost_usd(&self.extractor.model, tin, tout);
+                    self.record_usage_best_effort(
+                        opts.principal_id,
+                        &primary,
+                        "recall_deep_check",
+                        &self.extractor.model,
+                        tin,
+                        tout,
+                        cost,
+                    )
+                    .await;
+                }
+                for e in &extra_ents {
+                    if !e.is_empty() && !ents.contains(e) {
+                        ents.push(e.clone());
+                    }
+                }
+                if !sufficient && !follow_ups.is_empty() {
+                    let fu_queries: Vec<String> = follow_ups.into_iter().take(2).collect();
+                    if let Ok((embs, emb_toks)) = self.embed_batch_with_usage(&fu_queries).await {
+                        if emb_toks > 0 {
+                            let emb_model = self.embedder.model_name();
+                            let emb_cost = estimate_cost_usd(&emb_model, emb_toks, 0);
+                            self.record_usage_best_effort(
+                                opts.principal_id,
+                                &primary,
+                                "recall_deep_check",
+                                &emb_model,
+                                emb_toks,
+                                0,
+                                emb_cost,
+                            )
+                            .await;
+                        }
+                        let fu_items: Vec<(String, String, String)> = fu_queries
+                            .into_iter()
+                            .zip(embs.into_iter())
+                            .map(|(fq, fv)| (vlit(&fv), fts_clamp(&fq), build_fts_or_query(&fq)))
+                            .collect();
+                        let nss_ref: &[String] = &nss;
+                        let run_fu = |idx: usize| {
+                            let item = fu_items.get(idx);
+                            async move {
+                                let Some((flit, fqt, forq)) = item else {
+                                    return None;
+                                };
+                                let (fs, fr) = tokio::join!(
+                                    self.ann_fts("semantic", "s", SEM_COLS, valid, nss_ref, flit, fqt, forq, false, 24),
+                                    self.ann_fts("raw_turns", "t", RAW_COLS, "", nss_ref, flit, fqt, forq, false, 20),
+                                );
+                                Some((fs, fr))
+                            }
+                        };
+                        let ent_fu = async {
+                            if extra_ents.is_empty() {
+                                return vec![];
+                            }
+                            let sql = format!(
+                                "SELECT {SEM_COLS} FROM {s}.semantic s WHERE s.namespace = ANY($1) AND s.expired_at IS NULL {valid} \
+                                 AND COALESCE(s.memory_type, '') <> 'constraint' \
+                                 AND COALESCE(s.review_status, 'approved') NOT IN ('pending', 'rejected') \
+                                 AND s.embedding IS NOT NULL AND lower(s.subject_entity) = ANY($2) \
+                                 ORDER BY s.embedding <=> $3::text::{vt} ASC LIMIT 20"
+                            );
+                            self.q(&sql, &[&nss, &extra_ents, &qlit]).await.unwrap_or_default()
+                        };
+                        let (fu0, fu1, fu_ent) = tokio::join!(run_fu(0), run_fu(1), ent_fu);
+                        let mut fu_sem_lists: Vec<Vec<Value>> = vec![];
+                        let mut fu_raw_lists: Vec<Vec<Value>> = vec![];
+                        if !fu_ent.is_empty() {
+                            fu_sem_lists.push(fu_ent);
+                        }
+                        for res in [fu0, fu1].into_iter().flatten() {
+                            let (fs, fr) = res;
+                            if let Ok(rows) = fs.0 { fu_sem_lists.push(rows); }
+                            if let Ok(rows) = fs.1 { fu_sem_lists.push(rows); }
+                            if let Ok(rows) = fr.0 { fu_raw_lists.push(rows); }
+                            if let Ok(rows) = fr.1 { fu_raw_lists.push(rows); }
+                        }
+                        // Merge newly discovered Round-2 facts just below top-12 Round-1 hits so they
+                        // enter the context packet without displacing primary Round-1 evidence.
+                        let existing_fids: HashSet<i64> = facts.iter().map(|r| i_of(r, "id")).collect();
+                        let anchor_f = facts.get(10).or_else(|| facts.last()).map(|r| f_of(r, "score")).unwrap_or(0.5);
+                        let mut new_f_rows: Vec<Value> = vec![];
+                        for (rank_i, (r, _)) in fuse_rows(fu_sem_lists, "fact").into_iter().take(24).enumerate() {
+                            if existing_fids.contains(&i_of(&r, "id")) {
+                                continue;
+                            }
+                            if let Some(sl) = &subject_scope {
+                                let se = s_of(&r, "subject_entity").trim().to_lowercase();
+                                if sl != &se && !se.contains(sl.as_str()) && !s_of(&r, "content").to_lowercase().contains(sl.as_str()) {
+                                    continue;
+                                }
+                            }
+                            let sc = (anchor_f * 0.98 * 0.99_f64.powi(rank_i as i32)).max(0.01);
+                            new_f_rows.push(shape_row("fact", &r, sc, primary_opt));
+                        }
+                        let existing_tkeys: HashSet<String> = turns.iter().map(|r| norm_content(s_of(r, "content"))).collect();
+                        let anchor_t = turns.get(6).or_else(|| turns.last()).map(|r| f_of(r, "score")).unwrap_or(0.5);
+                        let mut new_t_rows: Vec<Value> = vec![];
+                        for (rank_i, (r, _)) in fuse_rows(fu_raw_lists, "turn").into_iter().take(14).enumerate() {
+                            if existing_tkeys.contains(&norm_content(s_of(&r, "content"))) {
+                                continue;
+                            }
+                            let sc = (anchor_t * 0.98 * 0.99_f64.powi(rank_i as i32)).max(0.01);
+                            new_t_rows.push(shape_row("turn", &r, sc, primary_opt));
+                        }
+                        arm_counts["deep_followup_queries"] = json!(fu_items.len());
+                        arm_counts["deep_followup_facts"] = json!(new_f_rows.len());
+                        arm_counts["deep_followup_turns"] = json!(new_t_rows.len());
+                        if !new_f_rows.is_empty() {
+                            facts.extend(new_f_rows);
+                            facts.sort_by(|a, b| f_of(b, "score").partial_cmp(&f_of(a, "score")).unwrap_or(std::cmp::Ordering::Equal));
+                        }
+                        if !new_t_rows.is_empty() {
+                            turns.extend(new_t_rows);
+                            turns.sort_by(|a, b| f_of(b, "score").partial_cmp(&f_of(a, "score")).unwrap_or(std::cmp::Ordering::Equal));
+                            turns.truncate(raw_q);
+                        }
+                    }
+                } else {
+                    arm_counts["deep_followup_queries"] = json!(0);
+                }
+            }
+            deep_check_ms = t_chk.elapsed().as_millis() as u64;
+        }
+
         // --- episodes (summaries, capped) -----------------------------------------------------
-        let mut episodes: Vec<Value> = fuse_rows(vec![epi_v, epi_f], "episode")
+        let mut episodes: Vec<Value> = fuse_rows(epi_lists, "episode")
             .into_iter()
             .take(epi_q)
             .map(|(r, sc)| shape_row("episode", &r, sc, primary_opt))
@@ -5111,6 +5284,7 @@ impl BrainStore {
             "entity_graph_ms": entity_graph_ms,
             "temporal_ms": temporal_ms,
             "deep_ms": deep_ms,
+            "deep_check_ms": deep_check_ms,
             "expand_ms": expand_ms,
             "rerank_facts_ms": rerank_facts_ms,
             "rerank_turns_ms": rerank_turns_ms,

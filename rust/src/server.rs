@@ -4494,11 +4494,15 @@ async fn api_post_handler(
                 .get("compact")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let budget_auto = req
-                .get("budget")
+            let deep_mode = req
+                .get("mode")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().eq_ignore_ascii_case("auto"))
+                .map(|s| s.trim().eq_ignore_ascii_case("deep"))
                 .unwrap_or(false);
+            let budget_auto = match req.get("budget").and_then(|v| v.as_str()) {
+                Some(s) => s.trim().eq_ignore_ascii_case("auto"),
+                None => deep_mode,
+            };
             let expand = req
                 .get("expand")
                 .and_then(|v| v.as_bool())
@@ -4507,11 +4511,6 @@ async fn api_post_handler(
                 .get("include_profile")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(budget_auto);
-            let deep_mode = req
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().eq_ignore_ascii_case("deep"))
-                .unwrap_or(false);
             let exclude_keys: HashSet<String> = req
                 .get("exclude_keys")
                 .and_then(|v| v.as_array())

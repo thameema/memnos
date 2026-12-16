@@ -111,6 +111,12 @@ enum Commands {
         scope: Option<String>,
         #[arg(long = "type")]
         memory_type: Option<String>,
+        /// opt-in multi-hop deep recall (query decomposition + sufficiency check; default is 0-LLM standard)
+        #[arg(long)]
+        deep: bool,
+        /// context budget strategy: default or auto
+        #[arg(long)]
+        budget: Option<String>,
         #[arg(long)]
         token: Option<String>,
         #[arg(long)]
@@ -3907,6 +3913,8 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             namespace,
             scope,
             memory_type,
+            deep,
+            budget,
             token,
             json: print_json,
         } => {
@@ -3923,7 +3931,14 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             if let Some(mt) = memory_type {
                 body["type"] = json!(mt);
             }
-            let resp = http_post_json(&cfg, "/recall", token.as_deref(), &body, 20)?;
+            if deep {
+                body["mode"] = json!("deep");
+                body["budget"] = json!(budget.as_deref().unwrap_or("auto"));
+            } else if let Some(b) = budget {
+                body["budget"] = json!(b);
+            }
+            let timeout_s = if deep { 45 } else { 20 };
+            let resp = http_post_json(&cfg, "/recall", token.as_deref(), &body, timeout_s)?;
             if print_json {
                 println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             } else {
