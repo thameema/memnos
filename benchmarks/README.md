@@ -61,6 +61,18 @@ dates/order) and **open-domain** (world knowledge grounded in the conversation).
 
 ## Latest result
 
+### Shipping `v0.2.9` Single-Binary HTTP Run (`2026-12-16`, n = 1,540)
+
+Full 10 conversations (**5,882/5,882 turns, 0 errors**) reproduced **from scratch** directly against the shipping `memnos 0.2.9` HTTP server (`POST /remember` + `POST /episode/segment` + `POST /recall`) with `benchmarks/locomo_v029_http.py` (`gpt-4o-mini` extract · `text-embedding-3-small` 1536-d · local ONNX cross-encoder rerank · **0 query-time LLM calls** · `gpt-4o-mini` answer · `gpt-4o` judge; note `gpt-5-mini` from the earlier run was deprecated by OpenAI). Raw per-question predictions in [`results/locomo-v0.2.9-http.json`](results/locomo-v0.2.9-http.json):
+
+| judge | single-hop | multi-hop | temporal | open-domain | **overall** | avg context | `/recall` p50 (12 workers) |
+|-------|:---------:|:--------:|:--------:|:-----------:|:-----------:|:-----------:|:--------------------------:|
+| gpt-4o | 27.3% (77/282) | 50.5% (162/321) | 32.3% (31/96) | 69.8% (587/841) | **55.7% (857/1540)** | **961 tok** (`p95 1,156`) | **784 ms** *(incl. OpenAI embed RTT)* |
+
+> **Honest engineering notes:** (1) Answering used `gpt-4o-mini` (non-reasoning) because `gpt-5-mini` was deprecated — even so, `open-domain` rose to `69.8%` and `single-hop` to `27.3%`, with `<1k` mean retrieved tokens (vs `26k+` full-conversation context). (2) `temporal` (`32.3%`) reflects that `POST /remember` stamps `observed_at = now()` on HTTP writes (session dates were embedded in text rather than passed as historical `observed_at` timestamps as in the legacy Python driver below).
+
+### Legacy Python Reference Run (`2026-06-09`, n = 1,542)
+
 Full 10 conversations (n = 1,542), reproduced **from scratch** with
 `python benchmarks/locomo_eval.py --sample-ids 0,1,2,3,4,5,6,7,8,9` on the config below
 (gpt-4o-mini extract · text-embedding-3-small 1536-d · gpt-5-mini answer · gpt-4o judge).

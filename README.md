@@ -350,10 +350,7 @@ the answering model missed it), temporal reasoning 77.4%, multi-session 70.7%. T
 spot, disclosed: single-session *preferences* 46.7% (n=30) — preference statements aren't
 fact-shaped, and extraction underserves them today.
 
-**LoCoMo: 64–65% under the gpt-4o judge** on the full benchmark (10 conversations,
-1,542 QA), reproduced across **three independent from-scratch ingests** (the small spread
-is non-deterministic extraction, not the engine). Every prediction file is published
-under [`benchmarks/results/`](benchmarks/results/).
+**LoCoMo:** **55.7% (857/1,540)** on the live `v0.2.9` single-binary HTTP server (`gpt-4o-mini` extract & answer, `gpt-4o` judge, **961 avg context tokens**, **0 query-time LLMs** — [`benchmarks/results/locomo-v0.2.9-http.json`](benchmarks/results/locomo-v0.2.9-http.json)) and **57–65%** on the earlier `gpt-5-mini` reference runs (10 conversations, 1,542 QA). Every prediction file is published under [`benchmarks/results/`](benchmarks/results/).
 
 We care more about *credibility* than a big headline:
 

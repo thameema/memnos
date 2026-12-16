@@ -86,7 +86,7 @@ def http_json(url: str, token: str | None = None, body: dict | None = None, time
 
 def openai_chat(api_key: str, model: str, messages: list[dict], max_tokens: int = 120) -> tuple[str, dict]:
     payload: dict = {"model": model, "messages": messages}
-    if model in _GPT5:
+    if model in _GPT5 or model.startswith("gpt-5"):
         payload["max_completion_tokens"] = max(1200, max_tokens)
     else:
         payload["temperature"] = 0
