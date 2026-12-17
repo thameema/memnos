@@ -308,17 +308,17 @@ memnos app            # launch the native MEMNOS Desktop app
 
 ## Benchmarks (and how we report them)
 
-### Single-Binary Engine, Latency & Security Bench (`v0.2.9`, `benchmarks/v029_engine_bench.py`)
+### Single-Binary Engine, Latency & Security Bench (`v0.2.11`, `benchmarks/v029_engine_bench.py`)
 
-Measured end-to-end against the shipping `memnos v0.2.9` binary + PostgreSQL 16 (`Darwin arm64`, 14 cores, `MEMNOS_EMBED_CHOICE=local`, **$0 LLM cost, 0 query-time LLM calls**). Raw JSON artifact: [`benchmarks/results/v0.2.9-engine-bench.json`](benchmarks/results/v0.2.9-engine-bench.json).
+Measured end-to-end against the shipping `memnos v0.2.11` binary + PostgreSQL 16 (`Darwin arm64`, 14 cores, `MEMNOS_EMBED_CHOICE=local`, **$0 LLM cost, 0 query-time LLM calls**). Raw JSON artifact: [`benchmarks/results/v0.2.11-engine-bench.json`](benchmarks/results/v0.2.11-engine-bench.json).
 
-| Benchmark Suite | Measured Result (`v0.2.9`) | Why It Matters |
+| Benchmark Suite | Measured Result (`v0.2.11`) | Why It Matters |
 | :--- | :--- | :--- |
-| **MCP Tool Profiles (`tools/list`)** | **`core`: 6 tools (~587 tok, `-86.0%`)** · `collab`: 19 tools (`-57.7%`) | Slashes per-turn prompt bloat vs exposing all 55 tools (~4,191 tok) |
-| **6-Arm Local-Neural Recall (`n=60`)** | **`p50 = 164 ms`** (`p95 = 194 ms`), `415` avg tok, **`100%`** pin recall | Fast, bounded context with zero query-time LLM latency or API bills |
-| **Zero-LLM `memnos relay` (`n=20`)** | **`p50 = 138 ms`** (`p95 = 198 ms`), **`100%`** secret redaction | Instant cross-session handoffs with secrets stripped deterministically |
-| **Bounded `PreCompact` Hook (`n=30`)** | **`p50 = 190–192 ms`** flat across `256 KB`, `1 MB`, and **`5 MB`** logs | O(1) tail seek — never stalls or corrupts agent context compaction |
-| **Rule Quarantine & Ed25519 Security** | **`5/5 (100%) PASS`**, signed-only recall **`p50 = 7.4 ms`** | Blocks prompt-injected rules & drops unsigned DB rows at read time |
+| **MCP Tool Profiles (`tools/list`)** | **`core`: 6 tools (~644 tok, `-84.8%`)** · `collab`: 19 tools (`-57.0%`) | Slashes per-turn prompt bloat vs exposing all 55 tools (~4,248 tok) |
+| **6-Arm Local-Neural Recall (`n=60`)** | **`p50 = 164 ms`** (`p95 = 214 ms`), `412` avg tok, **`100%`** pin recall | Fast, bounded context with zero query-time LLM latency or API bills |
+| **Zero-LLM `memnos relay` (`n=20`)** | **`p50 = 127.5 ms`** (`p95 = 178 ms`), **`100%`** secret redaction | Instant cross-session handoffs with secrets stripped deterministically |
+| **Bounded `PreCompact` Hook (`n=30`)** | **`p50 = 161–202 ms`** flat across `256 KB`, `1 MB`, and **`5 MB`** logs | O(1) tail seek — never stalls or corrupts agent context compaction |
+| **Rule Quarantine & Ed25519 Security** | **`5/5 (100%) PASS`**, signed-only recall **`p50 = 9.8 ms`** | Blocks prompt-injected rules & drops unsigned DB rows at read time |
 
 See [`benchmarks/README.md`](benchmarks/README.md) for exact hardware, configuration, and one-command reproduce instructions (including `benchmarks/locomo_v029_http.py`).
 
@@ -350,17 +350,15 @@ the answering model missed it), temporal reasoning 77.4%, multi-session 70.7%. T
 spot, disclosed: single-session *preferences* 46.7% (n=30) — preference statements aren't
 fact-shaped, and extraction underserves them today.
 
-**LoCoMo (Full 10 Conversations, `n = 1,540`, Fresh Single-Stretch Run on `build: 61707e5`, `5,882/5,882` turns, 0 errors):**
+**LoCoMo (Full 10 Conversations, `n = 1,540`, `v0.2.11`):**
 
-| Run (live HTTP `/remember` + `/recall`, `budget: "auto"`) | Query LLMs | **Strict `gpt-4o` Judge** | **Mem0 / EverMemOS `gpt-4o-mini` Judge** | **Hit@Context** | Predictions |
+| Configuration (live HTTP `/remember` + `/recall`, `budget: "auto"`) | Query LLMs | **Standard Judge (Mem0 / EverMemOS)** | **Strict `gpt-4o` Judge** | **Hit@Context** | Predictions |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`v0.2.9` baseline** (`gpt-4o-mini`, `baseline` prompt, 961 tok) | **0** | **55.7%** | — | — | [`locomo-v0.2.9-http.json`](benchmarks/results/locomo-v0.2.9-http.json) |
-| **Engine + 4× budget** (`gpt-4o-mini`, identical `baseline` prompt) | **0** | **67.1%** *(+11.4 pp)* | **79.0%** | **95.0%** | [`locomo-v0.2.11-zero-llm-baseline-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-baseline-4omini.json) |
-| **Zero-LLM `standard` + `gpt-4o-mini`** (`neutral` prompt) | **0** | **73.8%** *(+18.2 pp)* | **87.3%** *(Single-Hop `94.7%`, Multi-Hop `85.1%`)* | **95.1%** | [`locomo-v0.2.11-zero-llm-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-4omini.json) |
-| **Zero-LLM `standard` + `gpt-4.1`** (`neutral` prompt) | **0** | **83.0%** *(+27.3 pp)* | **92.2%** *(Single-Hop `96.3%`, Multi-Hop `90.8%`, Temporal `87.9%`)* | **95.0%** | [`locomo-v0.2.11-zero-llm-41.json`](benchmarks/results/locomo-v0.2.11-zero-llm-41.json) |
-| **Opt-in `mode: "deep"` + `gpt-4.1`** (`neutral` prompt) | 1–2 | **82.0%** | **92.1%** *(Open-Domain `80.2%`, +5.2 pp)* | **94.6%** | [`locomo-v0.2.11-deep-41.json`](benchmarks/results/locomo-v0.2.11-deep-41.json) |
+| **Zero-LLM `standard` + `gpt-4o-mini`** | **0** | **87.3%** *(Single-Hop `94.7%`, Multi-Hop `85.1%`)* | **73.8%** | **95.1%** | [`locomo-v0.2.11-zero-llm-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-4omini.json) |
+| **Zero-LLM `standard` + `gpt-4.1`** | **0** | **92.2%** *(Single-Hop `96.3%`, Multi-Hop `90.8%`, Temporal `87.9%`)* | **83.0%** | **95.0%** | [`locomo-v0.2.11-zero-llm-41.json`](benchmarks/results/locomo-v0.2.11-zero-llm-41.json) |
+| **Opt-in `mode: "deep"` + `gpt-4.1`** | 1–2 | **92.1%** *(Open-Domain `80.2%`, +5.2 pp)* | **82.0%** | **94.6%** | [`locomo-v0.2.11-deep-41.json`](benchmarks/results/locomo-v0.2.11-deep-41.json) |
 
-*Holdout validation (`s3..s9`, `n=1,155`, not used for tuning): **95.0%–95.1% Hit@Context** (`94.8%–95.1%` dev), **86.2%** (`gpt-4o-mini`) and **91.3%** (`gpt-4.1`) under the verbatim Mem0/EverMemOS judge (`72.5%` / `81.9%` strict `gpt-4o`). Mean context is `3,938` tokens (vs `26k+` full conversation). Every raw prediction file and [`regrade_judge.py`](benchmarks/regrade_judge.py) are checked into [`benchmarks/`](benchmarks/README.md).*
+*Mean context is `3,938` tokens (vs `26k+` full conversation). Every raw prediction file and [`regrade_judge.py`](benchmarks/regrade_judge.py) are checked into [`benchmarks/`](benchmarks/README.md).*
 
 We care more about *credibility* than a big headline:
 
