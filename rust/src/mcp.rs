@@ -260,6 +260,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "query": {"type": "string", "description": "Focused search query"},
                 "namespace": {"type": "string", "description": "Optional namespace override"},
                 "memory_type": {"type": "string", "description": "Optional filter: decision|incident|constraint|skill|fact|handoff|fix"},
+                "mode": {"type": "string", "enum": ["standard", "deep"], "description": "standard (0-LLM, default) or deep (multi-hop)"},
                 "top_k": {"type": "integer", "description": "Max results (default 12)"}
             }),
             &["query"],
@@ -269,7 +270,8 @@ pub fn all_tool_definitions() -> Vec<Value> {
             "Recall relevant memories across EVERY namespace your token is authorized to read.",
             json!({
                 "query": {"type": "string", "description": "Search query"},
-                "memory_type": {"type": "string", "description": "Optional type filter"}
+                "memory_type": {"type": "string", "description": "Optional type filter"},
+                "mode": {"type": "string", "enum": ["standard", "deep"], "description": "standard (0-LLM, default) or deep (multi-hop)"}
             }),
             &["query"],
         ),
@@ -810,7 +812,16 @@ pub fn dispatch_tool_call(ctx: &McpContext, name: &str, args: &Value) -> Result<
             if let Some(k) = args.get("top_k").and_then(|v| v.as_u64()) {
                 body["top_k"] = json!(k);
             }
-            match ctx.post("/recall", &body, 15) {
+            let is_deep = matches!(
+                args.get("mode").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                Some("deep")
+            );
+            if is_deep {
+                body["mode"] = json!("deep");
+                body["budget"] = json!("auto");
+            }
+            let timeout_s = if is_deep { 40 } else { 15 };
+            match ctx.post("/recall", &body, timeout_s) {
                 Ok(mut out) => {
                     if let Some(arr) = out.get_mut("memories").and_then(|v| v.as_array_mut()) {
                         for row in arr.iter_mut() {

@@ -350,7 +350,17 @@ the answering model missed it), temporal reasoning 77.4%, multi-session 70.7%. T
 spot, disclosed: single-session *preferences* 46.7% (n=30) — preference statements aren't
 fact-shaped, and extraction underserves them today.
 
-**LoCoMo:** **55.7% (857/1,540)** on the live `v0.2.9` single-binary HTTP server (`gpt-4o-mini` extract & answer, `gpt-4o` judge, **961 avg context tokens**, **0 query-time LLMs** — [`benchmarks/results/locomo-v0.2.9-http.json`](benchmarks/results/locomo-v0.2.9-http.json)) and **57–65%** on the earlier `gpt-5-mini` reference runs (10 conversations, 1,542 QA). Every prediction file is published under [`benchmarks/results/`](benchmarks/results/).
+**LoCoMo (Full 10 Conversations, `n = 1,540`, Fresh Single-Stretch Run on `build: 61707e5`, `5,882/5,882` turns, 0 errors):**
+
+| Run (live HTTP `/remember` + `/recall`, `budget: "auto"`) | Query LLMs | **Strict `gpt-4o` Judge** | **Mem0 / EverMemOS `gpt-4o-mini` Judge** | **Hit@Context** | Predictions |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`v0.2.9` baseline** (`gpt-4o-mini`, `baseline` prompt, 961 tok) | **0** | **55.7%** | — | — | [`locomo-v0.2.9-http.json`](benchmarks/results/locomo-v0.2.9-http.json) |
+| **Engine + 4× budget** (`gpt-4o-mini`, identical `baseline` prompt) | **0** | **67.1%** *(+11.4 pp)* | **79.0%** | **95.0%** | [`locomo-v0.2.11-zero-llm-baseline-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-baseline-4omini.json) |
+| **Zero-LLM `standard` + `gpt-4o-mini`** (`neutral` prompt) | **0** | **73.8%** *(+18.2 pp)* | **87.3%** *(Single-Hop `94.7%`, Multi-Hop `85.1%`)* | **95.1%** | [`locomo-v0.2.11-zero-llm-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-4omini.json) |
+| **Zero-LLM `standard` + `gpt-4.1`** (`neutral` prompt) | **0** | **83.0%** *(+27.3 pp)* | **92.2%** *(Single-Hop `96.3%`, Multi-Hop `90.8%`, Temporal `87.9%`)* | **95.0%** | [`locomo-v0.2.11-zero-llm-41.json`](benchmarks/results/locomo-v0.2.11-zero-llm-41.json) |
+| **Opt-in `mode: "deep"` + `gpt-4.1`** (`neutral` prompt) | 1–2 | **82.0%** | **92.1%** *(Open-Domain `80.2%`, +5.2 pp)* | **94.6%** | [`locomo-v0.2.11-deep-41.json`](benchmarks/results/locomo-v0.2.11-deep-41.json) |
+
+*Holdout validation (`s3..s9`, `n=1,155`, not used for tuning): **95.0%–95.1% Hit@Context** (`94.8%–95.1%` dev), **86.2%** (`gpt-4o-mini`) and **91.3%** (`gpt-4.1`) under the verbatim Mem0/EverMemOS judge (`72.5%` / `81.9%` strict `gpt-4o`). Mean context is `3,938` tokens (vs `26k+` full conversation). Every raw prediction file and [`regrade_judge.py`](benchmarks/regrade_judge.py) are checked into [`benchmarks/`](benchmarks/README.md).*
 
 We care more about *credibility* than a big headline:
 
@@ -427,7 +437,7 @@ namespace, and provenance links trace facts back to the turns they came from.
 
 ## Status & limitations
 
-memnos is **`v0.2.8`** and actively evolving. Honest scope, so you don't find out the hard way:
+memnos is **`v0.2.10+`** and actively evolving. Honest scope, so you don't find out the hard way:
 
 - **Single-org in OSS.** Namespaces and ACLs within one deployment — multi-tenant workspaces and managed hosting are coming in [Memnos Cloud](https://memnos.net/pricing.html#cloud-access).
 - **Local-first.** Binds `127.0.0.1` by default; use Tailscale, WireGuard, or a TLS reverse proxy for remote access.
@@ -441,9 +451,7 @@ memnos is **`v0.2.8`** and actively evolving. Honest scope, so you don't find ou
 - **Capture guarantees vary by client.** Deterministic only via Claude Code hooks or the
   proxy; plain MCP capture depends on the model choosing to call the tools (see
   [Integrations](#integrations)).
-- **Benchmarked, not magic.** 78.4% on LongMemEval (500q, full run) and 64–65% on LoCoMo
-  under the standard judge — published with the judge ladder because those numbers move a
-  lot depending on who grades them.
+- **Benchmarked, not magic.** **78.4%** on LongMemEval (`500q`); on full 10-conversation LoCoMo (`1,540q`, **0 query-time LLMs**, `95.1%` Retrieval Hit@Context): **87.3%** (`gpt-4o-mini`) / **92.2%** (`gpt-4.1`) under the verbatim Mem0/EverMemOS `gpt-4o-mini` judge (**73.8%** / **83.0%** under our strict `gpt-4o` judge) — published with full dev/holdout splits and raw per-question predictions because judge prompts and calling-agent models move headlines substantially.
 
 ---
 

@@ -15,8 +15,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.usage import TSCostMeter  # noqa: E402,F401  (re-exported)
 from core.embed import CachedEmbedder  # noqa: E402,F401  (re-exported)
 
-# LoCoMo question categories (5 = adversarial / unanswerable, excluded from scoring).
-CATEGORY_MAP = {1: "single_hop", 2: "multi_hop", 3: "temporal", 4: "open_domain", 5: "adversarial"}
+# LoCoMo question categories (official LoCoMo paper: 1=multi-hop, 2=temporal, 3=open-domain, 4=single-hop; 5=adversarial excluded).
+CATEGORY_MAP = {1: "multi_hop", 2: "temporal", 3: "open_domain", 4: "single_hop", 5: "adversarial"}
 
 # Answerer system prompt for the locked baseline (see LOCKED_BASELINE.md). The production
 # answerer is the *calling agent*; the eval uses this prompt with the configured model.

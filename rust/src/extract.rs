@@ -111,6 +111,33 @@ pub enum ExtractProfile {
     Developer,
     DeveloperAssistant,
     Benchmark,
+    Conversation,
+}
+
+impl ExtractProfile {
+    pub fn from_str_opt(s: Option<&str>) -> Option<Self> {
+        match s.map(str::trim).filter(|x| !x.is_empty()).map(str::to_ascii_lowercase).as_deref() {
+            Some("developer") | Some("dev") => Some(Self::Developer),
+            Some("developer_assistant") | Some("assistant") => Some(Self::DeveloperAssistant),
+            Some("benchmark") => Some(Self::Benchmark),
+            Some("conversation") | Some("chat") | Some("general") => Some(Self::Conversation),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve the extraction profile for a turn: explicit caller opt-in (`profile: "conversation"`,
+/// `"developer"`, `"assistant"`, `"benchmark"`) takes priority; otherwise `assistant` uses
+/// `DeveloperAssistant` and all other callers keep the default `Developer` profile for strict
+/// backwards compatibility.
+pub fn resolve_extract_profile(explicit: Option<&str>, speaker: Option<&str>) -> ExtractProfile {
+    if let Some(p) = ExtractProfile::from_str_opt(explicit) {
+        return p;
+    }
+    if is_assistant_speaker(speaker) {
+        return ExtractProfile::DeveloperAssistant;
+    }
+    ExtractProfile::Developer
 }
 
 pub const EXTRACT_PROMPT_BENCHMARK: &str = concat!(
@@ -220,6 +247,44 @@ pub fn extract_prompt(profile: ExtractProfile, date_iso: &str, user_name: Option
                  Suggested predicates: 'decided', 'prefers', 'rule', 'plans_to', 'works_at', \
                  'lives_in', 'role', 'uses', 'status', 'is_blocked_by', 'runs_on', 'version', \
                  'result'. {EXTRACT_TAIL}"
+            )
+        }
+        ExtractProfile::Conversation => {
+            let spk_clause = match clean_user {
+                Some(n) if !n.eq_ignore_ascii_case("user") => format!(
+                    "The current speaker is \"{n}\": resolve \"I\", \"me\", \"my\", \"myself\" to \"{n}\" \
+                     and use \"{n}\" as subject for facts about them. Resolve \"you\"/\"your\" to the \
+                     other participant named in the conversation or prior turns."
+                ),
+                _ => "Resolve every pronoun (\"I\", \"you\", \"he\", \"she\", \"they\", \"it\", \"there\") \
+                     to the specific named person, organization, place, or entity from the turn or prior turns."
+                    .to_string(),
+            };
+            format!(
+                "SESSION DATE: {date_iso}. You maintain high-recall long-term episodic and semantic memory \
+                 for a multi-party conversation. Extract EVERY atomic, self-contained FACT from the CURRENT TURN \
+                 only (use PRIOR TURNS strictly to resolve pronouns, short replies, and references — do NOT \
+                 re-extract facts that appear only in prior turns). {spk_clause} \
+                 Capture ALL concrete details, even brief mentions: events, activities, locations, \
+                 relationships, roles, organizations, artifacts/media/titles/objects (preserve exact names and \
+                 descriptions of any attachments), career/education/goals, plans, preferences, values, counts, \
+                 durations, and work decisions or identifiers. Emit ONE separate fact per distinct item so \
+                 multi-item lists remain complete and individually retrievable. \
+                 CRITICAL TEMPORAL RULES: Anchor every relative time phrase to SESSION DATE ({date_iso}): \
+                 NEVER stamp an event described with 'yesterday', 'last week', 'last weekend', 'last month', \
+                 'last year', or 'N ago' with SESSION DATE itself — ALWAYS compute the offset date from {date_iso}: \
+                 convert 'yesterday'/'tomorrow'/'last Friday' to the exact calendar date (YYYY-MM-DD); \
+                 for 'last week' write 'the week before {date_iso} (around <YYYY-MM-DD minus 7d>)'; \
+                 for 'last weekend' write 'the weekend before {date_iso}'; \
+                 for 'next month'/'last month' write the exact Month Year; \
+                 for 'N years ago' preserve both 'N years ago' and the computed year. \
+                 For each fact: statement = a complete, standalone sentence containing the subject name, concrete \
+                 details, and resolved date when known; subject = the named person or entity; predicate = a clean \
+                 normalized snake_case relation (e.g. 'did_activity', 'visited', 'lives_in', 'moved_from', \
+                 'works_at', 'studies', 'likes', 'relationship_status', 'plans_to', 'met_person', 'feels', \
+                 'owns', 'uses', 'decided'); object = the concrete value or ''. \
+                 NEVER invent facts not supported by the text. EVERY fact object MUST have all four keys: \
+                 JSON {{\"facts\":[{{\"subject\":\"\",\"predicate\":\"\",\"object\":\"\",\"statement\":\"...\"}}]}}."
             )
         }
         ExtractProfile::Benchmark => unreachable!(),
@@ -514,10 +579,50 @@ impl Extractor {
         date_iso: &str,
         profile: ExtractProfile,
     ) -> Result<(Vec<ExtractedFact>, u32, u32), String> {
+        self.try_extract_facts_with_context(text, date_iso, profile, None, &[])
+            .await
+    }
+
+    /// Extract atomic facts with optional speaker attribution and prior-turn coreference window.
+    pub async fn try_extract_facts_with_context(
+        &self,
+        text: &str,
+        date_iso: &str,
+        profile: ExtractProfile,
+        speaker: Option<&str>,
+        prior_turns: &[(String, String)],
+    ) -> Result<(Vec<ExtractedFact>, u32, u32), String> {
         let Some(ref key) = self.api_key else {
             return Ok((Vec::new(), 0, 0));
         };
-        let sys_prompt = extract_prompt(profile, date_iso, self.user_name.as_deref());
+        let effective_user = if profile == ExtractProfile::Conversation {
+            speaker
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(self.user_name.as_deref())
+        } else {
+            self.user_name.as_deref()
+        };
+        let sys_prompt = extract_prompt(profile, date_iso, effective_user);
+        let user_msg = if prior_turns.is_empty() {
+            text.to_string()
+        } else {
+            let mut buf = String::from(
+                "PRIOR TURNS (context only — resolve pronouns and references from these; do NOT re-extract facts stated only here):\n",
+            );
+            for (spk, body) in prior_turns {
+                let s = if spk.trim().is_empty() { "speaker" } else { spk.trim() };
+                let clipped: String = body.chars().take(450).collect();
+                buf.push_str(&format!("- {}: {}\n", s, clipped));
+            }
+            buf.push_str(&format!(
+                "\nCURRENT TURN (extract facts ONLY from this turn; speaker: {}; session date: {}):\n{}",
+                speaker.unwrap_or("user"),
+                date_iso,
+                text
+            ));
+            buf
+        };
         let resp = self
             .http
             .post(format!("{}/chat/completions", self.base_url))
@@ -529,7 +634,7 @@ impl Extractor {
                 "response_format": {"type": "json_object"},
                 "messages": [
                     {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": text}
+                    {"role": "user", "content": user_msg}
                 ]
             }))
             .send()
@@ -570,6 +675,239 @@ impl Extractor {
             .map_err(|e| format!("extraction content invalid JSON: {}", e))?;
         let parsed = parse_extracted_facts(&raw_json)?;
         Ok((parsed, tin, tout))
+    }
+
+    /// Synthesize a concise, dated factual narrative for a session/episode transcript at write/consolidation time.
+    pub async fn summarize_episode(
+        &self,
+        transcript: &str,
+        session_date: Option<&str>,
+    ) -> Result<(String, u32, u32), String> {
+        let Some(ref key) = self.api_key else {
+            return Err("extractor not configured".into());
+        };
+        let clipped: String = transcript.chars().take(12000).collect();
+        let date_hdr = session_date.unwrap_or("unknown");
+        let sys = format!(
+            "SESSION DATE: {date_hdr}. Summarize this conversation session into a dense, factual \
+             episodic memory note (120-220 words). Explicitly include: (1) all participants by name, \
+             (2) concrete events, activities, places, books/titles, possessions, relationships, and \
+             decisions mentioned, (3) plans, preferences, and feelings, and (4) resolved absolute \
+             calendar dates anchored to SESSION DATE ({date_hdr}) for any relative time phrases \
+             ('yesterday', 'last week', 'next month', 'N years ago'). Write crisp plain prose with \
+             no filler or meta-commentary."
+        );
+        let resp = self
+            .http
+            .post(format!("{}/chat/completions", self.base_url))
+            .bearer_auth(key)
+            .json(&json!({
+                "model": self.model,
+                "temperature": 0.0,
+                "max_tokens": 450,
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": clipped}
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("episode summary request failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "episode summary HTTP {}: {}",
+                status,
+                body.chars().take(200).collect::<String>()
+            ));
+        }
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("episode summary JSON parse error: {}", e))?;
+        let tin = val.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+        let tout = val.get("usage").and_then(|u| u.get("completion_tokens")).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+        let summary = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if summary.is_empty() {
+            return Err("empty episode summary".into());
+        }
+        Ok((summary, tin, tout))
+    }
+
+    /// Opt-in query decomposition for `mode: "deep"` recall: breaks a complex multi-hop or
+    /// inferential question into 1-3 focused search sub-queries plus entity names.
+    pub async fn decompose_query(&self, query: &str) -> Result<(Vec<String>, Vec<String>, u32, u32), String> {
+        let Some(ref key) = self.api_key else {
+            return Err("extractor not configured".into());
+        };
+        let sys = "Decompose a memory-retrieval query into 1 to 3 concise, targeted search queries \
+                   that together cover every entity, relationship, event, or attribute needed to answer \
+                   the question. For comparative or multi-hop questions, emit one sub-query per entity or \
+                   hop. For inferential questions, emit sub-queries covering relevant background, preferences, \
+                   and history. Also list the canonical names of key entities mentioned. \
+                   Return ONLY JSON: {\"sub_queries\": [\"...\"], \"entities\": [\"...\"]}.";
+        let resp = self
+            .http
+            .post(format!("{}/chat/completions", self.base_url))
+            .bearer_auth(key)
+            .json(&json!({
+                "model": self.model,
+                "temperature": 0.0,
+                "max_tokens": 220,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": query}
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("decompose_query request failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("decompose_query HTTP {}", status));
+        }
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("decompose_query JSON parse error: {}", e))?;
+        let tin = val.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+        let tout = val.get("usage").and_then(|u| u.get("completion_tokens")).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+        let content = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(content).unwrap_or_else(|_| json!({}));
+        let sub_queries: Vec<String> = parsed
+            .get("sub_queries")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .take(3)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entities: Vec<String> = parsed
+            .get("entities")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .take(6)
+                    .map(|s| s.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((sub_queries, entities, tin, tout))
+    }
+
+    /// Opt-in Round-2 sufficiency & missing-hop check for `mode: "deep"` recall.
+    /// Given the user's question and a compact preview of Round-1 retrieved memories,
+    /// returns `(sufficient, follow_up_queries, extra_entities, prompt_tokens, completion_tokens)`.
+    pub async fn check_recall_sufficiency(
+        &self,
+        query: &str,
+        context_preview: &str,
+    ) -> Result<(bool, Vec<String>, Vec<String>, u32, u32), String> {
+        let Some(ref key) = self.api_key else {
+            return Err("extractor not configured".into());
+        };
+        let sys = "You are checking whether a memory retrieval result already has enough evidence \
+                   to fully answer a user's question. Be thorough on multi-hop, list, comparative, \
+                   and inferential questions: if the question asks for multiple items, compares two \
+                   entities, or requires a second-hop detail (e.g., an event date, location, preference, \
+                   or related person mentioned indirectly) that is NOT yet complete in the retrieved \
+                   snippet, set sufficient=false and emit 1 to 2 concise follow-up search queries \
+                   targeting ONLY the missing piece(s) plus any newly discovered entity names. \
+                   If the retrieved snippet already contains complete evidence, set sufficient=true \
+                   with empty arrays. Return ONLY JSON: \
+                   {\"sufficient\": true/false, \"follow_up_queries\": [\"...\"], \"entities\": [\"...\"]}.";
+        let user_msg = format!(
+            "Question: {}\n\nRetrieved snippet:\n{}",
+            query,
+            if context_preview.len() > 4000 {
+                &context_preview[..context_preview.floor_char_boundary(4000)]
+            } else {
+                context_preview
+            }
+        );
+        let resp = self
+            .http
+            .post(format!("{}/chat/completions", self.base_url))
+            .bearer_auth(key)
+            .json(&json!({
+                "model": self.model,
+                "temperature": 0.0,
+                "max_tokens": 180,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": user_msg}
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("check_recall_sufficiency request failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("check_recall_sufficiency HTTP {}", status));
+        }
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("check_recall_sufficiency JSON parse error: {}", e))?;
+        let tin = val.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+        let tout = val.get("usage").and_then(|u| u.get("completion_tokens")).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+        let content = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(content).unwrap_or_else(|_| json!({}));
+        let sufficient = parsed.get("sufficient").and_then(|v| v.as_bool()).unwrap_or(true);
+        let follow_ups: Vec<String> = parsed
+            .get("follow_up_queries")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .take(2)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entities: Vec<String> = parsed
+            .get("entities")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .take(4)
+                    .map(|s| s.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((sufficient, follow_ups, entities, tin, tout))
     }
 
     pub async fn try_extract_facts(
@@ -641,6 +979,19 @@ mod tests {
 
         let p_anon = extract_prompt(ExtractProfile::Developer, "2026-09-24", None);
         assert!(p_anon.contains("subject \"user\""));
+
+        let p_conv = extract_prompt(ExtractProfile::Conversation, "2023-05-25", Some("Jordan"));
+        assert!(p_conv.contains("\"Jordan\""));
+        assert!(p_conv.contains("SESSION DATE: 2023-05-25"));
+        assert!(p_conv.contains("CRITICAL TEMPORAL RULES"));
+
+        assert_eq!(resolve_extract_profile(Some("conversation"), Some("user")), ExtractProfile::Conversation);
+        assert_eq!(resolve_extract_profile(Some("conversation"), Some("Jordan")), ExtractProfile::Conversation);
+        assert_eq!(resolve_extract_profile(None, Some("assistant")), ExtractProfile::DeveloperAssistant);
+        assert_eq!(resolve_extract_profile(None, Some("user")), ExtractProfile::Developer);
+        assert_eq!(resolve_extract_profile(None, Some("git")), ExtractProfile::Developer);
+        // Custom speaker names stay on Developer unless caller explicitly opts into profile:"conversation".
+        assert_eq!(resolve_extract_profile(None, Some("Jordan")), ExtractProfile::Developer);
     }
 
     #[test]
