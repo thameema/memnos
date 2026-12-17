@@ -106,7 +106,17 @@ Key MCP tools exposed by `memnos mcp`:
 
 ---
 
-## 7. Topic Guides
+## 7. Verified Benchmarks & Opt-In Deep Recall (v0.2.11)
+
+- **Default `mode: "standard"` (0 query-time LLM calls):** Full 10-conversation LoCoMo (`n = 1,540`, `5,882/5,882` turns, 0 errors): **92.21%** (`gpt-4.1`) and **87.27%** (`gpt-4o-mini`) under the verbatim Mem0/EverMemOS judge (**82.99%** / **73.83%** strict `gpt-4o`), with **95.06% Retrieval Hit@Context** (`95.06%` dev / `95.06%` holdout).
+- **Opt-in `mode: "deep"`:** Available via `memnos recall --deep`, MCP `recall(mode="deep")`, Desktop Ask MEMNOS, and `POST /recall`. Adds parallel multi-query decomposition + Round-2 sufficiency check (+5.2 pp on Open-Domain reasoning: `75.0% → 80.2%`).
+- **Local Latency & Security (`$0` local suite):** `164 ms` local 6-arm recall p50 (`60/60` pinned rules), `127.5 ms` zero-LLM `memnos relay`, flat O(1) `PreCompact` hooks (`161–202 ms` up to 5 MB), and **5/5 (100%)** Ed25519 signed-rule & quarantine security verification.
+- Interactive Benchmarks: https://memnos.net/benchmarks.html
+- Engineering Deep Dive: https://memnos.net/blog-v0211-benchmarks.html
+
+---
+
+## 8. Topic Guides
 
 - Agent Quickstart: https://memnos.net/start.md
 - Multi-Agent Coordination & Messaging Bus: https://memnos.net/coordination.md

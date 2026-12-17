@@ -45,6 +45,22 @@ Long `--resume` conversations degrade quality and burn tokens. memnos makes fres
 
 ---
 
+## Verified Accuracy, Latency & Security Benchmarks (v0.2.11)
+
+- **Full 10-Conversation LoCoMo (`n = 1,540`, `5,882/5,882` turns, 0 errors, 0 query-time LLMs):**
+  - `mode: "standard"` + `gpt-4o-mini`: **87.27%** (verbatim Mem0/EverMemOS judge) / **73.83%** (strict `gpt-4o`), **95.06% Hit@Context** (`95.06%` dev · `95.06%` holdout).
+  - `mode: "standard"` + `gpt-4.1`: **92.21%** (verbatim Mem0/EverMemOS judge) / **82.99%** (strict `gpt-4o`), **95.00% Hit@Context**.
+  - Opt-in `mode: "deep"` (`memnos recall --deep` / MCP `mode: "deep"`) + `gpt-4.1`: **92.14%** overall, lifting Open-Domain reasoning **+5.2 pp** (`75.0% → 80.2%`).
+- **Default Local-Neural Latency & Security (`$0` local suite, 0 query-time LLMs):**
+  - 6-arm local recall (`n = 60`): **`p50 = 164.0 ms`**, `60/60 (100%)` pinned-constraint recall.
+  - `memnos relay`: **`p50 = 127.5 ms`**, `100%` secret redaction.
+  - Bounded `PreCompact` hook: flat O(1) `161–202 ms` across `256 KB`, `1 MB`, and `5 MB` logs.
+  - Rule Quarantine & Ed25519 Signed Rules: **`5/5 (100%) PASS`**, including read-time drop of directly SQL-injected unsigned rows.
+
+Full interactive tables: https://memnos.net/benchmarks.html · Raw prediction JSONs: https://github.com/thameema/memnos/tree/master/benchmarks/results
+
+---
+
 ## Self-Maintaining Storage & Verified Backups
 
 - **`memnos optimize` (`--dry-run` / `--execute`):** Deterministically compacts wake noise, chatter, exact/near duplicates, and cold expired embeddings while **protecting** `decision`, `fix`, `incident`, and `preference` memories.

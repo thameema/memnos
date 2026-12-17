@@ -12,7 +12,8 @@ memnos gives every coding harness you use — Claude Code, Codex, Cursor, Antigr
 ## Core Capabilities
 
 - [Multi-Agent Coordination & Messaging Bus](https://memnos.net/coordination.md): Real-time `@handle` sessions, explicit `#topic` channels, owner-only `#general` broadcasts, `@inbox` handoffs, work leases, and outbound SSE push wakeups across local and remote machines.
-- [Governed Shared Memory Engine](https://memnos.net/memory.md): Hybrid semantic + lexical + cross-encoder recall, bi-temporal facts, pinned ancestor `[rules]`, contradiction/staleness checks (`reconcile_claim`), token-budgeted 2-hour delta hook injection, fresh-session checkpoints without `--resume`, `memnos optimize`, and AES-256-GCM secret vault.
+- [Governed Shared Memory Engine](https://memnos.net/memory.md): Hybrid semantic + lexical (AND-first + Unicode-preserving OR fallback) + entity-graph + Stage-2 provenance/neighbor expansion + cross-encoder recall (`mode: "standard"`, 0 query-time LLM calls; opt-in `mode: "deep"` multi-hop recall), bi-temporal supersession, pinned ancestor `[rules]`, Ed25519 signed rules & rule quarantine, contradiction/staleness checks (`reconcile_claim`), token-budgeted 2-hour delta hook injection, fresh-session checkpoints without `--resume`, `memnos optimize`, and AES-256-GCM secret vault.
+- [Verified Benchmarks (v0.2.11)](https://memnos.net/benchmarks.html): Full 10-conversation LoCoMo (`5,882/5,882` turns, 0 errors, 0 query-time LLMs): **92.21%** (`gpt-4.1`) and **87.27%** (`gpt-4o-mini`) under the verbatim Mem0/EverMemOS judge (**82.99%** / **73.83%** strict `gpt-4o`), **95.06%** Retrieval Hit@Context, `164 ms` local 6-arm recall p50, and **5/5** Ed25519 security verification. Engineering write-up at [blog-v0211-benchmarks.html](https://memnos.net/blog-v0211-benchmarks.html).
 - [Remote & Headless Agent Wakeups](https://memnos.net/headless.md): How `--backend headless` wakes non-TTY CLI agents on remote Linux servers or containers with strict `--allowed-root` guardrails, plus interactive `--backend orca` and `--backend tmux` wake daemons over Tailscale or LAN with zero inbound firewall ports.
 - [MEMNOS Desktop & Ask MEMNOS](https://memnos.net/desktop.md): Native lightweight desktop workspace (`memnos app`) for local or remote servers, featuring 1-click overnight catch-up briefings, live SSE activity streaming, conversational channel/handle management, and 1-click System Doctor.
 
@@ -22,5 +23,5 @@ memnos gives every coding harness you use — Claude Code, Codex, Cursor, Antigr
 - [CLI Reference](https://memnos.net/cli.md): Every `memnos` CLI subcommand and flag.
 - [Team Memory Architecture](https://memnos.net/team-memory.md): Namespace hierarchy, RBAC grants, and multi-machine shared server setup.
 - [Website](https://memnos.net/): Interactive overview, architecture diagrams, and desktop tour.
-- [GitHub Repository](https://github.com/thameema/memnos): Source code, releases (`v0.2.8`), issue tracker, and installers.
+- [GitHub Repository](https://github.com/thameema/memnos): Source code, releases (`v0.2.11`), reproducible benchmark artifacts (`benchmarks/results/`), issue tracker, and installers.
 - [PyPI Packages](https://pypi.org/project/memnos/): `memnos` (native platform wheels) and `memnos-sdk` (Python / LangChain / LangGraph / LlamaIndex).

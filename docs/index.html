@@ -427,6 +427,38 @@
             </div>
           </div>
         </div>
+
+        <!-- VERIFIED BENCHMARK PROOF STRIP -->
+        <div style="margin-top: 28px; padding: 24px 26px; border-radius: 16px; background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.11); display: flex; flex-direction: column; gap: 18px;">
+          <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px;">
+            <div>
+              <span class="mono" style="font-size: 11.5px; color: #c4b5fd; letter-spacing: 0.04em; text-transform: uppercase;">Verified in v0.2.11 · Full 10-Conversation LoCoMo (1,540 QAs, 0 Query-Time LLMs)</span>
+              <div style="font-size: 15px; color: #d6d6e4; margin-top: 4px;">High accuracy at scale on plain PostgreSQL — every raw prediction file checked into GitHub.</div>
+            </div>
+            <div style="display: flex; gap: 18px; flex-wrap: wrap;">
+              <a href="benchmarks.html" class="text-link" style="color: #c4b5fd;">View full benchmarks →</a>
+              <a href="blog-v0211-benchmarks.html" class="text-link" style="color: #a5a5b8;">How we built it →</a>
+            </div>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px;">
+            <div style="padding: 14px 16px; border-radius: 12px; background: rgba(99,68,232,0.14); border: 1px solid rgba(156,132,255,0.3);">
+              <div class="mono" style="font-size: 26px; font-weight: 700; color: #ffffff; line-height: 1.1;">92.2%</div>
+              <div style="font-size: 12.5px; color: #c4b5fd; margin-top: 4px;">LoCoMo (<code>gpt-4.1</code>, standard judge · 83.0% strict)</div>
+            </div>
+            <div style="padding: 14px 16px; border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09);">
+              <div class="mono" style="font-size: 26px; font-weight: 700; color: #ffffff; line-height: 1.1;">87.3%</div>
+              <div style="font-size: 12.5px; color: #a5a5b8; margin-top: 4px;">LoCoMo (<code>gpt-4o-mini</code>, 0 query LLMs · 73.8% strict)</div>
+            </div>
+            <div style="padding: 14px 16px; border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09);">
+              <div class="mono" style="font-size: 26px; font-weight: 700; color: #34d399; line-height: 1.1;">95.1%</div>
+              <div style="font-size: 12.5px; color: #a5a5b8; margin-top: 4px;">Retrieval Hit@Context (95.1% dev · 95.1% holdout)</div>
+            </div>
+            <div style="padding: 14px 16px; border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09);">
+              <div class="mono" style="font-size: 26px; font-weight: 700; color: #ffffff; line-height: 1.1;">164 ms</div>
+              <div style="font-size: 12.5px; color: #a5a5b8; margin-top: 4px;">Local 6-arm recall p50 · 5/5 Ed25519 security pass</div>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
