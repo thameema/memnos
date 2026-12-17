@@ -350,16 +350,17 @@ the answering model missed it), temporal reasoning 77.4%, multi-session 70.7%. T
 spot, disclosed: single-session *preferences* 46.7% (n=30) — preference statements aren't
 fact-shaped, and extraction underserves them today.
 
-**LoCoMo (Full 10 Conversations, `n = 1,540`, Strict `gpt-4o` Judge, 0 Query-Time LLMs):**
+**LoCoMo (Full 10 Conversations, `n = 1,540`, Fresh Single-Stretch Run on `build: 61707e5`, `5,882/5,882` turns, 0 errors):**
 
-| Run (all via live HTTP `/remember` + `/recall`, `recall_mode=standard`, **0 query-time LLMs**) | Single-Hop | Multi-Hop | Temporal | Open-Domain | **Overall** | **Hit@Context** | Predictions |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`v0.2.9` baseline** (`gpt-4o-mini`, `baseline` prompt, default budget) | 69.8% | 27.3% | 50.5% | 32.3% | **55.7%** | — | [`locomo-v0.2.9-http.json`](benchmarks/results/locomo-v0.2.9-http.json) |
-| **Engine + 4× context budget** (`gpt-4o-mini`, identical `baseline` prompt, `budget: "auto"`) | 79.0% | 37.2% | 68.2% | 37.5% | **66.5%** *(+10.8 pp)* | **95.3%** | [`locomo-v0.2.11-zero-llm-baseline-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-baseline-4omini.json) |
-| **Zero-LLM + `gpt-4o-mini`** (`neutral` prompt, `budget: "auto"`) | 85.9% | 51.1% | 68.5% | 43.8% | **73.3%** *(+17.6 pp)* | **95.3%** | [`locomo-v0.2.11-zero-llm-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-4omini.json) |
-| **Zero-LLM + `gpt-4.1` calling agent** (`neutral` prompt, `budget: "auto"`) | **89.3%** | **63.5%** | **84.1%** | **68.8%** | **82.2%** *(+26.6 pp)* | **95.3%** | [`locomo-v0.2.11-zero-llm-41.json`](benchmarks/results/locomo-v0.2.11-zero-llm-41.json) |
+| Run (live HTTP `/remember` + `/recall`, `budget: "auto"`) | Query LLMs | **Strict `gpt-4o` Judge** | **Mem0 / EverMemOS `gpt-4o-mini` Judge** | **Hit@Context** | Predictions |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`v0.2.9` baseline** (`gpt-4o-mini`, `baseline` prompt, 961 tok) | **0** | **55.7%** | — | — | [`locomo-v0.2.9-http.json`](benchmarks/results/locomo-v0.2.9-http.json) |
+| **Engine + 4× budget** (`gpt-4o-mini`, identical `baseline` prompt) | **0** | **67.1%** *(+11.4 pp)* | **79.0%** | **95.0%** | [`locomo-v0.2.11-zero-llm-baseline-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-baseline-4omini.json) |
+| **Zero-LLM `standard` + `gpt-4o-mini`** (`neutral` prompt) | **0** | **73.8%** *(+18.2 pp)* | **87.3%** *(Single-Hop `94.7%`, Multi-Hop `85.1%`)* | **95.1%** | [`locomo-v0.2.11-zero-llm-4omini.json`](benchmarks/results/locomo-v0.2.11-zero-llm-4omini.json) |
+| **Zero-LLM `standard` + `gpt-4.1`** (`neutral` prompt) | **0** | **83.0%** *(+27.3 pp)* | **92.2%** *(Single-Hop `96.3%`, Multi-Hop `90.8%`, Temporal `87.9%`)* | **95.0%** | [`locomo-v0.2.11-zero-llm-41.json`](benchmarks/results/locomo-v0.2.11-zero-llm-41.json) |
+| **Opt-in `mode: "deep"` + `gpt-4.1`** (`neutral` prompt) | 1–2 | **82.0%** | **92.1%** *(Open-Domain `80.2%`, +5.2 pp)* | **94.6%** | [`locomo-v0.2.11-deep-41.json`](benchmarks/results/locomo-v0.2.11-deep-41.json) |
 
-*Holdout validation (`s3..s9`, `n=1,155`, not used for tuning): **95.1% Hit@Context**, **72.0%** (`gpt-4o-mini`) and **81.6%** (`gpt-4.1`) — tracking within 2.6–4.9 pp of dev (`s0..s2`, `n=385`). Mean context is `3,947` tokens under opt-in `budget: "auto"` (vs `26k+` full conversation). Every prediction file is published under [`benchmarks/results/`](benchmarks/results/).*
+*Holdout validation (`s3..s9`, `n=1,155`, not used for tuning): **95.0%–95.1% Hit@Context** (`94.8%–95.1%` dev), **86.2%** (`gpt-4o-mini`) and **91.3%** (`gpt-4.1`) under the verbatim Mem0/EverMemOS judge (`72.5%` / `81.9%` strict `gpt-4o`). Mean context is `3,938` tokens (vs `26k+` full conversation). Every raw prediction file and [`regrade_judge.py`](benchmarks/regrade_judge.py) are checked into [`benchmarks/`](benchmarks/README.md).*
 
 We care more about *credibility* than a big headline:
 
@@ -450,7 +451,7 @@ memnos is **`v0.2.10+`** and actively evolving. Honest scope, so you don't find 
 - **Capture guarantees vary by client.** Deterministic only via Claude Code hooks or the
   proxy; plain MCP capture depends on the model choosing to call the tools (see
   [Integrations](#integrations)).
-- **Benchmarked, not magic.** **78.4%** on LongMemEval (`500q`), **73.3%** (`gpt-4o-mini`) / **82.2%** (`gpt-4.1`) on full 10-conversation LoCoMo (`1,540q`, strict `gpt-4o` judge, **95.3% Retrieval Hit@Context**, **0 query-time LLMs**) — published with full dev/holdout splits and raw per-question predictions because judge prompts and calling-agent models move headlines substantially.
+- **Benchmarked, not magic.** **78.4%** on LongMemEval (`500q`); on full 10-conversation LoCoMo (`1,540q`, **0 query-time LLMs**, `95.1%` Retrieval Hit@Context): **87.3%** (`gpt-4o-mini`) / **92.2%** (`gpt-4.1`) under the verbatim Mem0/EverMemOS `gpt-4o-mini` judge (**73.8%** / **83.0%** under our strict `gpt-4o` judge) — published with full dev/holdout splits and raw per-question predictions because judge prompts and calling-agent models move headlines substantially.
 
 ---
 

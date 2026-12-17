@@ -61,41 +61,45 @@ dates/order) and **open-domain** (world knowledge grounded in the conversation).
 
 ## Latest result
 
-### Full 10-Conversation Single-Binary HTTP Runs (`2026-12-16`, n = 1,540, 0 Query-Time LLMs)
+### Full 10-Conversation Single-Stretch HTTP Runs (`2026-12-17`, build `61707e5`, n = 1,540, `5,882/5,882` turns, 0 errors)
 
-All runs below execute directly against the shipping `memnos` HTTP server (`POST /remember` + `POST /episode/segment` + `POST /consolidate` + `POST /recall`) via [`locomo_v029_http.py`](locomo_v029_http.py) with **zero query-time LLM calls** (`recall_mode=standard`), `gpt-4o-mini` ingestion extraction (`Conversation` profile + 3-turn prior-session coreference window), `text-embedding-3-small` (1536-d), local ONNX cross-encoder reranking, and the strict **`gpt-4o` judge**.
+All runs below executed in **one continuous stretch from a fresh, empty PostgreSQL 16 + `pgvector` database** against the shipping `memnos` HTTP server (`POST /remember` + `POST /episode/segment` + `POST /consolidate` + `POST /recall`, `build: 61707e5`) via [`locomo_v029_http.py`](locomo_v029_http.py). Ingest used `gpt-4o-mini` (`Conversation` profile + 3-turn coreference window) and `text-embedding-3-small` (1536-d) with local ONNX cross-encoder reranking.
 
-We publish **every ablation transparently** — including an identical `baseline` answer-prompt control (`--prompt-mode baseline`) so you can inspect the impact of the opt-in `budget: "auto"` retrieval configuration (`max_chars=16000`, `max_tokens=300`, `Conversation` profile, summarized episodes) separately from prompt neutrality and calling-agent model strength, plus a **Dev (`s0..s2`, n=385) vs. Holdout (`s3..s9`, n=1,155)** split where holdout conversations were not used for tuning:
+Every run is dual-graded and published transparently under **both** judges:
+1. **Strict `gpt-4o` judge** — our conservative internal bar (penalizes partial/wording mismatches).
+2. **Verbatim Mem0 / EverMemOS `gpt-4o-mini` judge** ([`regrade_judge.py`](regrade_judge.py)) — the exact open-source `ACCURACY_PROMPT` used by published LoCoMo leaderboards, enabling direct judge-matched comparison.
 
-| Run (all strict `gpt-4o` judge, `recall_mode=standard`, 0 query-time LLMs) | Single-Hop (841) | Multi-Hop (282) | Temporal (321) | Open-Domain (96) | **Overall (1,540)** | Dev `s0..s2` (385) | **Holdout `s3..s9` (1,155)** | Avg Context | Raw Predictions |
+| Run (`build: 61707e5`, `budget: "auto"`, `max_chars=16000`) | Query LLMs | Single-Hop (841) *(Strict / Mem0)* | Multi-Hop (282) *(Strict / Mem0)* | Temporal (321) *(Strict / Mem0)* | Open-Domain (96) *(Strict / Mem0)* | **Overall — Strict `gpt-4o`** | **Overall — Mem0 `gpt-4o-mini` Judge** | Holdout `s3..s9` *(n=1,155, Mem0)* | Raw Predictions |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`v0.2.9` baseline** (`gpt-4o-mini`, `baseline` prompt, default budget) | 69.8% (587) | 27.3% (77) | 50.5% (162) | 32.3% (31) | **55.65% (857)** | — | — | 961 tok | [`locomo-v0.2.9-http.json`](results/locomo-v0.2.9-http.json) |
-| **Engine + 4× context budget** (`gpt-4o-mini`, identical `baseline` prompt, `budget: "auto"`) | 78.95% (664) | 37.23% (105) | 68.22% (219) | 37.50% (36) | **66.49% (1,024)** *(+10.84 pp)* | 68.57% | **65.80%** | 3,947 tok | [`locomo-v0.2.11-zero-llm-baseline-4omini.json`](results/locomo-v0.2.11-zero-llm-baseline-4omini.json) |
-| **Zero-LLM + `gpt-4o-mini`** (`neutral` prompt, `budget: "auto"`) | 85.85% (722) | 51.06% (144) | 68.54% (220) | 43.75% (42) | **73.25% (1,128)** *(+17.60 pp)* | 76.88% | **72.03%** | 3,947 tok | [`locomo-v0.2.11-zero-llm-4omini.json`](results/locomo-v0.2.11-zero-llm-4omini.json) |
-| **Zero-LLM + `gpt-4.1` calling agent** (`neutral` prompt, `budget: "auto"`) | **89.30% (751)** | **63.48% (179)** | **84.11% (270)** | **68.75% (66)** | **82.21% (1,266)** *(+26.56 pp)* | 84.16% | **81.56%** | 3,947 tok | [`locomo-v0.2.11-zero-llm-41.json`](results/locomo-v0.2.11-zero-llm-41.json) |
+| **`v0.2.9` baseline** (`gpt-4o-mini`, `baseline` prompt, 961 tok) | **0** | 69.8% / — | 27.3% / — | 50.5% / — | 32.3% / — | **55.65%** | — | — | [`locomo-v0.2.9-http.json`](results/locomo-v0.2.9-http.json) |
+| **Engine + 4× budget** (`gpt-4o-mini`, identical `baseline` prompt) | **0** | 79.6% / 88.5% | 36.9% / 70.6% | 70.4% / 72.6% | 35.4% / 41.7% | **67.08%** *(+11.4 pp)* | **78.96%** | 77.92% | [`locomo-v0.2.11-zero-llm-baseline-4omini.json`](results/locomo-v0.2.11-zero-llm-baseline-4omini.json) |
+| **Zero-LLM `standard` + `gpt-4o-mini`** (`neutral` prompt) | **0** | 86.4% / 94.7% | 50.0% / 85.1% | 71.0% / 78.8% | 42.7% / 57.3% | **73.83%** *(+18.2 pp)* | **87.27%** *(Dev 90.4%)* | **86.23%** | [`locomo-v0.2.11-zero-llm-4omini.json`](results/locomo-v0.2.11-zero-llm-4omini.json) |
+| **Zero-LLM `standard` + `gpt-4.1`** (`neutral` prompt) | **0** | **90.8% / 96.3%** | 63.1% / **90.8%** | **83.8% / 87.9%** | **69.8%** / 75.0% | **82.99%** *(+27.3 pp)* | **92.21%** *(Dev 94.8%)* | **91.34%** | [`locomo-v0.2.11-zero-llm-41.json`](results/locomo-v0.2.11-zero-llm-41.json) |
+| **Opt-in `mode: "deep"` + `gpt-4.1`** (`neutral` prompt) | 1–2 | 89.9% / 96.2% | **63.5%** / 89.0% | 82.2% / **87.9%** | 66.7% / **80.2%** | **82.01%** | **92.14%** *(Dev 95.1%)* | **91.17%** | [`locomo-v0.2.11-deep-41.json`](results/locomo-v0.2.11-deep-41.json) |
 
-#### Retrieval Recall Telemetry (`Hit@Context` across all 1,540 questions, 0 query-time LLMs)
+#### Retrieval Recall Telemetry (`Hit@Context` across all 1,540 questions, `mode: "standard"`, 0 query-time LLMs)
 
 Measured deterministically against LoCoMo gold evidence turn IDs (`source_ref`) before the answering LLM runs:
 
 | Category (n) | **Hit@Context (ANY gold turn)** | **Hit@Context (ALL gold turns)** | Hit@Pool (ANY / ALL) |
 | :--- | :---: | :---: | :---: |
-| **Single-Hop** (`841`) | **96.79%** | **95.24%** | 97.15% / 95.84% |
-| **Temporal** (`321`) | **97.82%** | **95.64%** | 97.82% / 96.26% |
-| **Multi-Hop** (`282`) | **94.68%** | **54.26%** | 95.39% / 56.03% |
-| **Open-Domain** (`96`) | **75.00%** | **55.21%** | 75.00% / 55.21% |
-| **All 10 Conversations (`1,540`)** | **95.26%** *(Dev 95.84% · **Holdout 95.06%**)* | **85.32%** | **95.58% / 86.04%** |
+| **Single-Hop** (`841`) | **97.38%** | **95.72%** | **97.62% / 95.96%** |
+| **Temporal** (`321`) | **96.88%** | **95.02%** | **96.88% / 95.02%** |
+| **Multi-Hop** (`282`) | **93.62%** | **54.61%** *(56.03% in `deep`)* | **93.62% / 56.03%** |
+| **Open-Domain** (`96`) | **72.92%** | **52.08%** *(53.12% in `deep`)* | **72.92% / 52.08%** |
+| **All 10 Conversations (`1,540`)** | **95.06%** *(Dev **95.06%** · Holdout **95.06%**)* | **85.32%** | **95.19% / 85.71%** |
 
 > **Honest engineering & methodology notes:**
-> 1. **Official LoCoMo category mapping corrected:** The earlier `v0.2.9` and `2026-06-09` tables swapped the four category labels relative to LoCoMo's integer schema (`1 = multi-hop [282]`, `2 = temporal [321]`, `3 = open-domain [96]`, `4 = single-hop [841]`). The table above aligns every row — including `v0.2.9` — to the true LoCoMo categories.
-> 2. **What actually moved the score (all general-purpose engine upgrades, zero dataset hacks):**
+> 1. **Official LoCoMo category mapping corrected:** The earlier `v0.2.9` and `2026-06-09` tables swapped the four category labels relative to LoCoMo's integer schema (`1 = multi-hop [282]`, `2 = temporal [321]`, `3 = open-domain [96]`, `4 = single-hop [841]`). Every row above is aligned to the true LoCoMo categories.
+> 2. **What moved the score (general-purpose engine upgrades, zero dataset hacks):**
 >    - **Lexical FTS arm resurrection:** `websearch_to_tsquery` previously ANDed every word in multi-word natural-language questions, returning 0 FTS rows on the vast majority of conversational queries. Adding an AND-first + Unicode-preserving stemmed OR fallback restored full lexical recall across `semantic`, `raw_turns`, and `episodic`.
 >    - **Historical `observed_at` + explicit `Conversation` extraction + 3-turn context window:** `POST /remember` now accepts historical `observed_at`, optional `source_ref`, and opt-in `profile: "conversation"` with prior-session coreference resolution and deterministic relative-date grounding.
->    - **Token-based predicate supersession:** Replaced substring cue matching in predicate supersession (which previously caused false-positive supersessions on predicates like `encourages` / `delivered_to` / `manages_team`).
->    - **Zero-LLM Stage-2 expansion + opt-in balanced context budgeting (`budget: "auto"`):** Provenance-linked turns, `±1` adjacent session turns via indexed `LATERAL` lookup, predicate-sibling facts, 2nd-hop bridge entities, and chronologically deduplicated entity `[profile]` rollups (wrapped in untrusted `<memnos:peer_memory>` envelopes for peer-authored items) are scored into the cross-encoder rerank head and allocated balanced budgets alongside summarized session episodes (`~3,947` avg tokens vs `26k+` full conversation). Note: `POST /recall` also exposes an experimental opt-in `mode: "deep"` (query decomposition); all runs above use the default `mode: "standard"` with **0 query-time LLM calls**.
-> 3. **Dev vs. Holdout split:** Tuning was performed only on conversations `s0..s2` (`n=385`); holdout `s3..s9` (`n=1,155`) was held out until final evaluation and tracks within `2.6–4.9 pp` of dev (`95.06%` vs `95.84%` Hit@Context; within sampling variance at `n=385`).
-> 4. **Ingest & build provenance notes:** During the full 10-conversation ingest (`5,882` turns), 1 turn (`s0/session_8`) failed on a transient OpenAI HTTP 503 (`server_is_overloaded`; `5,881/5,882` turns ingested cleanly). All 3 runs evaluated the exact same ingested database with summarized episodes (`--skip-ingest` reused the summarized DB for the `baseline` and `gpt-4.1` passes, so those two artifacts record `summarize_episodes: false` on their CLI flags). All three prediction files record `build: ad2296e` because they were produced by the release binary compiled from the `feat/sota-retrieval-engine` working tree on top of `ad2296e` prior to commit.
-> 5. **Latency:** Mean `/recall` server p50 was `1,499–1,551 ms` under 12 concurrent benchmark workers (OpenAI `text-embedding-3-small` network RTT + cross-encoder reranking 32 candidates in `budget: "auto"` mode). Default / hook local-neural recall keeps `max_cap = 16` and re-measured at **`p50 = 160 ms` (`p95 = 189 ms`)** with **`5/5 (100%)`** security checks passing on the updated binary.
+>    - **Token-based predicate supersession:** Replaced substring cue matching in predicate supersession (eliminating false-positive supersessions on predicates like `encourages` / `delivered_to` / `manages_team`).
+>    - **Zero-LLM Stage-2 expansion + opt-in balanced context budgeting (`budget: "auto"`):** Provenance-linked turns, `±1` adjacent session turns via indexed `LATERAL` lookup, predicate-sibling facts, 2nd-hop bridge entities, and chronologically deduplicated entity `[profile]` rollups (wrapped in untrusted `<memnos:peer_memory>` envelopes for peer-authored items) are scored into the cross-encoder rerank head alongside summarized session episodes (`~3,938` avg tokens vs `26k+` full conversation).
+>    - **Opt-in `mode: "deep"` (`memnos recall --deep`, MCP `recall(mode="deep")`, Desktop Ask MEMNOS):** Adds parallel multi-query decomposition + a Round-2 sufficiency & missing-hop check. On LoCoMo, `mode: "deep"` lifted **Open-Domain by +5.2 pp** (`75.0% → 80.2%`, Mem0 judge) and Multi-Hop `Hit@ALL` (`54.6% → 56.0%`), while proving that **0-LLM `mode: "standard"`** already hits **92.21%** overall (`82.99%` strict `gpt-4o`) at 2.4× lower latency (`1,539 ms` vs `3,690 ms`) and `$0` query-time LLM cost.
+> 3. **Dev vs. Holdout split:** Tuning used only conversations `s0..s2` (`n=385`); holdout `s3..s9` (`n=1,155`) was held out until final evaluation. On the fresh `61707e5` standard runs, `Hit@Context` is `94.81%–95.06%` dev vs `94.98%–95.06%` holdout (`95.06%` / `95.06%` on `gpt-4o-mini`), and QA accuracy tracks within `3.5–4.2 pp` under the Mem0 judge (`3.7–5.5 pp` under the strict `gpt-4o` judge — within sampling variance at `n=385`).
+> 4. **Clean single-stretch provenance:** All `5,882/5,882` turns ingested with **0 errors** into one fresh PG16 database on `build: 61707e5`. Every prediction artifact records `build: 61707e5`, per-question `judge_pass` (strict `gpt-4o`), `mem0_judge_pass` (verbatim Mem0/EverMemOS `gpt-4o-mini`), and `hit_any_ctx` / `hit_all_ctx`.
+> 5. **Zero-regression default/hook latency:** Verified on `build: 61707e5` in [`results/v0.2.11-engine-bench.json`](results/v0.2.11-engine-bench.json) — default local-neural recall keeps `max_cap = 16`, 0 query-time LLMs, and **5/5 (100%)** Ed25519/quarantine security checks passing.
 
 ### Legacy Python Reference Run (`2026-06-09`, n = 1,542)
 
