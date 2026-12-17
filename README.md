@@ -437,7 +437,7 @@ namespace, and provenance links trace facts back to the turns they came from.
 
 ## Status & limitations
 
-memnos is **`v0.2.10+`** and actively evolving. Honest scope, so you don't find out the hard way:
+memnos is **`v0.2.11`** and actively evolving. Honest scope, so you don't find out the hard way:
 
 - **Single-org in OSS.** Namespaces and ACLs within one deployment — multi-tenant workspaces and managed hosting are coming in [Memnos Cloud](https://memnos.net/pricing.html#cloud-access).
 - **Local-first.** Binds `127.0.0.1` by default; use Tailscale, WireGuard, or a TLS reverse proxy for remote access.
