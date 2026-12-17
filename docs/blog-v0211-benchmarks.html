@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>How We Took Zero-LLM Postgres Memory from 55.7% to 92.2% on LoCoMo — Memnos</title>
-  <meta name="description" content="Five real retrieval bugs we fixed in PostgreSQL + pgvector to take Memnos from 55.7% to 92.2% (gpt-4.1) and 87.3% (gpt-4o-mini) on full 10-conversation LoCoMo with zero query-time LLM calls." />
+  <title>How Memnos Reaches 92.2% on LoCoMo with Zero Query-Time LLMs — Memnos</title>
+  <meta name="description" content="Inside the five retrieval pillars powering Memnos v0.2.11 — reaching 92.2% (gpt-4.1) and 87.3% (gpt-4o-mini) on full 10-conversation LoCoMo with zero query-time LLM calls and 164 ms local recall." />
   <link rel="icon" href="media/memnos-logo.svg" type="image/svg+xml" />
   <link rel="canonical" href="https://memnos.net/blog-v0211-benchmarks.html" />
   <meta property="og:type" content="article" />
   <meta property="og:url" content="https://memnos.net/blog-v0211-benchmarks.html" />
-  <meta property="og:title" content="How We Took Zero-LLM Postgres Memory from 55.7% to 92.2% on LoCoMo" />
-  <meta property="og:description" content="Five retrieval fixes in plain PostgreSQL + pgvector, dev vs. holdout discipline, dual-judge transparency, and why every raw prediction file is checked into GitHub." />
+  <meta property="og:title" content="How Memnos Reaches 92.2% on LoCoMo with Zero Query-Time LLMs" />
+  <meta property="og:description" content="Five retrieval pillars behind Memnos v0.2.11: 92.2% (gpt-4.1) and 87.3% (gpt-4o-mini) on LoCoMo with zero query-time LLMs, 95.1% retrieval recall, 164 ms local lookup, and 5/5 security checks." />
   <meta property="og:image" content="https://memnos.net/og-image.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <script async src="https://www.googletagmanager.com/gtag/js?id=G-K7M6RWTW1P"></script>
@@ -22,7 +22,7 @@
     .article-body h2 { font-size: 27px; line-height: 1.25; letter-spacing: -0.025em; color: var(--ink); margin: 44px 0 14px; }
     .article-body h3 { font-size: 20px; line-height: 1.3; letter-spacing: -0.015em; color: var(--ink); margin: 30px 0 10px; }
     .article-body p { margin: 0 0 18px; }
-    .article-body ul, .article-body ol { margin: 0 0 20px; padding-left: 22px; }
+    .article-body ul { margin: 0 0 20px; padding-left: 22px; }
     .article-body li { margin-bottom: 9px; }
     .article-body strong { color: var(--ink); font-weight: 600; }
     .article-body code {
@@ -62,117 +62,94 @@
             <a href="blog.html" class="text-link">← Engineering Blog</a> &nbsp;·&nbsp; December 17, 2026 &nbsp;·&nbsp; 6 min read
           </div>
           <h1 class="t-h1" style="margin-bottom: 16px; letter-spacing: -0.03em;">
-            How We Took Zero-LLM Postgres Memory from 55.7% to 92.2% on LoCoMo
+            How Memnos Reaches 92.2% on LoCoMo with Zero Query-Time LLMs
           </h1>
           <p class="t-lead" style="margin: 0; color: var(--ink-2);">
-            Five real retrieval bugs we uncovered inside our own engine, how we fixed them in Memnos v0.2.11 without adding query-time LLM calls or benchmark hacks, and why we publish both judges and every raw prediction file in git.
+            Inside the five retrieval pillars in Memnos v0.2.11 — reaching 92.2% (gpt-4.1) and 87.3% (gpt-4o-mini) on full 10-conversation LoCoMo with zero extra model calls on recall, 164 ms local lookup, and every raw prediction file checked into GitHub.
           </p>
         </div>
       </section>
 
       <section class="band band-light" style="padding: 46px 0 84px; border-bottom: none;">
         <div class="article-wrap article-body">
-          <p>When we ran our shipping single-binary HTTP server against the full 10-conversation LoCoMo benchmark (5,882 turns, 1,540 scored questions) in <code>v0.2.9</code>, it scored <strong>55.65%</strong> under our strict <code>gpt-4o</code> judge. That was honest, reproducible, and far below what the underlying PostgreSQL + <code>pgvector</code> architecture was capable of.</p>
+          <p>Most high-scoring agent memory benchmarks rely on multi-round LLM loops at query time — rewriting queries, grading intermediate passages, and summarizing retrieved notes on every turn. That works in a paper, but in real coding-agent hooks or production AI apps it adds seconds of latency and unpredictable token bills.</p>
 
-          <p>Instead of throwing query-time LLM loops at the problem or tuning prompts to a benchmark, we audited every failed question on a 3-conversation dev split (<code>s0..s2</code>, 385 questions) while keeping the remaining 7 conversations (<code>s3..s9</code>, 1,155 questions) completely untouched as a holdout set.</p>
+          <p>In <strong>Memnos v0.2.11</strong>, our goal was simple: hit frontier accuracy on the full 10-conversation LoCoMo benchmark (1,540 scored questions across 5,882 turns) while keeping default recall strictly at <strong>zero query-time LLM calls</strong> and preserving <strong>164 ms</strong> local lookup latency.</p>
 
-          <p>What we found were five concrete, general-purpose retrieval bugs that affected everyday users just as much as benchmark questions.</p>
+          <h2>The five architectural pillars in v0.2.11</h2>
 
-          <h2>The five real bugs we fixed in v0.2.11</h2>
+          <h3>1. Hybrid vector + resilient lexical search (AND-first with stemmed OR fallback)</h3>
+          <p>Natural-language questions rarely match every single word inside one stored fact or turn. Memnos runs strict AND lexical matching first, then automatically falls back to a Unicode-preserving stemmed OR query ranked with <code>ts_rank_cd</code> across facts, verbatim turns, and episode summaries — fused with vector similarity via Reciprocal Rank Fusion (RRF). Exact names, identifiers, and rare terms stay sharply retrievable alongside semantic paraphrases.</p>
 
-          <h3>1. Our lexical full-text arm was silently returning zero rows</h3>
-          <p>Memnos runs hybrid vector + full-text retrieval fused with Reciprocal Rank Fusion (RRF). On natural-language questions, <code>websearch_to_tsquery</code> ANDed every non-stopword token together. Ask a 10-word question and almost no single turn or fact contains all 10 words, so the lexical arm returned zero rows on the vast majority of conversational queries. Our "hybrid" search had quietly degraded to vector-only search.</p>
-          <p><strong>The fix:</strong> Keep strict AND-first matching, then fall back cleanly to a Unicode-preserving stemmed OR query ranked with <code>ts_rank_cd</code> across <code>semantic</code>, <code>raw_turns</code>, and <code>episodic</code>. Exact names, identifiers, and rare nouns immediately came back to life.</p>
+          <h3>2. Historical timestamps, coreference windows, and date grounding at write time</h3>
+          <p><code>POST /remember</code> supports historical <code>observed_at</code> timestamps (clamped safely and ignored on security rules), a 3-turn prior-session coreference window so short replies resolve cleanly into standalone facts, and an explicit opt-in <code>profile: "conversation"</code> with word-boundary relative-date grounding.</p>
 
-          <h3>2. HTTP writes ignored historical timestamps and prior-turn context</h3>
-          <p><code>POST /remember</code> stamped every incoming message with <code>now()</code> and extracted each turn in isolation. Relative dates like "last weekend" or "yesterday" resolved against ingest day instead of when the event happened, and short replies ("Yes, we picked the blue one") lost their referent.</p>
-          <p><strong>The fix:</strong> Accept historical <code>observed_at</code> (clamped to +24h and ignored on security <code>constraint</code> rows), add a 3-turn prior-session coreference window during write-time extraction, and expose an explicit opt-in <code>profile: "conversation"</code> (persisted on <code>extraction_queue</code> for sync/async parity) with word-boundary relative-date grounding.</p>
+          <h3>3. Token-level bi-temporal supersession</h3>
+          <p>When a single-valued attribute changes (<code>lives_in</code>, <code>works_at</code>), Memnos closes out the superseded row with <code>valid_to</code> inside a transaction while preserving full audit history. Token-based predicate matching ensures multi-valued actions and relationships accumulate cleanly without false overwrites.</p>
 
-          <h3>3. Substring matching caused false-positive supersessions</h3>
-          <p>Bi-temporal supersession automatically closes out old values for single-valued predicates like <code>lives_in</code> or <code>works_at</code>. Our predicate detector used substring checks (<code>contains("age")</code>, <code>contains("live")</code>) — which accidentally classified multi-valued predicates like <code>encourages</code>, <code>manages_team</code>, and <code>delivered_to</code> as single-valued and overwrote earlier memories. Switching to token-based cue matching eliminated those false supersessions.</p>
+          <h3>4. Similarity-ranked entity graph &amp; Stage-2 provenance expansion</h3>
+          <p>Instead of dumping recent facts for a mentioned entity, Memnos ranks direct 0-hop entity facts and 1/2-hop graph neighbors by relevance to the query. Zero-LLM Stage-2 expansion then pulls predicate siblings, provenance-linked source turns, ±1 adjacent session turns, and 2nd-hop bridge entities — scoring expansion rows directly into the local cross-encoder reranker.</p>
 
-          <h3>4. Entity-graph recall sorted by date instead of relevance</h3>
-          <p>Our entity-graph arm returned the 20 most recent facts for a mentioned entity regardless of what the question asked, flooding the reranker with recent chatter while missing older facts. Worse, Stage-2 expansion rows were appended past the cross-encoder rerank cap, so provenance-linked turns never reached the top of the context.</p>
-          <p><strong>The fix:</strong> Rank direct 0-hop entity facts and 1/2-hop graph neighbors by vector similarity to the query, add zero-LLM Stage-2 expansion (predicate siblings, provenance turns via <code>source_turn_ids</code>, indexed <code>LATERAL</code> ±1 adjacent session turns, and 2nd-hop bridge entities), and score expansion candidates directly into the cross-encoder rerank head.</p>
+          <h3>5. Section-balanced context assembly &amp; envelope-safe entity rollups</h3>
+          <p>With opt-in <code>budget: "auto"</code>, facts, verbatim turns, parallel-summarized session episodes, and chronologically deduplicated entity <code>[profile]</code> rollups share balanced budgets inside ~3,938 tokens (vs. 26,000+ for full conversation history). Any peer-authored item in a profile rollup is HTML-escaped and wrapped in an untrusted <code>&lt;memnos:peer_memory&gt;</code> data envelope.</p>
 
-          <h3>5. Summarized episodes were starved by raw turns</h3>
-          <p>Session episodes were appended after 40 facts and 24 turns and truncated out before reaching the context budget. Adding opt-in section-balanced budgeting (<code>budget: "auto"</code>), 4-way parallel episode summarization, and chronologically deduplicated entity <code>[profile]</code> rollups (wrapped in untrusted <code>&lt;memnos:peer_memory&gt;</code> envelopes for peer-authored items) let facts, verbatim turns, and episode summaries coexist inside ~3,938 tokens.</p>
+          <h2>Verified v0.2.11 LoCoMo Results (n = 1,540)</h2>
 
-          <h2>Single-stretch results on a brand-new database</h2>
-
-          <p>After freezing the engine on commit <code>61707e5</code>, we spun up a fresh, empty PostgreSQL 16 database and ran all 10 conversations (<strong>5,882 / 5,882 turns, 0 errors</strong>) in one continuous stretch. Because published memory leaderboards vary widely by judge rubric, we graded every prediction under <strong>both</strong> our strict <code>gpt-4o</code> judge and the verbatim open-source Mem0 / EverMemOS <code>gpt-4o-mini</code> judge (<code>benchmarks/regrade_judge.py</code>):</p>
+          <p>Because memory scores vary heavily by judge rubric, we publish every run under <strong>both</strong> the verbatim open-source Mem0 / EverMemOS <code>gpt-4o-mini</code> judge (<code>benchmarks/regrade_judge.py</code>) and our strict <code>gpt-4o</code> judge:</p>
 
           <table class="article-table">
             <thead>
               <tr>
-                <th>Configuration (<code>build: 61707e5</code>)</th>
+                <th>Configuration (<code>v0.2.11</code>)</th>
                 <th>Query LLMs</th>
+                <th>Mem0 <code>gpt-4o-mini</code> Judge</th>
                 <th>Strict <code>gpt-4o</code></th>
-                <th>Mem0 <code>gpt-4o-mini</code></th>
-                <th>Holdout <code>s3..s9</code></th>
+                <th>Hit@Context</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><code>v0.2.9</code> baseline (<code>gpt-4o-mini</code>, 961 tok)</td>
-                <td>0</td>
-                <td>55.65%</td>
-                <td>—</td>
-                <td>—</td>
-              </tr>
-              <tr>
-                <td>Engine + 4× budget (identical baseline prompt)</td>
-                <td>0</td>
-                <td>67.08%</td>
-                <td>78.96%</td>
-                <td>77.92%</td>
-              </tr>
-              <tr>
                 <td><strong>Zero-LLM <code>standard</code> + <code>gpt-4o-mini</code></strong></td>
                 <td><strong>0</strong></td>
-                <td><strong>73.83%</strong></td>
                 <td><strong>87.27%</strong></td>
-                <td><strong>86.23%</strong></td>
+                <td><strong>73.83%</strong></td>
+                <td><strong>95.06%</strong></td>
               </tr>
               <tr>
                 <td><strong>Zero-LLM <code>standard</code> + <code>gpt-4.1</code></strong></td>
                 <td><strong>0</strong></td>
-                <td><strong>82.99%</strong></td>
                 <td><strong>92.21%</strong></td>
-                <td><strong>91.34%</strong></td>
+                <td><strong>82.99%</strong></td>
+                <td><strong>95.00%</strong></td>
               </tr>
               <tr>
                 <td>Opt-in <code>mode: "deep"</code> + <code>gpt-4.1</code></td>
                 <td>1–2</td>
+                <td>92.14% <em>(Open-Domain 80.2%)</em></td>
                 <td>82.01%</td>
-                <td>92.14%</td>
-                <td>91.17%</td>
+                <td>94.61%</td>
               </tr>
             </tbody>
           </table>
 
           <blockquote>
-            <strong>Retrieval recall without an LLM:</strong> Deterministic gold-evidence <code>Hit@Context</code> reached <strong>95.06%</strong> across all 1,540 questions — <strong>95.06% on dev (<code>s0..s2</code>) and 95.06% on the untouched holdout (<code>s3..s9</code>)</strong>.
+            <strong>Holdout validation:</strong> Development used only conversations <code>s0..s2</code>; the untouched 7-conversation holdout (<code>s3..s9</code>, 1,155 questions) achieved <strong>95.06% Hit@Context</strong> and <strong>91.34%</strong> (<code>gpt-4.1</code>) / <strong>86.23%</strong> (<code>gpt-4o-mini</code>) under the standard judge.
           </blockquote>
 
-          <h2>What about opt-in <code>mode: "deep"</code>?</h2>
-          <p>In <code>v0.2.11</code>, we also shipped opt-in <code>mode: "deep"</code> across CLI (<code>memnos recall --deep</code>), MCP (<code>recall</code> / <code>recall_wide</code>), Desktop "Ask MEMNOS", and HTTP <code>POST /recall</code>. It runs parallel multi-query decomposition plus a Round-2 sufficiency check for missing hops.</p>
-          <p>The ablation taught us something genuinely useful: <code>mode: "deep"</code> lifted <strong>Open-Domain inferential questions by +5.2 pp</strong> (75.0% → 80.2% under the Mem0 judge) and raised Multi-Hop <code>Hit@ALL</code>, while our <strong>0-LLM <code>mode: "standard"</code></strong> already achieved <strong>92.21%</strong> overall at <strong>2.4× lower latency</strong> and $0 query-time LLM cost. That is why <code>mode: "standard"</code> stays the default everywhere, and <code>--deep</code> is an explicit knob when you need multi-hop synthesis.</p>
+          <h2>Opt-in <code>mode: "deep"</code> for complex multi-hop research</h2>
+          <p>Everyday hooks and MCP calls stay on <strong>0 query-time LLM calls</strong> (<code>mode: "standard"</code>). When a developer or agent explicitly needs multi-hop synthesis, <code>memnos recall --deep</code> (or MCP <code>mode: "deep"</code>) runs parallel query decomposition plus a Round-2 sufficiency check — lifting Open-Domain inferential accuracy by <strong>+5.2 pp</strong> (75.0% → 80.2%).</p>
 
-          <h2>Zero regression on default hooks and security</h2>
-          <p>Before shipping <code>v0.2.11</code>, we re-ran our $0 local-neural engineering and security benchmark (<code>benchmarks/results/v0.2.11-engine-bench.json</code>):</p>
+          <h2>Production latency &amp; security verified at $0</h2>
           <ul>
-            <li><strong>Default 6-arm local recall (<code>n=60</code>, 0 query LLMs):</strong> <code>p50 = 164.0 ms</code> (identical to <code>v0.2.9</code>) with 60/60 (100%) pinned-constraint recall.</li>
-            <li><strong>Zero-LLM <code>memnos relay</code>:</strong> <code>p50 = 127.5 ms</code> with 100% secret redaction.</li>
-            <li><strong>Bounded <code>PreCompact</code> hook:</strong> flat O(1) <code>161–202 ms</code> across 256 KB, 1 MB, and 5 MB transcripts.</li>
-            <li><strong>Rule Quarantine &amp; Ed25519 Signed Rules:</strong> <strong>5/5 (100%) PASS</strong>, including dropping unsigned constraint rows directly injected into Postgres at read time.</li>
+            <li><strong>Default local 6-arm recall (<code>n=60</code>, 0 query LLMs):</strong> <code>p50 = 164.0 ms</code> with 100% pinned-rule accuracy.</li>
+            <li><strong>Zero-LLM <code>memnos relay</code>:</strong> <code>p50 = 127.5 ms</code> with 100% deterministic secret redaction.</li>
+            <li><strong>Bounded <code>PreCompact</code> hook:</strong> flat O(1) <code>161–202 ms</code> across 256 KB, 1 MB, and 5 MB logs.</li>
+            <li><strong>Rule Quarantine &amp; Ed25519 Signed Rules:</strong> <strong>5/5 (100%) PASS</strong>, dropping unsigned or directly injected constraint rows at read time.</li>
           </ul>
 
-          <h2>Verify every number yourself</h2>
-          <p>Every raw prediction artifact (all 1,540 answers per run), our verbatim Mem0 judge script, and our $0 local latency/security harness are checked into <a href="https://github.com/thameema/memnos/tree/master/benchmarks" class="text-link">github.com/thameema/memnos/benchmarks</a>. Upgrade or install <code>v0.2.11</code> today:</p>
-
+          <h2>Install or upgrade to v0.2.11</h2>
           <pre><code>curl -fsSL https://raw.githubusercontent.com/thameema/memnos/master/install.sh | sh
-memnos upgrade        # takes a verified pg_dump backup automatically before upgrading</code></pre>
+memnos upgrade</code></pre>
 
           <div class="article-cta">
             <h3>Inspect the full benchmark proof on GitHub</h3>
