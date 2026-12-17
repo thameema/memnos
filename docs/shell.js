@@ -10,7 +10,6 @@
     { href: "index.html#coordination", label: "Coordination", match: "__coord__" },
     { href: "desktop.html", label: "Desktop", match: "desktop.html" },
     { href: "platform.html", label: "For Platforms", match: "platform.html" },
-    { href: "benchmarks.html", label: "Benchmarks", match: "benchmarks.html" },
     { href: "blog.html", label: "Blog", match: "blog" },
     { href: "pricing.html", label: "Pricing", match: "pricing.html" },
   ];
@@ -81,7 +80,7 @@
           <h4>Why Memnos</h4>
           <ul>
             <li><a href="why-memnos.html">Architecture review</a></li>
-            <li><a href="benchmarks.html">Benchmarks (v0.2.11)</a></li>
+            <li><a href="index.html#benchmarks">Benchmarks</a></li>
             <li><a href="blog.html">Engineering blog</a></li>
             <li><a href="platform.html">For Platforms</a></li>
             <li><a href="index.html#explainer">Interactive demo</a></li>

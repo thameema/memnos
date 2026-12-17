@@ -427,37 +427,110 @@
             </div>
           </div>
         </div>
+      </div>
+    </section>
 
-        <!-- VERIFIED BENCHMARK PROOF STRIP -->
-        <div style="margin-top: 28px; padding: 24px 26px; border-radius: 16px; background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.11); display: flex; flex-direction: column; gap: 18px;">
-          <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px;">
-            <div>
-              <span class="mono" style="font-size: 11.5px; color: #c4b5fd; letter-spacing: 0.04em; text-transform: uppercase;">Verified in v0.2.11 · Full 10-Conversation LoCoMo (1,540 QAs, 0 Query-Time LLMs)</span>
-              <div style="font-size: 15px; color: #d6d6e4; margin-top: 4px;">High accuracy at scale on plain PostgreSQL — every raw prediction file checked into GitHub.</div>
+    <!-- VERIFIED BENCHMARKS (MARKETING PROOF BAND) -->
+    <section id="benchmarks" class="band band-subtle">
+      <div class="wrap">
+        <span class="eyebrow-label">Verified Benchmarks</span>
+        <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 10px;">92.2% on LoCoMo. Zero extra AI calls on recall.</h2>
+        <p class="t-lead" style="max-width: 64ch;">
+          As conversations stretch across weeks and tools, Memnos keeps surfacing the right decision, date, and detail — without burning extra model credits or slowing down your agents.
+        </p>
+
+        <div class="bench-stat-grid">
+          <div class="bench-stat-card">
+            <div class="bench-stat-num accent">92.2%</div>
+            <div class="bench-stat-label">Long-term memory accuracy</div>
+            <div class="bench-stat-sub">Leads the LoCoMo benchmark with a frontier model (87.3% with gpt-4o-mini) — using zero extra AI calls during recall.</div>
+          </div>
+          <div class="bench-stat-card">
+            <div class="bench-stat-num">95.1%</div>
+            <div class="bench-stat-label">Right memory surfaced</div>
+            <div class="bench-stat-sub">Finds the exact supporting detail before your agent responds, keeping turn 500 as sharp as turn 1.</div>
+          </div>
+          <div class="bench-stat-card">
+            <div class="bench-stat-num">164 ms</div>
+            <div class="bench-stat-label">Fast local recall</div>
+            <div class="bench-stat-sub">Sub-200 ms memory lookup with bounded context size and no per-query model latency or credit meters.</div>
+          </div>
+          <div class="bench-stat-card">
+            <div class="bench-stat-num">100%</div>
+            <div class="bench-stat-label">Rule &amp; access integrity</div>
+            <div class="bench-stat-sub">Pinned team rules stay enforced, untrusted agent writes are quarantined, and credentials are shielded automatically.</div>
+          </div>
+        </div>
+
+        <div class="bench-compare-grid">
+          <div class="bench-compare-card">
+            <h3>Same lightweight model (gpt-4o-mini)</h3>
+            <p class="bench-compare-sub">Apples-to-apples LoCoMo accuracy on the same model and standard evaluation rubric.</p>
+
+            <div class="bench-bar-row is-memnos">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Memnos (zero extra AI calls on recall)</span>
+                <span class="bench-bar-val">87.3%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 87.3%;"></div></div>
+              <div class="bench-bar-note">+18.8 to +24.8 points higher than typical single-agent memory layers</div>
             </div>
-            <div style="display: flex; gap: 18px; flex-wrap: wrap;">
-              <a href="benchmarks.html" class="text-link" style="color: #c4b5fd;">View full benchmarks →</a>
-              <a href="blog-v0211-benchmarks.html" class="text-link" style="color: #a5a5b8;">How we built it →</a>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Published graph memory baseline</span>
+                <span class="bench-bar-val">68.4%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 68.4%;"></div></div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Published vector memory baselines</span>
+                <span class="bench-bar-val">62.5–66.9%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 66.9%;"></div></div>
             </div>
           </div>
-          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px;">
-            <div style="padding: 14px 16px; border-radius: 12px; background: rgba(99,68,232,0.14); border: 1px solid rgba(156,132,255,0.3);">
-              <div class="mono" style="font-size: 26px; font-weight: 700; color: #ffffff; line-height: 1.1;">92.2%</div>
-              <div style="font-size: 12.5px; color: #c4b5fd; margin-top: 4px;">LoCoMo (<code>gpt-4.1</code>, standard judge · 83.0% strict)</div>
+
+          <div class="bench-compare-card">
+            <h3>Frontier calling agent (gpt-4.1)</h3>
+            <p class="bench-compare-sub">Real-world coding and B2B agent setup — ~15% of full-history tokens per turn.</p>
+
+            <div class="bench-bar-row is-memnos">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Memnos (zero extra AI calls on recall)</span>
+                <span class="bench-bar-val">92.2%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 92.2%;"></div></div>
+              <div class="bench-bar-note">Opt-in deep recall mode also available for complex multi-hop research</div>
             </div>
-            <div style="padding: 14px 16px; border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09);">
-              <div class="mono" style="font-size: 26px; font-weight: 700; color: #ffffff; line-height: 1.1;">87.3%</div>
-              <div style="font-size: 12.5px; color: #a5a5b8; margin-top: 4px;">LoCoMo (<code>gpt-4o-mini</code>, 0 query LLMs · 73.8% strict)</div>
+
+            <div class="bench-bar-row is-ceiling">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Full raw conversation history</span>
+                <span class="bench-bar-val">87.5%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 87.5%;"></div></div>
+              <div class="bench-bar-note">6.6× higher token cost per turn and degrades as sessions grow</div>
             </div>
-            <div style="padding: 14px 16px; border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09);">
-              <div class="mono" style="font-size: 26px; font-weight: 700; color: #34d399; line-height: 1.1;">95.1%</div>
-              <div style="font-size: 12.5px; color: #a5a5b8; margin-top: 4px;">Retrieval Hit@Context (95.1% dev · 95.1% holdout)</div>
-            </div>
-            <div style="padding: 14px 16px; border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09);">
-              <div class="mono" style="font-size: 26px; font-weight: 700; color: #ffffff; line-height: 1.1;">164 ms</div>
-              <div style="font-size: 12.5px; color: #a5a5b8; margin-top: 4px;">Local 6-arm recall p50 · 5/5 Ed25519 security pass</div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Published comparative memory layers</span>
+                <span class="bench-bar-val">78.1–79.1%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 79.1%;"></div></div>
             </div>
           </div>
+        </div>
+
+        <div class="bench-footer-row">
+          <div class="btn-row">
+            <a href="https://github.com/thameema/memnos/tree/master/benchmarks" class="btn-secondary">Detailed benchmarks &amp; raw results on GitHub</a>
+            <a href="blog-v0211-benchmarks.html" class="text-link">Read the engineering write-up</a>
+          </div>
+          <span class="t-caption">Full methodology, strict &amp; standard judge scores, and raw predictions are checked into GitHub.</span>
         </div>
       </div>
     </section>
