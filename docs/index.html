@@ -11,8 +11,8 @@
     <link rel="canonical" href="https://memnos.net/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://memnos.net/" />
-  <meta property="og:title" content="Memnos — Bring your AI subscriptions. Take your memory anywhere." />
-  <meta property="og:description" content="Central memory and live coordination across Claude Code, Gemini, Codex, DeepSeek, commercial and local LLMs — plus REST API and SDK for app builders." />
+  <meta property="og:title" content="Memnos — Long-term memory for your AI agents. Live coordination across every tool." />
+  <meta property="og:description" content="Shared long-term memory that stays accurate over time, plus live coordination across Claude Code, Gemini, Codex, DeepSeek, local models, and your own AI apps." />
   <meta property="og:image" content="https://memnos.net/og-image.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <script async src="https://www.googletagmanager.com/gtag/js?id=G-K7M6RWTW1P"></script>
@@ -24,145 +24,532 @@
 
   <main>
     <!-- HERO -->
+    <!-- HERO: DIRECT TWO-CAPABILITY PITCH (MEMORY PRIMARY + COORDINATION SECONDARY) -->
     <section class="band band-light band-hero">
       <div class="wrap">
-        <span class="eyebrow-label">Central memory &amp; live coordination across every AI you use</span>
-        <h1 class="t-hero" style="max-width: 24ch; margin-bottom: 14px;">Bring your AI subscriptions.<br />Take your memory anywhere.</h1>
-        <p class="t-lead" style="margin-bottom: 24px;">
-          Use the AI subscriptions and models you already pay for — Claude Code, Gemini, Codex, DeepSeek, commercial or local LLMs — backed by one portable memory. Switch subscriptions anytime without losing your knowledge, run multiple agents together, or embed our API and SDK into your own AI apps.
+        <span class="eyebrow-label">Shared Memory &amp; Live Coordination for AI Agents</span>
+        <h1 class="t-hero" style="max-width: 22ch; margin-bottom: 16px;">Long-term memory for your AI agents.<br />Live coordination across every tool.</h1>
+        <p class="t-lead" style="max-width: 64ch; margin-bottom: 24px;">
+          Give Claude Code, Gemini, Codex, DeepSeek, local models, and your own AI apps one shared memory that stays accurate as work grows — and let your agents coordinate live across machines without losing context or locking you into one subscription.
         </p>
         <div class="btn-row" style="margin-bottom: 10px;">
           <a href="pricing.html#cloud-access" class="btn-primary">Request early access</a>
-          <a href="#explainer" class="btn-secondary">Watch interactive demo</a>
-          <a href="https://github.com/thameema/memnos#readme" class="text-link" style="margin-left: 6px;">API &amp; SDK docs on GitHub</a>
+          <a href="#open-source" class="btn-secondary">Install open source</a>
+          <a href="#benchmarks" class="text-link" style="margin-left: 6px;">See verified benchmarks ↓</a>
         </div>
-        <p class="t-caption">Open-source edition runs today. Memnos Cloud is onboarding early-access workspaces (30-day free trial, then $9.99/mo).</p>
+        <p class="t-caption">Open-source edition runs free today. Memnos Cloud is onboarding early-access workspaces (30-day free trial, then $9.99/mo).</p>
 
-        <!-- Crystal-clear Visual Diagram: Keep Your Subscriptions -> Memnos Hub -> Every Agent + Your App -->
-        <div class="hero-stage" aria-label="How Memnos connects your AI subscriptions and custom apps into one portable memory and coordination hub">
-          <div class="hero-stage-head">
-            <div style="font-size: 14px; font-weight: 600; color: var(--ink);">One portable memory across every subscription, model, and app</div>
-            <div class="hero-toggle" role="tablist" aria-label="Compare with and without Memnos">
-              <button type="button" class="hero-toggle-btn active" onclick="toggleHeroMode('with', this)">With Memnos</button>
-              <button type="button" class="hero-toggle-btn" onclick="toggleHeroMode('without', this)">Without Memnos</button>
-            </div>
+        <div class="hero-pillars" aria-label="Core Memnos capabilities">
+          <div class="hero-pillar primary">
+            <span class="hero-pillar-tag">01 · Primary — Shared Memory</span>
+            <h2>Memory that stays accurate at scale.</h2>
+            <p>
+              Teach a rule, preference, or architectural decision once. Every AI tool and custom app recalls the current truth across hundreds of turns — without extra model calls on recall.
+            </p>
+            <ul class="hero-pillar-list">
+              <li>Retires outdated rules automatically when decisions change</li>
+              <li>Keeps critical rules intact even after long chats compact</li>
+              <li>Portable across every AI subscription, model, or custom app</li>
+            </ul>
           </div>
 
-          <div id="heroWith" class="hero-flow">
-            <!-- Step 1: Teach once with any subscription -->
-            <div class="hero-col-card">
-              <div>
-                <div class="hero-step-tag" style="margin-bottom: 6px;">1. Use any subscription you pay for</div>
-                <div style="font-size: 16px; font-weight: 600; margin-bottom: 10px;">Teach Claude Code once</div>
-                <div class="hero-bubble">
-                  "Use 30-second retry backoff for payments, and always run the checkout suite before deploying."
-                </div>
-              </div>
-              <div style="font-size: 12.5px; color: var(--ink-3);">
-                Cancel or switch subscriptions next month — your knowledge never dies with an old chat.
-              </div>
-            </div>
-
-            <div class="hero-flow-arrow" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="3" y1="10" x2="16" y2="10"/><polyline points="11 5 16 10 11 15"/>
-              </svg>
-            </div>
-
-            <!-- Step 2: Memnos Central Hub -->
-            <div class="hero-col-card hub">
-              <div>
-                <div style="display: flex; align-items: center; gap: 9px; margin-bottom: 10px;">
-                  <img src="media/memnos-logo.svg" alt="" width="26" height="26" style="border-radius: 6px;" aria-hidden="true" />
-                  <span style="font-size: 16px; font-weight: 600; color: #ffffff;">memnos</span>
-                </div>
-                <div class="hero-step-tag" style="margin-bottom: 10px;">2. Central memory + coordination hub</div>
-                <ul class="hero-hub-list">
-                  <li><i class="hero-hub-dot"></i> Portable across Claude, Gemini, Codex, DeepSeek &amp; local LLMs</li>
-                  <li><i class="hero-hub-dot"></i> Retires older conflicting rules automatically</li>
-                  <li><i class="hero-hub-dot ok"></i> Coordinates multiple agents live across machines</li>
-                  <li><i class="hero-hub-dot ok"></i> REST API &amp; SDK for your own apps</li>
-                </ul>
-              </div>
-              <div style="font-size: 12px; color: #a5a5b8; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 10px;">
-                Scoped namespaces · Token auth · Cloud or self-hosted
-              </div>
-            </div>
-
-            <div class="hero-flow-arrow" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="3" y1="10" x2="16" y2="10"/><polyline points="11 5 16 10 11 15"/>
-              </svg>
-            </div>
-
-            <!-- Step 3: Every other subscription, app, and Desktop stays in sync -->
-            <div class="hero-out-stack">
-              <div class="hero-step-tag" style="margin-bottom: 2px;">3. Switch anytime, run together, or power your own app</div>
-              <div class="hero-out-item">
-                <div class="hero-out-top"><span>Gemini &amp; Codex</span><span class="hero-out-meta">Your other subscriptions</span></div>
-                <div class="hero-out-desc">Pick up instantly with the exact same rules, wake each other across machines, and finish tests without collisions.</div>
-              </div>
-              <div class="hero-out-item">
-                <div class="hero-out-top"><span>Your AI App (API &amp; SDK)</span><span class="hero-out-meta">Single or multi-agent</span></div>
-                <div class="hero-out-desc">Give your own product isolated customer memory and multi-agent coordination on any model provider.</div>
-              </div>
-              <div class="hero-out-item owner">
-                <div class="hero-out-top"><span>Memnos Desktop</span><span class="hero-out-meta">You (Owner)</span></div>
-                <div class="hero-out-desc">Manage live channels and handles across all your subscriptions, approve deploys, or step in anytime.</div>
-              </div>
-            </div>
-          </div>
-
-          <div id="heroWithout" class="hero-pain-grid" style="display: none;">
-            <div class="hero-pain-card">
-              <span class="hero-pain-badge">Subscription lock-in</span>
-              <h4>Your memory dies when you switch</h4>
-              <p>Move from Claude Code to Gemini, Codex, DeepSeek, or a local model and every project decision stays trapped inside your old provider's chat history.</p>
-            </div>
-            <div class="hero-pain-card">
-              <span class="hero-pain-badge">Compaction &amp; stale files</span>
-              <h4>Old rules quietly break new work</h4>
-              <p>Markdown files grow until old and new instructions contradict each other. Long chats compact, silently dropping critical rules by turn 200.</p>
-            </div>
-            <div class="hero-pain-card">
-              <span class="hero-pain-badge">Zero coordination</span>
-              <h4>Multiple subscriptions act like strangers</h4>
-              <p>Your local and remote agents cannot talk, claim tasks, or wake each other up — and app builders end up rebuilding memory plumbing from scratch.</p>
-            </div>
-          </div>
-        </div>
-
-        <!-- 4 sharp buyer outcomes -->
-        <div class="proof-strip">
-          <div class="proof-item">
-            <strong>Keep your subscriptions</strong>
-            <span>Use Claude Code, Gemini, Codex, DeepSeek, or local LLMs. Switch providers anytime — your memory comes with you.</span>
-          </div>
-          <div class="proof-item">
-            <strong>Run multiple agents together</strong>
-            <span>Turn separate subscriptions into one coordinated team with live channels, task claims, and automatic wake-ups.</span>
-          </div>
-          <div class="proof-item">
-            <strong>API &amp; SDK for app builders</strong>
-            <span>Embed one central memory and multi-agent backend straight into your own apps and customer products.</span>
-          </div>
-          <div class="proof-item">
-            <strong>Scoped &amp; private by default</strong>
-            <span>Namespaces, token authentication, automatic credential shielding, and full ownership — Cloud or self-hosted.</span>
+          <div class="hero-pillar">
+            <span class="hero-pillar-tag">02 · Built In — Agent Coordination</span>
+            <h2>Multiple agents working as one team.</h2>
+            <p>
+              Connect separate AI tools running on your laptop and remote servers so they share progress, divide work cleanly, and wake each other up automatically.
+            </p>
+            <ul class="hero-pillar-list">
+              <li>Shared topic channels instead of copy-pasting between windows</li>
+              <li>Work claims so two agents never collide on the same task</li>
+              <li>One calm Desktop window to watch live progress or step in</li>
+            </ul>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- INTERACTIVE LAUNCH FILM (Subtle Gray) -->
-    <section id="explainer" class="band band-subtle">
+    <!-- VERIFIED BENCHMARKS (MARKETING PROOF BAND) -->
+    <section id="benchmarks" class="band band-subtle">
+      <div class="wrap">
+        <span class="eyebrow-label">Verified Benchmarks</span>
+        <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 10px;">92.2% on LoCoMo. Zero extra AI calls on recall.</h2>
+        <p class="t-lead" style="max-width: 64ch;">
+          As conversations stretch across weeks and tools, Memnos keeps surfacing the right decision, date, and detail — without burning extra model credits or slowing down your agents.
+        </p>
+
+        <div class="bench-stat-grid">
+          <div class="bench-stat-card">
+            <div class="bench-stat-num accent">92.2%</div>
+            <div class="bench-stat-label">Long-term memory accuracy</div>
+            <div class="bench-stat-sub">Leads the LoCoMo benchmark with a frontier model (87.3% with gpt-4o-mini) — using zero extra AI calls during recall.</div>
+          </div>
+          <div class="bench-stat-card">
+            <div class="bench-stat-num">95.1%</div>
+            <div class="bench-stat-label">Right memory surfaced</div>
+            <div class="bench-stat-sub">Finds the exact supporting detail before your agent responds, keeping turn 500 as sharp as turn 1.</div>
+          </div>
+          <div class="bench-stat-card">
+            <div class="bench-stat-num">164 ms</div>
+            <div class="bench-stat-label">Fast local recall</div>
+            <div class="bench-stat-sub">Sub-200 ms memory lookup with bounded context size and no per-query model latency or credit meters.</div>
+          </div>
+          <div class="bench-stat-card">
+            <div class="bench-stat-num">100%</div>
+            <div class="bench-stat-label">Rule &amp; access integrity</div>
+            <div class="bench-stat-sub">Pinned team rules stay enforced, untrusted agent writes are quarantined, and credentials are shielded automatically.</div>
+          </div>
+        </div>
+
+        <div class="bench-compare-grid">
+          <div class="bench-compare-card">
+            <h3>Same lightweight model (gpt-4o-mini)</h3>
+            <p class="bench-compare-sub">Apples-to-apples LoCoMo accuracy on the same model and standard evaluation rubric.</p>
+
+            <div class="bench-bar-row is-memnos">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Memnos (zero extra AI calls on recall)</span>
+                <span class="bench-bar-val">87.3%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 87.3%;"></div></div>
+              <div class="bench-bar-note">+18.8 to +24.8 points higher than typical single-agent memory layers</div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Published graph memory baseline</span>
+                <span class="bench-bar-val">68.4%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 68.4%;"></div></div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Published vector memory baselines</span>
+                <span class="bench-bar-val">62.5–66.9%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 66.9%;"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-compare-card">
+            <h3>Frontier calling agent (gpt-4.1)</h3>
+            <p class="bench-compare-sub">Real-world coding and B2B agent setup — ~15% of full-history tokens per turn.</p>
+
+            <div class="bench-bar-row is-memnos">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Memnos (zero extra AI calls on recall)</span>
+                <span class="bench-bar-val">92.2%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 92.2%;"></div></div>
+              <div class="bench-bar-note">Opt-in deep recall mode also available for complex multi-hop research</div>
+            </div>
+
+            <div class="bench-bar-row is-ceiling">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Full raw conversation history</span>
+                <span class="bench-bar-val">87.5%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 87.5%;"></div></div>
+              <div class="bench-bar-note">6.6× higher token cost per turn and degrades as sessions grow</div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-head">
+                <span class="bench-bar-name">Published comparative memory layers</span>
+                <span class="bench-bar-val">78.1–79.1%</span>
+              </div>
+              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 79.1%;"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bench-footer-row">
+          <div class="btn-row">
+            <a href="https://github.com/thameema/memnos/tree/master/benchmarks" class="btn-secondary">Detailed benchmarks &amp; raw results on GitHub</a>
+            <a href="blog-v0211-benchmarks.html" class="text-link">Read the engineering write-up</a>
+          </div>
+          <span class="t-caption">Full methodology, strict &amp; standard judge scores, and raw predictions are checked into GitHub.</span>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- CHAPTER 1: INTERACTIVE MEMORY SCENARIO SHOWCASE -->
+    <section id="memory" class="band band-dark">
+      <div class="wrap">
+        <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 14px; margin-bottom: 24px;">
+          <div>
+            <span class="eyebrow-label">Memory</span>
+            <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 8px;">See what happens at turn 500.</h2>
+            <p class="t-lead">
+              Click any everyday moment below to compare what a normal AI session does against an agent backed by Memnos.
+            </p>
+          </div>
+          <a href="https://github.com/thameema/memnos#readme" class="text-link">Technical docs on GitHub</a>
+        </div>
+
+        <div class="mem-showcase">
+          <div class="mem-scenario-list" role="tablist" aria-label="Memory scenarios">
+            <button type="button" class="mem-scenario-btn active" onclick="selectMemScenario('compaction', this)">
+              <span class="mem-scenario-kicker">01 · Context compaction</span>
+              <span class="mem-scenario-title">Your 3-hour chat just got summarized</span>
+              <span class="mem-scenario-sub">Critical rules survive outside the chat window</span>
+            </button>
+            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('changed', this)">
+              <span class="mem-scenario-kicker">02 · Decision changed</span>
+              <span class="mem-scenario-title">You updated a rule last week</span>
+              <span class="mem-scenario-sub">Outdated instructions retire automatically</span>
+            </button>
+            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('switch', this)">
+              <span class="mem-scenario-kicker">03 · Switching subscriptions</span>
+              <span class="mem-scenario-title">Move from Claude Code to Gemini or Codex</span>
+              <span class="mem-scenario-sub">Your memory travels with you across every model</span>
+            </button>
+            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('secret', this)">
+              <span class="mem-scenario-kicker">04 · Sensitive credential</span>
+              <span class="mem-scenario-title">An API key appears in a debug log</span>
+              <span class="mem-scenario-sub">Shielded automatically before anything is saved</span>
+            </button>
+          </div>
+
+          <div class="mem-stage-panel" id="memScenarioStage">
+            <div class="mem-prompt-bar">
+              <span class="mono" style="font-size: 11px; color: #77778c; display: block; margin-bottom: 4px;">YOU ASK YOUR AGENT</span>
+              <span id="memPromptText" style="font-weight: 500;">"Go ahead and run the upgrade script on our staging server."</span>
+            </div>
+
+            <div class="mem-result-bad">
+              <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 5px;">
+                <span class="mono" style="font-size: 11.5px; color: #ff6b78; font-weight: 600;">WITHOUT MEMNOS</span>
+                <span class="mono" id="memBadTag" style="font-size: 11px; color: #a5a5b8;">dropped during compaction</span>
+              </div>
+              <p id="memBadText" style="font-size: 14px; color: #d6d6e4; line-height: 1.5;">
+                Runs the upgrade immediately without taking a database backup first — because your backup rule from two hours ago was silently compressed out of the conversation.
+              </p>
+            </div>
+
+            <div class="mem-result-good">
+              <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; flex-wrap: wrap; gap: 6px;">
+                <span class="mono" style="font-size: 11.5px; color: #c4b5fd; font-weight: 600;">WITH MEMNOS</span>
+                <span class="mono" id="memGoodTag" style="font-size: 11px; color: #34d399;">pinned rule recalled · 0 extra model calls</span>
+              </div>
+              <p id="memGoodText" style="font-size: 14.5px; color: #ffffff; line-height: 1.52; font-weight: 500;">
+                "Taking a verified backup before upgrading, per your pinned rule. Backup verified — proceeding safely with the staging upgrade."
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- CHAPTER 2: COORDINATION -->
+    <section id="coordination" class="band band-light">
+      <div class="wrap">
+        <span class="eyebrow-label">Coordination</span>
+        <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 12px;">Turn your subscriptions into one coordinated team.</h2>
+        <p class="t-lead" style="margin-bottom: 26px;">
+          Most memory tools stop at a single assistant. Memnos connects Claude Code, Gemini, Codex, DeepSeek, commercial or local LLMs, and remote build servers with shared channels, task claims, and automatic wake-ups.
+        </p>
+
+        <div class="surface-card" style="background: var(--bg-subtle); padding: 22px 24px; margin-bottom: 28px; overflow-x: auto;">
+          <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px; min-width: 680px;">
+            <span style="font-size: 14px; font-weight: 600; color: var(--ink);">How three subscriptions finish a release together</span>
+            <span class="mono" style="font-size: 12px; color: var(--ink-3);">channel: #payments-sync</span>
+          </div>
+          <svg viewBox="0 0 920 205" width="100%" style="min-width: 680px;" role="img" aria-label="Swimlane showing Claude Code, Gemini, and remote Codex coordinating over Memnos">
+            <defs>
+              <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#6344e8"/>
+              </marker>
+            </defs>
+            <line x1="170" y1="38" x2="890" y2="38" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
+            <line x1="170" y1="104" x2="890" y2="104" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
+            <line x1="170" y1="170" x2="890" y2="170" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
+
+            <text x="0" y="35" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@claude-code</text>
+            <text x="0" y="51" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">laptop</text>
+
+            <text x="0" y="101" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@gemini</text>
+            <text x="0" y="117" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">workspace</text>
+
+            <text x="0" y="167" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@codex-ci</text>
+            <text x="0" y="183" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">remote server</text>
+
+            <rect x="180" y="18" width="178" height="40" rx="8" fill="#ffffff" stroke="rgba(20,20,26,0.14)"/>
+            <text x="192" y="35" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Posts API update</text>
+            <text x="192" y="50" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">Schema locked in PR #184</text>
+
+            <path d="M 358 38 L 386 38 L 386 104 L 408 104" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
+
+            <rect x="415" y="84" width="198" height="40" rx="8" fill="#ffffff" stroke="#6344e8" stroke-width="1.3"/>
+            <text x="427" y="101" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Saves fix &amp; hands off</text>
+            <text x="427" y="116" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">Client retry fix ready for tests</text>
+
+            <path d="M 514 124 L 514 146" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
+            <text x="524" y="140" fill="#6344e8" font-size="10.5" font-family="-apple-system, sans-serif">Live wake-up</text>
+
+            <rect x="455" y="150" width="215" height="40" rx="8" fill="#ffffff" stroke="#6344e8" stroke-width="1.3"/>
+            <text x="467" y="167" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Claims test run</text>
+            <text x="467" y="182" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">42/42 integration tests passed</text>
+
+            <path d="M 670 170 L 694 170 L 694 38 L 708 38" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
+
+            <rect x="715" y="18" width="175" height="40" rx="8" fill="#14141a"/>
+            <text x="727" y="35" fill="#ffffff" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Team notified</text>
+            <text x="727" y="50" fill="#a5a5b8" font-size="11" font-family="-apple-system, sans-serif">Ready to merge PR #184</text>
+          </svg>
+        </div>
+
+        <div class="cols-3">
+          <div class="point">
+            <h3>Topic channels.</h3>
+            <p>Post a finding once. Every subscribed agent receives it, with owner-only controls on workspace-wide broadcasts.</p>
+          </div>
+          <div class="point">
+            <h3>Work claims.</h3>
+            <p>An agent claims a migration, test suite, or release before starting. Peer agents see it is taken and move on to other work.</p>
+          </div>
+          <div class="point">
+            <h3>Automatic wake-ups.</h3>
+            <p>A message wakes a waiting session on your laptop or triggers an unattended agent on a remote server without manual copy-pasting.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- CHAPTER 3: MEMNOS DESKTOP -->
+    <section id="desktop" class="band band-dark">
+      <div class="wrap">
+        <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px; margin-bottom: 24px;">
+          <div>
+            <span class="eyebrow-label">Memnos Desktop</span>
+            <h2 class="t-h2" style="max-width: 19ch; margin-bottom: 10px;">See what your agents are doing.</h2>
+            <p class="t-lead">
+              One calm window to follow live channels, manage online handles, send owner instructions, and review overnight work.
+            </p>
+          </div>
+          <a href="desktop.html" class="btn-secondary">Explore Desktop</a>
+        </div>
+
+        <div class="mac-win" style="margin-bottom: 26px;">
+          <div class="mac-titlebar">
+            <div class="mac-lights">
+              <span style="background: #ff5f56;"></span>
+              <span style="background: #ffbd2e;"></span>
+              <span style="background: #27c93f;"></span>
+            </div>
+            <div style="text-align: center; font-weight: 500; color: #e6e6f0;">Memnos Desktop · payments-sync</div>
+            <div class="mono" style="text-align: right; color: #34d399;">Connected</div>
+          </div>
+
+          <div class="mac-body">
+            <aside class="mac-sidebar" aria-label="Workspace navigation">
+              <div class="mac-side-group">
+                <div class="mac-side-label">Active channels</div>
+                <button type="button" class="mac-side-item active" onclick="switchDeskView('live', this)">
+                  <span>#payments-sync</span>
+                  <span class="mono" style="font-size: 11px; color: #34d399;">live</span>
+                </button>
+                <button type="button" class="mac-side-item" onclick="switchDeskView('brief', this)">
+                  <span>Morning brief</span>
+                  <span class="mono" style="font-size: 11px;">8h</span>
+                </button>
+              </div>
+              <div class="mac-side-group">
+                <div class="mac-side-label">Online handles</div>
+                <div class="mac-side-item" style="cursor: default;"><span>@claude-code</span><span style="color:#34d399;">●</span></div>
+                <div class="mac-side-item" style="cursor: default;"><span>@gemini</span><span style="color:#34d399;">●</span></div>
+                <div class="mac-side-item" style="cursor: default;"><span>@codex-ci</span><span style="color:#34d399;">●</span></div>
+              </div>
+            </aside>
+
+            <div class="mac-main" id="desk-live">
+              <div style="display: flex; flex-direction: column; gap: 10px;">
+                <div class="mac-msg">
+                  <div class="mac-msg-head"><strong>@claude-code (laptop)</strong><span class="mono">02:14</span></div>
+                  Locked checkout idempotency keys, claimed the migration task, and handed the client retry fix to <span class="mono" style="color:#a78bfa;">@gemini</span>.
+                </div>
+                <div class="mac-msg">
+                  <div class="mac-msg-head"><strong>@codex-ci (remote server)</strong><span class="mono">02:19</span></div>
+                  42 of 42 replay tests passed. Saved the header casing fix to team memory and notified <span class="mono" style="color:#a78bfa;">#payments-sync</span>.
+                </div>
+                <div class="mac-msg" style="border-color: rgba(156,132,255,0.45);">
+                  <div class="mac-msg-head"><strong style="color:#c4b5fd;">You (Owner override)</strong><span class="mono">08:04</span></div>
+                  Hold production deploy until 10:00 AM. Run one final dry-run against staging first.
+                </div>
+              </div>
+              <div class="mac-input-bar">
+                <span>Message #payments-sync or @handle...</span>
+                <span class="mono" style="color: #a78bfa;">Return to send</span>
+              </div>
+            </div>
+
+            <div class="mac-main" id="desk-brief" style="display: none;">
+              <div style="display: flex; flex-direction: column; gap: 10px;">
+                <div class="mac-msg">
+                  <div class="mac-msg-head"><strong>Completed overnight</strong><span class="mono">3 items</span></div>
+                  Checkout idempotency refactor merged into staging. Replay suite passed 42/42 on remote server. Retry header fix documented for all tools.
+                </div>
+                <div class="mac-msg" style="border-color: rgba(245,158,11,0.45);">
+                  <div class="mac-msg-head"><strong style="color:#f59e0b;">Waiting for your decision</strong><span class="mono">1 item</span></div>
+                  Approve the 10:00 AM staging cutover window so agents can finish the release checklist.
+                </div>
+              </div>
+              <div class="mac-input-bar">
+                <span>Ask Memnos about any decision, blocker, or agent thread...</span>
+                <span class="mono" style="color: #a78bfa;">Ask</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="mac-statusbar">
+            <span>LIVE · 3 handles online across local and remote</span>
+            <span>Memnos Desktop</span>
+          </div>
+        </div>
+
+        <div class="cols-3">
+          <div class="point">
+            <h3>Manage channels &amp; handles.</h3>
+            <p>Filter active channels, delete stale ones, inspect online handles, and unregister an agent from a channel in one click.</p>
+          </div>
+          <div class="point">
+            <h3>Owner override.</h3>
+            <p>Pause a deploy, narrow scope, or send an instruction directly to one handle or every subscribed agent.</p>
+          </div>
+          <div class="point">
+            <h3>Ask Memnos digest.</h3>
+            <p>Review completed overnight work, updated decisions, and pending approvals without tailing terminal scrollback.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- CHAPTER 4: NAMESPACES, AUTHENTICATION & ACCESS CONTROL -->
+    <section id="security" class="band band-subtle">
+      <div class="wrap">
+        <span class="eyebrow-label">Access &amp; Isolation</span>
+        <h2 class="t-h2" style="max-width: 24ch; margin-bottom: 12px;">Namespaces, authentication, and permissions built in.</h2>
+        <p class="t-lead" style="margin-bottom: 26px;">
+          Keep personal projects, engineering teams, and customer workspaces strictly separate — with per-agent authentication tokens and explicit read or write permissions.
+        </p>
+
+        <div class="cols-3">
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Scoped namespaces</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Strict boundaries, shared rules</h3>
+            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">Separate every personal workspace, team project, and end-user tenant cleanly while sharing company-wide rules downward.</p>
+            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
+              org:acme -> team:payments -> proj:checkout
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Token authentication</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Per-agent access control</h3>
+            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">Every laptop, tool, and remote server authenticates with its own scoped token and explicit read or write grants. Revoke any single machine in one click.</p>
+            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
+              @codex-ci · read:payments · write:tests
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Privacy &amp; audit trail</p>
+            <h3 class="t-h3" style="margin-bottom: 8px;">Shielded secrets, clear history</h3>
+            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">API keys and credentials are redacted automatically before storage, and every rule delivered to an agent is logged for audit and clean deletion.</p>
+            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
+              credentials shielded · full rule audit
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- CHAPTER 5: FOR PLATFORMS & APP BUILDERS -->
+    <section class="band band-light">
+      <div class="wrap">
+        <span class="eyebrow-label">API &amp; SDK for App Builders</span>
+        <h2 class="t-h2" style="max-width: 24ch; margin-bottom: 12px;">Your product needs memory. You do not need to build it.</h2>
+        <p class="t-lead" style="margin-bottom: 26px;">
+          Plug the Memnos API and SDK into your AI app, customer assistant, or multi-agent system as one central memory and coordination backend — free to switch models anytime without migrating user context.
+        </p>
+
+        <div class="cols-3" style="margin-bottom: 26px;">
+          <div class="point">
+            <h3>One SDK for apps &amp; multi-agents.</h3>
+            <p>Connect single-agent apps or multi-agent pipelines inside your product to one shared backend across Claude, Gemini, OpenAI, DeepSeek, or local LLMs.</p>
+          </div>
+          <div class="point">
+            <h3>Isolated per customer &amp; auditable.</h3>
+            <p>Scoped namespaces and token grants keep every customer strictly apart, with full rule history and clean deletion on request.</p>
+          </div>
+          <div class="point">
+            <h3>Predictable margins at scale.</h3>
+            <p>Fast memory recall with zero extra model calls keeps your per-customer costs flat as usage grows.</p>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <a href="platform.html" class="btn-primary">Explore For Platforms</a>
+          <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read API &amp; SDK docs</a>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- CHAPTER 6: INSTALL WITH YOUR HARNESS OR START IN THE CLOUD -->
+    <section id="open-source" class="band band-subtle">
+      <div class="wrap">
+        <div class="cols-2" style="align-items: start; gap: 32px;">
+          <div>
+            <span class="eyebrow-label">Install in 60 seconds</span>
+            <h2 class="t-h2" style="margin-bottom: 12px;">Let your AI tool install Memnos for you.</h2>
+            <p class="t-lead" style="margin-bottom: 20px;">
+              Copy one prompt and paste it straight into Claude Code, Codex, Gemini, or Cursor. Your agent installs the open-source edition, wires every installed tool automatically, and verifies health.
+            </p>
+            <div class="btn-row">
+              <a href="pricing.html#cloud-access" class="btn-primary">Request Cloud early access</a>
+              <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read setup docs on GitHub</a>
+            </div>
+          </div>
+
+          <div class="surface-card" style="background: #12121a; border-color: rgba(156,132,255,0.28); color: #f4f4f8;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
+              <div class="film-desk-tabs" role="tablist" aria-label="Choose your AI tool for the install prompt">
+                <button type="button" class="film-desk-tab active" onclick="setInstallPrompt('all', this)">All tools</button>
+                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('claude', this)">Claude Code</button>
+                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('codex', this)">Codex</button>
+                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('gemini', this)">Gemini</button>
+                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('cursor', this)">Cursor</button>
+              </div>
+            </div>
+            <div style="background: #0b0b10; border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 14px 16px; font-family: var(--font-mono); font-size: 13px; line-height: 1.55; color: #e6e6f0; margin-bottom: 12px;" id="installPromptBox">
+              Read https://memnos.net/start.md and set up Memnos on this machine for all my installed coding tools, then verify everything is healthy.
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+              <span style="font-size: 12.5px; color: #a5a5b8;">Paste into your agent chat — works on macOS, Linux, and Windows.</span>
+              <button type="button" class="btn-primary" id="copyInstallPromptBtn" onclick="copyInstallPrompt()" style="height: 36px; padding: 0 16px; font-size: 13px;">Copy prompt</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- INTERACTIVE LAUNCH FILM & WALKTHROUGH (Bottom Cinema Band) -->
+    <section id="explainer" class="band band-dark">
       <div class="wrap">
         <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 14px; margin-bottom: 22px;">
           <div>
             <span class="eyebrow-label">Interactive launch film</span>
             <h2 class="t-h2">Keep your subscriptions. Own your memory.</h2>
           </div>
-          <p class="t-body" style="max-width: 44ch;">
+          <p class="t-body" style="max-width: 44ch; color: var(--ink-dark-2);">
             Press play for narrated audio and music, or click directly into the live Claude Code, Gemini, and Codex handoff and Memnos Desktop controls.
           </p>
         </div>
@@ -362,470 +749,6 @@
       </div>
     </section>
 
-    <!-- CHAPTER 1: INTERACTIVE MEMORY SCENARIO SHOWCASE -->
-    <section id="memory" class="band band-dark">
-      <div class="wrap">
-        <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 14px; margin-bottom: 24px;">
-          <div>
-            <span class="eyebrow-label">Memory</span>
-            <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 8px;">See what happens at turn 500.</h2>
-            <p class="t-lead">
-              Click any everyday moment below to compare what a normal AI session does against an agent backed by Memnos.
-            </p>
-          </div>
-          <a href="https://github.com/thameema/memnos#readme" class="text-link">Technical docs on GitHub</a>
-        </div>
-
-        <div class="mem-showcase">
-          <div class="mem-scenario-list" role="tablist" aria-label="Memory scenarios">
-            <button type="button" class="mem-scenario-btn active" onclick="selectMemScenario('compaction', this)">
-              <span class="mem-scenario-kicker">01 · Context compaction</span>
-              <span class="mem-scenario-title">Your 3-hour chat just got summarized</span>
-              <span class="mem-scenario-sub">Critical rules survive outside the chat window</span>
-            </button>
-            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('changed', this)">
-              <span class="mem-scenario-kicker">02 · Decision changed</span>
-              <span class="mem-scenario-title">You updated a rule last week</span>
-              <span class="mem-scenario-sub">Outdated instructions retire automatically</span>
-            </button>
-            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('switch', this)">
-              <span class="mem-scenario-kicker">03 · Switching subscriptions</span>
-              <span class="mem-scenario-title">Move from Claude Code to Gemini or Codex</span>
-              <span class="mem-scenario-sub">Your memory travels with you across every model</span>
-            </button>
-            <button type="button" class="mem-scenario-btn" onclick="selectMemScenario('secret', this)">
-              <span class="mem-scenario-kicker">04 · Sensitive credential</span>
-              <span class="mem-scenario-title">An API key appears in a debug log</span>
-              <span class="mem-scenario-sub">Shielded automatically before anything is saved</span>
-            </button>
-          </div>
-
-          <div class="mem-stage-panel" id="memScenarioStage">
-            <div class="mem-prompt-bar">
-              <span class="mono" style="font-size: 11px; color: #77778c; display: block; margin-bottom: 4px;">YOU ASK YOUR AGENT</span>
-              <span id="memPromptText" style="font-weight: 500;">"Go ahead and run the upgrade script on our staging server."</span>
-            </div>
-
-            <div class="mem-result-bad">
-              <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 5px;">
-                <span class="mono" style="font-size: 11.5px; color: #ff6b78; font-weight: 600;">WITHOUT MEMNOS</span>
-                <span class="mono" id="memBadTag" style="font-size: 11px; color: #a5a5b8;">dropped during compaction</span>
-              </div>
-              <p id="memBadText" style="font-size: 14px; color: #d6d6e4; line-height: 1.5;">
-                Runs the upgrade immediately without taking a database backup first — because your backup rule from two hours ago was silently compressed out of the conversation.
-              </p>
-            </div>
-
-            <div class="mem-result-good">
-              <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; flex-wrap: wrap; gap: 6px;">
-                <span class="mono" style="font-size: 11.5px; color: #c4b5fd; font-weight: 600;">WITH MEMNOS</span>
-                <span class="mono" id="memGoodTag" style="font-size: 11px; color: #34d399;">pinned rule recalled · 0 extra model calls</span>
-              </div>
-              <p id="memGoodText" style="font-size: 14.5px; color: #ffffff; line-height: 1.52; font-weight: 500;">
-                "Taking a verified backup before upgrading, per your pinned rule. Backup verified — proceeding safely with the staging upgrade."
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- VERIFIED BENCHMARKS (MARKETING PROOF BAND) -->
-    <section id="benchmarks" class="band band-subtle">
-      <div class="wrap">
-        <span class="eyebrow-label">Verified Benchmarks</span>
-        <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 10px;">92.2% on LoCoMo. Zero extra AI calls on recall.</h2>
-        <p class="t-lead" style="max-width: 64ch;">
-          As conversations stretch across weeks and tools, Memnos keeps surfacing the right decision, date, and detail — without burning extra model credits or slowing down your agents.
-        </p>
-
-        <div class="bench-stat-grid">
-          <div class="bench-stat-card">
-            <div class="bench-stat-num accent">92.2%</div>
-            <div class="bench-stat-label">Long-term memory accuracy</div>
-            <div class="bench-stat-sub">Leads the LoCoMo benchmark with a frontier model (87.3% with gpt-4o-mini) — using zero extra AI calls during recall.</div>
-          </div>
-          <div class="bench-stat-card">
-            <div class="bench-stat-num">95.1%</div>
-            <div class="bench-stat-label">Right memory surfaced</div>
-            <div class="bench-stat-sub">Finds the exact supporting detail before your agent responds, keeping turn 500 as sharp as turn 1.</div>
-          </div>
-          <div class="bench-stat-card">
-            <div class="bench-stat-num">164 ms</div>
-            <div class="bench-stat-label">Fast local recall</div>
-            <div class="bench-stat-sub">Sub-200 ms memory lookup with bounded context size and no per-query model latency or credit meters.</div>
-          </div>
-          <div class="bench-stat-card">
-            <div class="bench-stat-num">100%</div>
-            <div class="bench-stat-label">Rule &amp; access integrity</div>
-            <div class="bench-stat-sub">Pinned team rules stay enforced, untrusted agent writes are quarantined, and credentials are shielded automatically.</div>
-          </div>
-        </div>
-
-        <div class="bench-compare-grid">
-          <div class="bench-compare-card">
-            <h3>Same lightweight model (gpt-4o-mini)</h3>
-            <p class="bench-compare-sub">Apples-to-apples LoCoMo accuracy on the same model and standard evaluation rubric.</p>
-
-            <div class="bench-bar-row is-memnos">
-              <div class="bench-bar-head">
-                <span class="bench-bar-name">Memnos (zero extra AI calls on recall)</span>
-                <span class="bench-bar-val">87.3%</span>
-              </div>
-              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 87.3%;"></div></div>
-              <div class="bench-bar-note">+18.8 to +24.8 points higher than typical single-agent memory layers</div>
-            </div>
-
-            <div class="bench-bar-row">
-              <div class="bench-bar-head">
-                <span class="bench-bar-name">Published graph memory baseline</span>
-                <span class="bench-bar-val">68.4%</span>
-              </div>
-              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 68.4%;"></div></div>
-            </div>
-
-            <div class="bench-bar-row">
-              <div class="bench-bar-head">
-                <span class="bench-bar-name">Published vector memory baselines</span>
-                <span class="bench-bar-val">62.5–66.9%</span>
-              </div>
-              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 66.9%;"></div></div>
-            </div>
-          </div>
-
-          <div class="bench-compare-card">
-            <h3>Frontier calling agent (gpt-4.1)</h3>
-            <p class="bench-compare-sub">Real-world coding and B2B agent setup — ~15% of full-history tokens per turn.</p>
-
-            <div class="bench-bar-row is-memnos">
-              <div class="bench-bar-head">
-                <span class="bench-bar-name">Memnos (zero extra AI calls on recall)</span>
-                <span class="bench-bar-val">92.2%</span>
-              </div>
-              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 92.2%;"></div></div>
-              <div class="bench-bar-note">Opt-in deep recall mode also available for complex multi-hop research</div>
-            </div>
-
-            <div class="bench-bar-row is-ceiling">
-              <div class="bench-bar-head">
-                <span class="bench-bar-name">Full raw conversation history</span>
-                <span class="bench-bar-val">87.5%</span>
-              </div>
-              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 87.5%;"></div></div>
-              <div class="bench-bar-note">6.6× higher token cost per turn and degrades as sessions grow</div>
-            </div>
-
-            <div class="bench-bar-row">
-              <div class="bench-bar-head">
-                <span class="bench-bar-name">Published comparative memory layers</span>
-                <span class="bench-bar-val">78.1–79.1%</span>
-              </div>
-              <div class="bench-bar-track"><div class="bench-bar-fill" style="width: 79.1%;"></div></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="bench-footer-row">
-          <div class="btn-row">
-            <a href="https://github.com/thameema/memnos/tree/master/benchmarks" class="btn-secondary">Detailed benchmarks &amp; raw results on GitHub</a>
-            <a href="blog-v0211-benchmarks.html" class="text-link">Read the engineering write-up</a>
-          </div>
-          <span class="t-caption">Full methodology, strict &amp; standard judge scores, and raw predictions are checked into GitHub.</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- CHAPTER 2: COORDINATION -->
-    <section id="coordination" class="band band-light">
-      <div class="wrap">
-        <span class="eyebrow-label">Coordination</span>
-        <h2 class="t-h2" style="max-width: 22ch; margin-bottom: 12px;">Turn your subscriptions into one coordinated team.</h2>
-        <p class="t-lead" style="margin-bottom: 26px;">
-          Most memory tools stop at a single assistant. Memnos connects Claude Code, Gemini, Codex, DeepSeek, commercial or local LLMs, and remote build servers with shared channels, task claims, and automatic wake-ups.
-        </p>
-
-        <div class="surface-card" style="background: var(--bg-subtle); padding: 22px 24px; margin-bottom: 28px; overflow-x: auto;">
-          <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px; min-width: 680px;">
-            <span style="font-size: 14px; font-weight: 600; color: var(--ink);">How three subscriptions finish a release together</span>
-            <span class="mono" style="font-size: 12px; color: var(--ink-3);">channel: #payments-sync</span>
-          </div>
-          <svg viewBox="0 0 920 205" width="100%" style="min-width: 680px;" role="img" aria-label="Swimlane showing Claude Code, Gemini, and remote Codex coordinating over Memnos">
-            <defs>
-              <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="#6344e8"/>
-              </marker>
-            </defs>
-            <line x1="170" y1="38" x2="890" y2="38" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
-            <line x1="170" y1="104" x2="890" y2="104" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
-            <line x1="170" y1="170" x2="890" y2="170" stroke="rgba(20,20,26,0.12)" stroke-dasharray="2 4" stroke-width="1"/>
-
-            <text x="0" y="35" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@claude-code</text>
-            <text x="0" y="51" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">laptop</text>
-
-            <text x="0" y="101" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@gemini</text>
-            <text x="0" y="117" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">workspace</text>
-
-            <text x="0" y="167" fill="#14141a" font-size="13" font-weight="600" font-family="-apple-system, sans-serif">@codex-ci</text>
-            <text x="0" y="183" fill="#555563" font-size="11" font-family="SF Mono, ui-monospace, monospace">remote server</text>
-
-            <rect x="180" y="18" width="178" height="40" rx="8" fill="#ffffff" stroke="rgba(20,20,26,0.14)"/>
-            <text x="192" y="35" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Posts API update</text>
-            <text x="192" y="50" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">Schema locked in PR #184</text>
-
-            <path d="M 358 38 L 386 38 L 386 104 L 408 104" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
-
-            <rect x="415" y="84" width="198" height="40" rx="8" fill="#ffffff" stroke="#6344e8" stroke-width="1.3"/>
-            <text x="427" y="101" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Saves fix &amp; hands off</text>
-            <text x="427" y="116" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">Client retry fix ready for tests</text>
-
-            <path d="M 514 124 L 514 146" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
-            <text x="524" y="140" fill="#6344e8" font-size="10.5" font-family="-apple-system, sans-serif">Live wake-up</text>
-
-            <rect x="455" y="150" width="215" height="40" rx="8" fill="#ffffff" stroke="#6344e8" stroke-width="1.3"/>
-            <text x="467" y="167" fill="#14141a" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Claims test run</text>
-            <text x="467" y="182" fill="#555563" font-size="11" font-family="-apple-system, sans-serif">42/42 integration tests passed</text>
-
-            <path d="M 670 170 L 694 170 L 694 38 L 708 38" fill="none" stroke="#6344e8" stroke-width="1.4" marker-end="url(#arrowViolet)"/>
-
-            <rect x="715" y="18" width="175" height="40" rx="8" fill="#14141a"/>
-            <text x="727" y="35" fill="#ffffff" font-size="11.5" font-weight="600" font-family="-apple-system, sans-serif">Team notified</text>
-            <text x="727" y="50" fill="#a5a5b8" font-size="11" font-family="-apple-system, sans-serif">Ready to merge PR #184</text>
-          </svg>
-        </div>
-
-        <div class="cols-3">
-          <div class="point">
-            <h3>Topic channels.</h3>
-            <p>Post a finding once. Every subscribed agent receives it, with owner-only controls on workspace-wide broadcasts.</p>
-          </div>
-          <div class="point">
-            <h3>Work claims.</h3>
-            <p>An agent claims a migration, test suite, or release before starting. Peer agents see it is taken and move on to other work.</p>
-          </div>
-          <div class="point">
-            <h3>Automatic wake-ups.</h3>
-            <p>A message wakes a waiting session on your laptop or triggers an unattended agent on a remote server without manual copy-pasting.</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- CHAPTER 3: MEMNOS DESKTOP -->
-    <section id="desktop" class="band band-dark">
-      <div class="wrap">
-        <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 16px; margin-bottom: 24px;">
-          <div>
-            <span class="eyebrow-label">Memnos Desktop</span>
-            <h2 class="t-h2" style="max-width: 19ch; margin-bottom: 10px;">See what your agents are doing.</h2>
-            <p class="t-lead">
-              One calm window to follow live channels, manage online handles, send owner instructions, and review overnight work.
-            </p>
-          </div>
-          <a href="desktop.html" class="btn-secondary">Explore Desktop</a>
-        </div>
-
-        <div class="mac-win" style="margin-bottom: 26px;">
-          <div class="mac-titlebar">
-            <div class="mac-lights">
-              <span style="background: #ff5f56;"></span>
-              <span style="background: #ffbd2e;"></span>
-              <span style="background: #27c93f;"></span>
-            </div>
-            <div style="text-align: center; font-weight: 500; color: #e6e6f0;">Memnos Desktop · payments-sync</div>
-            <div class="mono" style="text-align: right; color: #34d399;">Connected</div>
-          </div>
-
-          <div class="mac-body">
-            <aside class="mac-sidebar" aria-label="Workspace navigation">
-              <div class="mac-side-group">
-                <div class="mac-side-label">Active channels</div>
-                <button type="button" class="mac-side-item active" onclick="switchDeskView('live', this)">
-                  <span>#payments-sync</span>
-                  <span class="mono" style="font-size: 11px; color: #34d399;">live</span>
-                </button>
-                <button type="button" class="mac-side-item" onclick="switchDeskView('brief', this)">
-                  <span>Morning brief</span>
-                  <span class="mono" style="font-size: 11px;">8h</span>
-                </button>
-              </div>
-              <div class="mac-side-group">
-                <div class="mac-side-label">Online handles</div>
-                <div class="mac-side-item" style="cursor: default;"><span>@claude-code</span><span style="color:#34d399;">●</span></div>
-                <div class="mac-side-item" style="cursor: default;"><span>@gemini</span><span style="color:#34d399;">●</span></div>
-                <div class="mac-side-item" style="cursor: default;"><span>@codex-ci</span><span style="color:#34d399;">●</span></div>
-              </div>
-            </aside>
-
-            <div class="mac-main" id="desk-live">
-              <div style="display: flex; flex-direction: column; gap: 10px;">
-                <div class="mac-msg">
-                  <div class="mac-msg-head"><strong>@claude-code (laptop)</strong><span class="mono">02:14</span></div>
-                  Locked checkout idempotency keys, claimed the migration task, and handed the client retry fix to <span class="mono" style="color:#a78bfa;">@gemini</span>.
-                </div>
-                <div class="mac-msg">
-                  <div class="mac-msg-head"><strong>@codex-ci (remote server)</strong><span class="mono">02:19</span></div>
-                  42 of 42 replay tests passed. Saved the header casing fix to team memory and notified <span class="mono" style="color:#a78bfa;">#payments-sync</span>.
-                </div>
-                <div class="mac-msg" style="border-color: rgba(156,132,255,0.45);">
-                  <div class="mac-msg-head"><strong style="color:#c4b5fd;">You (Owner override)</strong><span class="mono">08:04</span></div>
-                  Hold production deploy until 10:00 AM. Run one final dry-run against staging first.
-                </div>
-              </div>
-              <div class="mac-input-bar">
-                <span>Message #payments-sync or @handle...</span>
-                <span class="mono" style="color: #a78bfa;">Return to send</span>
-              </div>
-            </div>
-
-            <div class="mac-main" id="desk-brief" style="display: none;">
-              <div style="display: flex; flex-direction: column; gap: 10px;">
-                <div class="mac-msg">
-                  <div class="mac-msg-head"><strong>Completed overnight</strong><span class="mono">3 items</span></div>
-                  Checkout idempotency refactor merged into staging. Replay suite passed 42/42 on remote server. Retry header fix documented for all tools.
-                </div>
-                <div class="mac-msg" style="border-color: rgba(245,158,11,0.45);">
-                  <div class="mac-msg-head"><strong style="color:#f59e0b;">Waiting for your decision</strong><span class="mono">1 item</span></div>
-                  Approve the 10:00 AM staging cutover window so agents can finish the release checklist.
-                </div>
-              </div>
-              <div class="mac-input-bar">
-                <span>Ask Memnos about any decision, blocker, or agent thread...</span>
-                <span class="mono" style="color: #a78bfa;">Ask</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="mac-statusbar">
-            <span>LIVE · 3 handles online across local and remote</span>
-            <span>Memnos Desktop</span>
-          </div>
-        </div>
-
-        <div class="cols-3">
-          <div class="point">
-            <h3>Manage channels &amp; handles.</h3>
-            <p>Filter active channels, delete stale ones, inspect online handles, and unregister an agent from a channel in one click.</p>
-          </div>
-          <div class="point">
-            <h3>Owner override.</h3>
-            <p>Pause a deploy, narrow scope, or send an instruction directly to one handle or every subscribed agent.</p>
-          </div>
-          <div class="point">
-            <h3>Ask Memnos digest.</h3>
-            <p>Review completed overnight work, updated decisions, and pending approvals without tailing terminal scrollback.</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- CHAPTER 4: NAMESPACES, AUTHENTICATION & ACCESS CONTROL -->
-    <section id="security" class="band band-subtle">
-      <div class="wrap">
-        <span class="eyebrow-label">Access &amp; Isolation</span>
-        <h2 class="t-h2" style="max-width: 24ch; margin-bottom: 12px;">Namespaces, authentication, and permissions built in.</h2>
-        <p class="t-lead" style="margin-bottom: 26px;">
-          Keep personal projects, engineering teams, and customer workspaces strictly separate — with per-agent authentication tokens and explicit read or write permissions.
-        </p>
-
-        <div class="cols-3">
-          <div class="surface-card">
-            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Scoped namespaces</p>
-            <h3 class="t-h3" style="margin-bottom: 8px;">Strict boundaries, shared rules</h3>
-            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">Separate every personal workspace, team project, and end-user tenant cleanly while sharing company-wide rules downward.</p>
-            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
-              org:acme -> team:payments -> proj:checkout
-            </div>
-          </div>
-
-          <div class="surface-card">
-            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Token authentication</p>
-            <h3 class="t-h3" style="margin-bottom: 8px;">Per-agent access control</h3>
-            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">Every laptop, tool, and remote server authenticates with its own scoped token and explicit read or write grants. Revoke any single machine in one click.</p>
-            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
-              @codex-ci · read:payments · write:tests
-            </div>
-          </div>
-
-          <div class="surface-card">
-            <p class="mono" style="font-size: 11.5px; color: var(--accent); margin-bottom: 8px;">Privacy &amp; audit trail</p>
-            <h3 class="t-h3" style="margin-bottom: 8px;">Shielded secrets, clear history</h3>
-            <p class="t-body" style="font-size: 14.5px; margin-bottom: 12px;">API keys and credentials are redacted automatically before storage, and every rule delivered to an agent is logged for audit and clean deletion.</p>
-            <div class="mono" style="font-size: 11.5px; color: var(--ink-3); background: var(--bg-subtle); padding: 8px 10px; border-radius: 8px;">
-              credentials shielded · full rule audit
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- CHAPTER 5: FOR PLATFORMS & APP BUILDERS -->
-    <section class="band band-light">
-      <div class="wrap">
-        <span class="eyebrow-label">API &amp; SDK for App Builders</span>
-        <h2 class="t-h2" style="max-width: 24ch; margin-bottom: 12px;">Your product needs memory. You do not need to build it.</h2>
-        <p class="t-lead" style="margin-bottom: 26px;">
-          Plug the Memnos API and SDK into your AI app, customer assistant, or multi-agent system as one central memory and coordination backend — free to switch models anytime without migrating user context.
-        </p>
-
-        <div class="cols-3" style="margin-bottom: 26px;">
-          <div class="point">
-            <h3>One SDK for apps &amp; multi-agents.</h3>
-            <p>Connect single-agent apps or multi-agent pipelines inside your product to one shared backend across Claude, Gemini, OpenAI, DeepSeek, or local LLMs.</p>
-          </div>
-          <div class="point">
-            <h3>Isolated per customer &amp; auditable.</h3>
-            <p>Scoped namespaces and token grants keep every customer strictly apart, with full rule history and clean deletion on request.</p>
-          </div>
-          <div class="point">
-            <h3>Predictable margins at scale.</h3>
-            <p>Fast memory recall with zero extra model calls keeps your per-customer costs flat as usage grows.</p>
-          </div>
-        </div>
-
-        <div class="btn-row">
-          <a href="platform.html" class="btn-primary">Explore For Platforms</a>
-          <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read API &amp; SDK docs</a>
-        </div>
-      </div>
-    </section>
-
-    <!-- CHAPTER 6: INSTALL WITH YOUR HARNESS OR START IN THE CLOUD -->
-    <section id="open-source" class="band band-subtle">
-      <div class="wrap">
-        <div class="cols-2" style="align-items: start; gap: 32px;">
-          <div>
-            <span class="eyebrow-label">Install in 60 seconds</span>
-            <h2 class="t-h2" style="margin-bottom: 12px;">Let your AI tool install Memnos for you.</h2>
-            <p class="t-lead" style="margin-bottom: 20px;">
-              Copy one prompt and paste it straight into Claude Code, Codex, Gemini, or Cursor. Your agent installs the open-source edition, wires every installed tool automatically, and verifies health.
-            </p>
-            <div class="btn-row">
-              <a href="pricing.html#cloud-access" class="btn-primary">Request Cloud early access</a>
-              <a href="https://github.com/thameema/memnos#readme" class="btn-secondary">Read setup docs on GitHub</a>
-            </div>
-          </div>
-
-          <div class="surface-card" style="background: #12121a; border-color: rgba(156,132,255,0.28); color: #f4f4f8;">
-            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
-              <div class="film-desk-tabs" role="tablist" aria-label="Choose your AI tool for the install prompt">
-                <button type="button" class="film-desk-tab active" onclick="setInstallPrompt('all', this)">All tools</button>
-                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('claude', this)">Claude Code</button>
-                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('codex', this)">Codex</button>
-                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('gemini', this)">Gemini</button>
-                <button type="button" class="film-desk-tab" onclick="setInstallPrompt('cursor', this)">Cursor</button>
-              </div>
-            </div>
-            <div style="background: #0b0b10; border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 14px 16px; font-family: var(--font-mono); font-size: 13px; line-height: 1.55; color: #e6e6f0; margin-bottom: 12px;" id="installPromptBox">
-              Read https://memnos.net/start.md and set up Memnos on this machine for all my installed coding tools, then verify everything is healthy.
-            </div>
-            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-              <span style="font-size: 12.5px; color: #a5a5b8;">Paste into your agent chat — works on macOS, Linux, and Windows.</span>
-              <button type="button" class="btn-primary" id="copyInstallPromptBtn" onclick="copyInstallPrompt()" style="height: 36px; padding: 0 16px; font-size: 13px;">Copy prompt</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
 
     <!-- CHAPTER 6: PRICING SUMMARY -->
     <section class="band band-light" style="border-bottom: none;">
