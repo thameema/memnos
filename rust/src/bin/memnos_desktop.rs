@@ -10,7 +10,7 @@
 use clap::Parser;
 use memnos_core::{
     config::{load_config, server_url, session_token, BUILD_SHA, VERSION},
-    desktop::{is_loopback_url, resolve_app_target},
+    desktop::{is_loopback_url, resolve_app_target_detailed},
 };
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -39,7 +39,7 @@ struct DesktopArgs {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn launch_studio_window(base_url: &str, token: &str) -> Result<(), String> {
+fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Result<(), String> {
     use muda::{Menu, PredefinedMenuItem, Submenu};
     use serde_json::json;
     use tao::{
@@ -76,6 +76,7 @@ fn launch_studio_window(base_url: &str, token: &str) -> Result<(), String> {
         json!({
             "url": base_url,
             "token": token,
+            "explicit_url": explicit_url,
             "local_url": local_url,
             "local_token": local_tok,
             "desktop": true,
@@ -239,7 +240,7 @@ fn launch_studio_window(base_url: &str, token: &str) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn launch_studio_window(base_url: &str, _token: &str) -> Result<(), String> {
+fn launch_studio_window(base_url: &str, _token: &str, _explicit_url: bool) -> Result<(), String> {
     eprintln!(
         "[memnos-desktop] native desktop windowing is supported on macOS and Windows; on Linux manage {} via the `memnos` CLI (`memnos status`, `memnos admin`, `memnos doctor`)",
         base_url
@@ -264,9 +265,9 @@ fn main() {
     let args = DesktopArgs::parse_from(cleaned_argv);
 
     let cfg = load_config();
-    let (base_url, token) = resolve_app_target(args.url.as_deref(), args.token.as_deref(), &cfg);
+    let target = resolve_app_target_detailed(args.url.as_deref(), args.token.as_deref(), &cfg);
 
-    if let Err(e) = launch_studio_window(&base_url, &token) {
+    if let Err(e) = launch_studio_window(&target.url, &target.token, target.explicit_url) {
         eprintln!("error: {}", e);
         std::process::exit(1);
     }

@@ -4,11 +4,48 @@
 //! the macOS `MEMNOS.app` bundle (with Retina `AppIcon.icns`) without any browser or WebView
 //! dependencies in `memnos`.
 
-use crate::config::{home_dir, server_url, session_token, Config, BUILD_SHA, VERSION};
+use crate::config::{config_dir, home_dir, server_port, session_token, Config, BUILD_SHA, VERSION};
+use serde::Deserialize;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct DesktopPrefs {
+    #[serde(default)]
+    pub remote_url: String,
+    #[serde(default)]
+    pub remote_token: String,
+    #[serde(default)]
+    pub last_mode_remote: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppTarget {
+    pub url: String,
+    pub token: String,
+    pub explicit_url: bool,
+}
+
+pub fn load_desktop_prefs() -> Option<DesktopPrefs> {
+    let path = config_dir().join("desktop_prefs.json");
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<DesktopPrefs>(&raw).ok()
+}
+
+pub fn same_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = url::Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = url::Url::parse(b.trim()) else {
+        return false;
+    };
+    if !matches!(ua.scheme(), "http" | "https") || !matches!(ub.scheme(), "http" | "https") {
+        return false;
+    }
+    ua.origin() == ub.origin()
+}
 
 pub fn is_loopback_url(u: &str) -> bool {
     let Ok(parsed) = url::Url::parse(u.trim()) else {
@@ -23,21 +60,43 @@ pub fn is_loopback_url(u: &str) -> bool {
     )
 }
 
-pub fn resolve_app_target(
+pub fn resolve_app_target_with_prefs(
     url_opt: Option<&str>,
     token_opt: Option<&str>,
     cfg: &Config,
-) -> (String, String) {
-    let base_url = url_opt
+    prefs: Option<&DesktopPrefs>,
+) -> AppTarget {
+    let env_url = env::var("MEMNOS_URL").ok();
+    resolve_app_target_inner(url_opt, env_url.as_deref(), token_opt, cfg, prefs)
+}
+
+fn resolve_app_target_inner(
+    url_opt: Option<&str>,
+    env_url_opt: Option<&str>,
+    token_opt: Option<&str>,
+    cfg: &Config,
+    prefs: Option<&DesktopPrefs>,
+) -> AppTarget {
+    let cli_url = url_opt
         .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            env::var("MEMNOS_URL")
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| server_url(cfg).trim_end_matches('/').to_string());
+        .filter(|s| !s.is_empty());
+    let env_url = env_url_opt
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let pref_url = prefs
+        .filter(|p| p.last_mode_remote)
+        .map(|p| p.remote_url.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let (base_url, explicit_url) = if let Some(u) = cli_url {
+        (u, true)
+    } else if let Some(u) = env_url {
+        (u, true)
+    } else if let Some(u) = pref_url {
+        (u, true)
+    } else {
+        (format!("http://127.0.0.1:{}", server_port(cfg)), false)
+    };
 
     let tok = if let Some(explicit) = token_opt.map(str::trim).filter(|s| !s.is_empty()) {
         explicit.to_string()
@@ -47,11 +106,41 @@ pub fn resolve_app_target(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| session_token(cfg))
+    } else if let Some(p) = prefs {
+        let pt = p.remote_token.trim();
+        let pu = p.remote_url.trim();
+        if !pt.is_empty() && !pu.is_empty() && same_origin(&base_url, pu) {
+            pt.to_string()
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
 
-    (base_url, tok)
+    AppTarget {
+        url: base_url,
+        token: tok,
+        explicit_url,
+    }
+}
+
+pub fn resolve_app_target_detailed(
+    url_opt: Option<&str>,
+    token_opt: Option<&str>,
+    cfg: &Config,
+) -> AppTarget {
+    let prefs = load_desktop_prefs();
+    resolve_app_target_with_prefs(url_opt, token_opt, cfg, prefs.as_ref())
+}
+
+pub fn resolve_app_target(
+    url_opt: Option<&str>,
+    token_opt: Option<&str>,
+    cfg: &Config,
+) -> (String, String) {
+    let target = resolve_app_target_with_prefs(url_opt, token_opt, cfg, None);
+    (target.url, target.token)
 }
 
 fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -481,7 +570,9 @@ pub fn run_desktop_app(
         return Ok(());
     }
 
-    let (base_url, token) = resolve_app_target(url_opt, token_opt, cfg);
+    let target = resolve_app_target_detailed(url_opt, token_opt, cfg);
+    let base_url = target.url;
+    let token = target.token;
 
     #[cfg(target_os = "macos")]
     {
@@ -531,7 +622,10 @@ pub fn run_desktop_app(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback_url, render_macos_info_plist, resolve_app_target};
+    use super::{
+        is_loopback_url, render_macos_info_plist, resolve_app_target, resolve_app_target_inner,
+        same_origin, DesktopPrefs,
+    };
     use crate::config::Config;
 
     #[test]
@@ -590,5 +684,76 @@ mod tests {
             &cfg,
         );
         assert_eq!(t_explicit, "mnk_explicit_remote");
+    }
+
+    #[test]
+    fn test_resolve_app_target_with_prefs_restores_remote_and_guards_origin() {
+        let mut cfg = Config::default();
+        cfg.admin_token = Some("mnk_local_admin_secret".to_string());
+
+        let prefs = DesktopPrefs {
+            remote_url: "http://100.64.0.10:8900/".to_string(),
+            remote_token: "mnk_saved_remote_admin".to_string(),
+            last_mode_remote: true,
+        };
+
+        // 1. Implicit Dock launch with last_mode_remote=true restores saved remote URL + token.
+        let t_pref = resolve_app_target_inner(None, None, None, &cfg, Some(&prefs));
+        assert_eq!(t_pref.url, "http://100.64.0.10:8900");
+        assert_eq!(t_pref.token, "mnk_saved_remote_admin");
+        assert!(t_pref.explicit_url);
+
+        // 2. MEMNOS_URL matching the saved remote origin also picks up the origin-matched remote token.
+        let t_env_match = resolve_app_target_inner(
+            None,
+            Some("http://100.64.0.10:8900"),
+            None,
+            &cfg,
+            Some(&prefs),
+        );
+        assert_eq!(t_env_match.url, "http://100.64.0.10:8900");
+        assert_eq!(t_env_match.token, "mnk_saved_remote_admin");
+        assert!(t_env_match.explicit_url);
+
+        // 3. Different or spoofed remote origin NEVER receives saved remote_token OR local token.
+        let t_other = resolve_app_target_inner(
+            Some("http://100.64.0.99:8900"),
+            None,
+            None,
+            &cfg,
+            Some(&prefs),
+        );
+        assert_eq!(t_other.url, "http://100.64.0.99:8900");
+        assert_eq!(t_other.token, "");
+        assert!(t_other.explicit_url);
+
+        let t_spoof = resolve_app_target_inner(
+            Some("http://100.64.0.10.evil.example:8900"),
+            None,
+            None,
+            &cfg,
+            Some(&prefs),
+        );
+        assert_eq!(t_spoof.token, "");
+
+        // 4. Default loopback fallback (no --url, no MEMNOS_URL, last_mode_remote=false) is implicit.
+        let prefs_local = DesktopPrefs {
+            remote_url: "http://100.64.0.10:8900".to_string(),
+            remote_token: "mnk_saved_remote_admin".to_string(),
+            last_mode_remote: false,
+        };
+        let t_local = resolve_app_target_inner(None, None, None, &cfg, Some(&prefs_local));
+        assert!(is_loopback_url(&t_local.url));
+        assert_eq!(t_local.token, "mnk_local_admin_secret");
+        assert!(!t_local.explicit_url);
+
+        assert!(same_origin(
+            "http://100.64.0.10:8900",
+            "http://100.64.0.10:8900/workspace"
+        ));
+        assert!(!same_origin(
+            "http://100.64.0.10:8900",
+            "https://100.64.0.10:8900"
+        ));
     }
 }

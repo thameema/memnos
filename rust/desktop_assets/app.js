@@ -166,16 +166,19 @@ function sameServerOrigin(a, b) {
 
   const prevUrl = localStorage.getItem("memnos_server_url") || "";
   if (BOOT_INFO) {
-    if (BOOT_INFO.url) {
-      localStorage.setItem("memnos_server_url", BOOT_INFO.url);
-      if (!BOOT_INFO.token && prevUrl && !sameServerOrigin(BOOT_INFO.url, prevUrl)) {
-        localStorage.removeItem("memnos_admin_token");
-      }
-      if (!BOOT_INFO.token && !isLoopbackUrl(BOOT_INFO.url)) {
+    const bootUrl = (BOOT_INFO.url || "").trim().replace(/\/+$/, "");
+    const bootTok = (BOOT_INFO.token || "").trim();
+    const explicitUrl = BOOT_INFO.explicit_url !== false;
+    const shouldApplyUrl = Boolean(bootUrl) && (explicitUrl || !prevUrl);
+    if (shouldApplyUrl) {
+      localStorage.setItem("memnos_server_url", bootUrl);
+      if (!bootTok && (!prevUrl || !sameServerOrigin(bootUrl, prevUrl))) {
         localStorage.removeItem("memnos_admin_token");
       }
     }
-    if (BOOT_INFO.token) localStorage.setItem("memnos_admin_token", BOOT_INFO.token);
+    if (bootTok && (shouldApplyUrl || sameServerOrigin(bootUrl, prevUrl))) {
+      localStorage.setItem("memnos_admin_token", bootTok);
+    }
   }
   if (location.hash && location.hash.length > 1) {
     const hp = new URLSearchParams(location.hash.slice(1));
