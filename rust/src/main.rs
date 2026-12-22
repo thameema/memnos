@@ -2821,6 +2821,45 @@ async fn download_and_swap_release_binary(target_ver: &str) -> Result<PathBuf, S
     result
 }
 
+fn plist_short_version(xml: &str) -> Option<String> {
+    let key = "<key>CFBundleShortVersionString</key>";
+    let idx = xml.find(key)?;
+    let rest = &xml[idx + key.len()..];
+    let s_start = rest.find("<string>")? + "<string>".len();
+    let after = &rest[s_start..];
+    let s_end = after.find("</string>")?;
+    Some(after[..s_end].trim().to_string())
+}
+
+fn macos_desktop_bundle_is_stale() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let home = memnos_core::config::home_dir();
+        let bundles = [
+            home.join("Applications").join("MEMNOS.app"),
+            PathBuf::from("/Applications/MEMNOS.app"),
+        ];
+        for bundle in bundles {
+            if !bundle.exists() {
+                continue;
+            }
+            let plist_path = bundle.join("Contents").join("Info.plist");
+            match fs::read_to_string(&plist_path) {
+                Ok(xml) => match plist_short_version(&xml) {
+                    Some(v) if v == VERSION => {}
+                    _ => return true,
+                },
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 fn sync_and_relaunch_macos_desktop_app(installed_exe: Option<&Path>, relaunch_if_open: bool) {
     #[cfg(target_os = "macos")]
     {
@@ -3374,14 +3413,23 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                     println!(
                         "[memnos] could not check latest published release (offline?) — skipping upgrade (pass `--force` to run a pre-upgrade backup and local refresh)."
                     );
-                } else if running_srv_ver.is_some() {
-                    println!(
-                        "[memnos] ✓ already up to date (v{}) — server running on http://127.0.0.1:{}.",
-                        VERSION,
-                        server_port(&cfg)
-                    );
                 } else {
-                    println!("[memnos] ✓ already up to date (v{}).", VERSION);
+                    if macos_desktop_bundle_is_stale() {
+                        sync_and_relaunch_macos_desktop_app(None, !no_restart);
+                        println!(
+                            "[memnos] ✓ synced stale MEMNOS.app bundle -> v{}.",
+                            VERSION
+                        );
+                    }
+                    if running_srv_ver.is_some() {
+                        println!(
+                            "[memnos] ✓ already up to date (v{}) — server running on http://127.0.0.1:{}.",
+                            VERSION,
+                            server_port(&cfg)
+                        );
+                    } else {
+                        println!("[memnos] ✓ already up to date (v{}).", VERSION);
+                    }
                 }
                 return Ok(());
             }
@@ -6526,7 +6574,20 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
 
 #[cfg(test)]
 mod upgrade_plan_tests {
-    use super::plan_upgrade_action;
+    use super::{plan_upgrade_action, plist_short_version};
+
+    #[test]
+    fn extracts_macos_plist_short_version() {
+        let xml = r#"
+        <dict>
+            <key>CFBundleVersion</key>
+            <string>0.2.11.5129a0c</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.2.11</string>
+        </dict>"#;
+        assert_eq!(plist_short_version(xml).as_deref(), Some("0.2.11"));
+        assert_eq!(plist_short_version("<dict></dict>"), None);
+    }
 
     #[test]
     fn skips_backup_when_installed_matches_latest_and_server_matches_or_offline() {
