@@ -4,14 +4,26 @@
 //! the macOS `MEMNOS.app` bundle (with Retina `AppIcon.icns`) without any browser or WebView
 //! dependencies in `memnos`.
 
-use crate::config::{config_dir, home_dir, server_port, session_token, Config, BUILD_SHA, VERSION};
-use serde::Deserialize;
+use crate::agent_setup::{
+    canonical_agent_name, detect_installed_agents, inspect_installed_agent_wiring,
+    memnos_cli_available, run_agent_setup_with_profile, SUPPORTED_AGENTS,
+};
+use crate::config::{
+    config_dir, home_dir, load_config, server_port, session_token, Config, BUILD_SHA, VERSION,
+};
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct DesktopPrefs {
     #[serde(default)]
     pub remote_url: String,
@@ -32,6 +44,264 @@ pub fn load_desktop_prefs() -> Option<DesktopPrefs> {
     let path = config_dir().join("desktop_prefs.json");
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str::<DesktopPrefs>(&raw).ok()
+}
+
+// ---- Desktop IPC: runs on the user's machine, never on the MEMNOS server ----
+
+fn harness_label(id: &str) -> &str {
+    match id {
+        "claude-code" => "Claude Code",
+        "antigravity" => "Antigravity",
+        "cursor" => "Cursor",
+        "codex" => "Codex",
+        "windsurf" => "Windsurf",
+        "gemini-cli" => "Gemini CLI",
+        "claude-desktop" => "Claude Desktop",
+        "zed" => "Zed",
+        "omnigent" => "Omnigent",
+        "hermes" => "Hermes",
+        "openclaw" => "OpenClaw",
+        other => other,
+    }
+}
+
+pub fn harnesses_scan() -> Value {
+    let (detected, unwired) = inspect_installed_agent_wiring();
+    let harnesses: Vec<Value> = SUPPORTED_AGENTS
+        .iter()
+        .map(|&id| {
+            let installed = detected.contains(&id);
+            json!({
+                "id": id,
+                "label": harness_label(id),
+                "installed": installed,
+                "wired": installed && !unwired.contains(&id),
+            })
+        })
+        .collect();
+    json!({ "cli_in_path": memnos_cli_available(), "harnesses": harnesses })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireRequest {
+    #[serde(default)]
+    targets: Vec<String>,
+    url: Option<String>,
+    token: Option<String>,
+    namespace: Option<String>,
+}
+
+/// These values are written into shell hook commands, so only a safe alphabet is accepted.
+fn checked(value: Option<String>, what: &str, extra: &str) -> Result<Option<String>, String> {
+    let Some(v) = value.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if v.chars()
+        .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    {
+        Ok(Some(v))
+    } else {
+        Err(format!("{} contains unsupported characters", what))
+    }
+}
+
+fn wire_config(mut cfg: Config, req: &WireRequest) -> Result<Config, String> {
+    let url = checked(req.url.clone(), "server URL", ":/.-_[]")?;
+    let token = checked(req.token.clone(), "token", "._-")?;
+    let Some(url) = url else { return Ok(cfg) };
+    let url = url.trim_end_matches('/').to_string();
+    if !url::Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+        return Err("server URL must be http(s)".to_string());
+    }
+    // Local servers keep the config's own agent token rather than the UI's (admin) token,
+    // unless the config has none.
+    if !is_loopback_url(&url) || session_token(&cfg).is_empty() {
+        cfg.token_override = Some(token.ok_or("an access token is required for this server")?);
+    }
+    cfg.url_override = Some(url);
+    Ok(cfg)
+}
+
+fn harnesses_wire(payload: &Value) -> Result<Value, String> {
+    let req: WireRequest = serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    let namespace = checked(req.namespace.clone(), "namespace", ":_./-")?;
+    let cfg = wire_config(load_config(), &req)?;
+    let detected = detect_installed_agents();
+    let mut results = Vec::new();
+    for target in &req.targets {
+        let outcome = match canonical_agent_name(target).filter(|n| detected.contains(n)) {
+            Some(name) => run_agent_setup_with_profile(
+                name,
+                namespace.as_deref(),
+                None,
+                None,
+                true,
+                None,
+                &cfg,
+            ),
+            None => Err("not detected on this machine".to_string()),
+        };
+        results.push(json!({ "id": target, "ok": outcome.is_ok(), "error": outcome.err() }));
+    }
+    let mut out = harnesses_scan();
+    out["results"] = Value::Array(results);
+    Ok(out)
+}
+
+/// A Local connect only flips the mode, so the saved remote server survives the round trip.
+fn merge_desktop_prefs(old: DesktopPrefs, new: DesktopPrefs) -> DesktopPrefs {
+    if new.last_mode_remote {
+        new
+    } else {
+        DesktopPrefs {
+            last_mode_remote: false,
+            ..old
+        }
+    }
+}
+
+fn write_private_file(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&tmp)?.write_all(body.as_bytes())?;
+    fs::rename(&tmp, path)
+}
+
+fn save_desktop_prefs(payload: &Value) -> Result<Value, String> {
+    let new: DesktopPrefs = serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    let merged = merge_desktop_prefs(load_desktop_prefs().unwrap_or_default(), new);
+    let body = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
+    write_private_file(&config_dir().join("desktop_prefs.json"), &body)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true }))
+}
+
+/// Single dispatcher shared by the native webview bridge and the Linux loopback routes.
+pub fn desktop_ipc(action: &str, payload: &Value) -> Value {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = match action {
+        "harnesses_scan" => Ok(harnesses_scan()),
+        "harnesses_wire" => harnesses_wire(payload),
+        "save_desktop_prefs" => save_desktop_prefs(payload),
+        _ => Err("unknown desktop action".to_string()),
+    };
+    out.unwrap_or_else(|e| json!({ "error": e }))
+}
+
+// ---- Loopback studio (Linux): same UI and IPC over 127.0.0.1 ----
+
+pub struct Studio {
+    pub port: u16,
+    /// One-time launch key: it is visible in the browser's process arguments.
+    pub ticket: std::sync::Mutex<Option<String>>,
+    pub session: String,
+    pub nonce: String,
+    pub boot_js: String,
+    pub html: &'static [u8],
+    pub css: &'static [u8],
+    pub js: &'static [u8],
+    pub cli: &'static [u8],
+}
+
+pub const STUDIO_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+fn reply(ctype: &str, body: impl Into<Body>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, ctype),
+            (header::CONTENT_SECURITY_POLICY, STUDIO_CSP),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body.into(),
+    )
+        .into_response()
+}
+
+pub async fn studio_handle(studio: std::sync::Arc<Studio>, req: Request<Body>) -> Response {
+    let cookie = format!("memnos_studio_{}={}", studio.port, studio.session);
+    // Scoped so no borrow of the body is held across an await (the future must stay `Send`).
+    let (host_ok, has_cookie, bearer_ok) = {
+        let head = |name: header::HeaderName| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        };
+        (
+            head(header::HOST) == format!("127.0.0.1:{}", studio.port),
+            head(header::COOKIE).split(';').any(|c| c.trim() == cookie),
+            head(header::AUTHORIZATION) == format!("Bearer {}", studio.nonce),
+        )
+    };
+    // Exact Host match defeats DNS rebinding.
+    if !host_ok {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let path = req.uri().path().to_string();
+    match path.as_str() {
+        "/admin/app.css" => reply("text/css; charset=utf-8", studio.css),
+        "/admin/app.js" => reply("application/javascript; charset=utf-8", studio.js),
+        "/admin/cli-reference.json" => reply("application/json; charset=utf-8", studio.cli),
+        "/" | "/index.html" => {
+            let key = req.uri().query().and_then(|q| q.strip_prefix("k="));
+            let mut ticket = studio.ticket.lock().unwrap_or_else(|e| e.into_inner());
+            if key.is_some() && key == ticket.as_deref() {
+                *ticket = None;
+                return (
+                    StatusCode::SEE_OTHER,
+                    [
+                        (header::LOCATION, "/".to_string()),
+                        (
+                            header::SET_COOKIE,
+                            format!("{}; Path=/; HttpOnly; SameSite=Strict", cookie),
+                        ),
+                    ],
+                )
+                    .into_response();
+            }
+            if !has_cookie {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let html = String::from_utf8_lossy(studio.html).replacen(
+                "<script src=\"/admin/app.js",
+                "<script src=\"/boot.js\"></script>\n  <script src=\"/admin/app.js",
+                1,
+            );
+            reply("text/html; charset=utf-8", html)
+        }
+        "/boot.js" if has_cookie => reply(
+            "application/javascript; charset=utf-8",
+            studio.boot_js.clone(),
+        ),
+        p if p.starts_with("/desktop-ipc/") => {
+            if req.method() != Method::POST || !bearer_ok {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let action = p["/desktop-ipc/".len()..].to_string();
+            let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            };
+            let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let out = tokio::task::spawn_blocking(move || desktop_ipc(&action, &payload))
+                .await
+                .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+            reply("application/json; charset=utf-8", out.to_string())
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 pub fn same_origin(a: &str, b: &str) -> bool {
@@ -232,7 +502,7 @@ pub fn render_memnos_brand_rgba(size: u32) -> Vec<u8> {
     buf
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, not(target_os = "windows")))]
 fn crc32_png(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     for &b in data {
@@ -248,7 +518,7 @@ fn crc32_png(data: &[u8]) -> u32 {
     !crc
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, not(target_os = "windows")))]
 fn encode_uncompressed_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(((w * 4 + 1) * h) as usize);
     for y in 0..h {
@@ -540,9 +810,86 @@ pub fn install_macos_app_bundle() -> Result<PathBuf, String> {
         Ok(bundle)
     };
 
+    // Packaging stages the bundle elsewhere without touching installed apps.
+    if let Some(dir) = env::var_os("MEMNOS_APP_DIR") {
+        return write_bundle(Path::new(&dir));
+    }
+
     let primary = write_bundle(&user_apps)?;
     let _ = write_bundle(&sys_apps);
     Ok(primary)
+}
+
+pub fn render_linux_desktop_entry(exec: &str) -> String {
+    let mut quoted = String::new();
+    for c in exec.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => quoted.push('\\'),
+            '%' => quoted.push('%'),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    format!(
+        "[Desktop Entry]\nType=Application\nName=MEMNOS\nComment=MEMNOS Workspace\nExec=\"{}\"\nIcon=memnos\nTerminal=false\nCategories=Development;\n",
+        quoted
+    )
+}
+
+pub fn render_windows_shortcut_script(target: &str, lnk: &str) -> String {
+    let q = |s: &str| s.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference='Stop'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Description='MEMNOS Workspace'; $s.Save()",
+        q(lnk),
+        q(target)
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_desktop_launcher() -> Result<PathBuf, String> {
+    install_macos_app_bundle()
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_desktop_launcher() -> Result<PathBuf, String> {
+    let bin = find_desktop_binary()?;
+    let bin = bin.to_string_lossy();
+    // canonicalize() yields a verbatim `\\?\` path, which shortcuts reject.
+    let bin = bin.strip_prefix(r"\\?\").unwrap_or(&bin);
+    let appdata = env::var("APPDATA").map_err(|_| "APPDATA is not set".to_string())?;
+    let lnk = PathBuf::from(appdata)
+        .join(r"Microsoft\Windows\Start Menu\Programs")
+        .join("MEMNOS.lnk");
+    let script = render_windows_shortcut_script(bin, &lnk.to_string_lossy());
+    let ok = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if ok {
+        Ok(lnk)
+    } else {
+        Err("could not create the Start Menu shortcut".to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn install_desktop_launcher() -> Result<PathBuf, String> {
+    let bin = find_desktop_binary()?;
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".local").join("share"));
+    let icons = data.join("icons/hicolor/256x256/apps");
+    let apps = data.join("applications");
+    fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
+    let png = encode_uncompressed_rgba_png(256, 256, &render_memnos_brand_rgba(256));
+    fs::write(icons.join("memnos.png"), png).map_err(|e| e.to_string())?;
+    let entry = apps.join("memnos.desktop");
+    fs::write(&entry, render_linux_desktop_entry(&bin.to_string_lossy()))
+        .map_err(|e| e.to_string())?;
+    Ok(entry)
 }
 
 pub fn run_desktop_app(
@@ -551,22 +898,9 @@ pub fn run_desktop_app(
     install_bundle: bool,
     cfg: &Config,
 ) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
     if install_bundle {
-        let bundle = install_macos_app_bundle()?;
-        println!(
-            "[memnos] installed macOS desktop bundle -> {}",
-            bundle.display()
-        );
-        return Ok(());
-    }
-    #[cfg(not(target_os = "macos"))]
-    if install_bundle {
-        let bin = find_desktop_binary()?;
-        println!(
-            "[memnos] desktop binary ready at {} (run `memnos app` to launch)",
-            bin.display()
-        );
+        let path = install_desktop_launcher()?;
+        println!("[memnos] installed desktop launcher -> {}", path.display());
         return Ok(());
     }
 
@@ -623,8 +957,10 @@ pub fn run_desktop_app(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_loopback_url, render_macos_info_plist, resolve_app_target, resolve_app_target_inner,
-        same_origin, DesktopPrefs,
+        is_loopback_url, merge_desktop_prefs, render_linux_desktop_entry, render_macos_info_plist,
+        render_windows_shortcut_script, resolve_app_target, resolve_app_target_inner, same_origin,
+        studio_handle, wire_config, write_private_file, Body, DesktopPrefs, Request, Studio,
+        WireRequest,
     };
     use crate::config::Config;
 
@@ -638,6 +974,101 @@ mod tests {
         assert!(!xml.contains("NSAllowsLocalNetworking"));
         assert!(xml.contains("<key>NSLocalNetworkUsageDescription</key>"));
         assert!(xml.contains("<string>0.2.6.9766a99</string>"));
+    }
+
+    #[test]
+    fn test_wire_config_guards_url_and_token() {
+        let req = |url: &str, token: &str| WireRequest {
+            url: Some(url.to_string()),
+            token: Some(token.to_string()),
+            ..Default::default()
+        };
+        let cfg = wire_config(Config::default(), &req("https://memnos.example.com/", "mnk_a")).unwrap();
+        assert_eq!(cfg.url_override.as_deref(), Some("https://memnos.example.com"));
+        assert_eq!(cfg.token_override.as_deref(), Some("mnk_a"));
+
+        let mut with_token = Config::default();
+        with_token.admin_token = Some("mnk_local".to_string());
+        let local = wire_config(with_token, &req("http://127.0.0.1:8900", "mnk_admin")).unwrap();
+        assert_eq!(local.token_override, None);
+
+        for (u, t) in [
+            ("https://memnos.example.com", ""),
+            ("https://a.com\" & calc", "mnk_a"),
+            ("file:///etc/passwd", "mnk_a"),
+            ("https://memnos.example.com", "x$(id)"),
+        ] {
+            assert!(wire_config(Config::default(), &req(u, t)).is_err(), "{u} {t}");
+        }
+    }
+
+    #[test]
+    fn test_local_connect_keeps_saved_remote_and_file_is_private() {
+        let remote = DesktopPrefs {
+            remote_url: "https://memnos.example.com".to_string(),
+            remote_token: "mnk_r".to_string(),
+            last_mode_remote: true,
+        };
+        let merged = merge_desktop_prefs(remote, DesktopPrefs::default());
+        assert!(!merged.last_mode_remote);
+        assert_eq!(merged.remote_token, "mnk_r");
+
+        let dir = std::env::temp_dir().join(format!("memnos-prefs-test-{}", std::process::id()));
+        let path = dir.join("desktop_prefs.json");
+        write_private_file(&path, "{}").unwrap();
+        write_private_file(&path, "{}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_launcher_rendering_escapes_paths() {
+        let entry = render_linux_desktop_entry("/opt/a $b/memnos-desktop");
+        assert!(entry.contains("Exec=\"/opt/a \\$b/memnos-desktop\""));
+        assert!(entry.contains("Icon=memnos"));
+        let ps = render_windows_shortcut_script("C:\\o'x\\memnos-desktop.exe", "a.lnk");
+        assert!(ps.contains("o''x"));
+    }
+
+    #[tokio::test]
+    async fn test_loopback_studio_requires_ticket_cookie_nonce_and_host() {
+        let studio = std::sync::Arc::new(Studio {
+            port: 4242,
+            ticket: std::sync::Mutex::new(Some("t1".to_string())),
+            session: "s1".to_string(),
+            nonce: "n1".to_string(),
+            boot_js: "secret".to_string(),
+            html: b"<script src=\"/admin/app.js\"></script>",
+            css: b"",
+            js: b"",
+            cli: b"{}",
+        });
+        let call = |method: &str, uri: &str, headers: &[(&str, &str)]| {
+            let mut b = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let fut = studio_handle(studio.clone(), b.body(Body::empty()).unwrap());
+            fn served_by_axum<T: Send>(t: T) -> T {
+                t // the Linux router needs a `Send` future; assert it on every platform
+            }
+            served_by_axum(fut)
+        };
+        let host = ("host", "127.0.0.1:4242");
+        let cookie = ("cookie", "memnos_studio_4242=s1");
+        assert_eq!(call("GET", "/boot.js", &[host]).await.status(), 404);
+        assert_eq!(call("GET", "/", &[host]).await.status(), 403);
+        assert_eq!(call("GET", "/?k=t1", &[host]).await.status(), 303);
+        assert_eq!(call("GET", "/?k=t1", &[host]).await.status(), 403, "ticket is one-time");
+        assert_eq!(call("GET", "/boot.js", &[host, cookie]).await.status(), 200);
+        assert_eq!(call("GET", "/", &[("host", "evil.example"), cookie]).await.status(), 403);
+        assert_eq!(call("POST", "/desktop-ipc/nope", &[host, cookie]).await.status(), 403);
+        let auth = ("authorization", "Bearer n1");
+        assert_eq!(call("POST", "/desktop-ipc/nope", &[host, auth]).await.status(), 200);
     }
 
     #[test]

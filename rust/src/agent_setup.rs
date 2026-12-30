@@ -195,6 +195,16 @@ fn write_json_pretty(path: &Path, val: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    // read_json_obj() yields {} for files it cannot parse (e.g. commented JSON); never clobber those.
+    let cur = fs::read_to_string(path).unwrap_or_default();
+    if !cur.trim().is_empty()
+        && !serde_json::from_str::<Value>(&cur).map(|v| v.is_object()).unwrap_or(false)
+    {
+        return Err(format!(
+            "{} is not plain JSON; left untouched, add the memnos entry by hand",
+            path.display()
+        ));
+    }
     backup_file(path);
     let raw = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
     fs::write(path, format!("{}\n", raw)).map_err(|e| e.to_string())
@@ -417,6 +427,12 @@ fn build_chained_statusline_value(
     }
 }
 
+/// Whether the `memnos` CLI that wired hooks will invoke can actually be found.
+pub fn memnos_cli_available() -> bool {
+    let exe = memnos_exe_string();
+    Path::new(&exe).is_file() || has_bin_on_path(&exe)
+}
+
 pub fn detect_installed_agents() -> Vec<&'static str> {
     let home = home_dir();
     let mut out = Vec::new();
@@ -615,8 +631,11 @@ pub fn auto_sync_installed_agents(cfg: &Config) -> Vec<&'static str> {
             .as_str(),
         "1" | "true" | "yes" | "on"
     );
+    // A desktop app connected to a remote server owns the wiring; don't point it back at local.
+    let remote_desktop = env::var("MEMNOS_URL").unwrap_or_default().trim().is_empty()
+        && crate::desktop::load_desktop_prefs().is_some_and(|p| p.last_mode_remote);
     let token = session_token(cfg);
-    if skip || token.trim().is_empty() {
+    if skip || remote_desktop || token.trim().is_empty() {
         return Vec::new();
     }
     let url = server_url(cfg);
@@ -737,6 +756,24 @@ fn format_mcp_stdio_args(profile: Option<crate::mcp::McpProfile>) -> Value {
         Some(p) => json!(["mcp", "--profile", p.as_str()]),
         None => json!(["mcp"]),
     }
+}
+
+/// Re-point MEMNOS_URL / MEMNOS_TOKEN inside an existing `[mcp_servers.memnos.env]` table.
+fn set_codex_env(existing: &str, url: &str, token: &str) -> String {
+    let mut in_env = false;
+    let mut out = String::with_capacity(existing.len());
+    for line in existing.split_inclusive('\n') {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_env = t == "[mcp_servers.memnos.env]";
+        }
+        match t.split_once('=').map(|(k, _)| k.trim()) {
+            Some("MEMNOS_URL") if in_env => out.push_str(&format!("MEMNOS_URL = {:?}\n", url)),
+            Some("MEMNOS_TOKEN") if in_env => out.push_str(&format!("MEMNOS_TOKEN = {:?}\n", token)),
+            _ => out.push_str(line),
+        }
+    }
+    out
 }
 
 /// Safely rewrite a single-line `args = [...]` inside `[mcp_servers.memnos]` while preserving any
@@ -1189,7 +1226,15 @@ fn run_agent_setup_impl(
         let codex_dir = home.join(".codex");
         fs::create_dir_all(&codex_dir).map_err(|e| e.to_string())?;
         let toml_path = codex_dir.join("config.toml");
-        let existing = fs::read_to_string(&toml_path).unwrap_or_default();
+        let mut existing = fs::read_to_string(&toml_path).unwrap_or_default();
+        if cfg.url_override.is_some() {
+            let next = set_codex_env(&existing, &url, &token);
+            if next != existing {
+                backup_file(&toml_path);
+                fs::write(&toml_path, &next).map_err(|e| e.to_string())?;
+                existing = next;
+            }
+        }
         if !existing.contains("[mcp_servers.memnos]") {
             backup_file(&toml_path);
             let new_profile = explicit_profile.unwrap_or(crate::mcp::McpProfile::Collab);
@@ -1704,6 +1749,16 @@ pub fn run_autostart(remove: bool, include_proxy: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_codex_env_repoints_only_the_memnos_env_table() {
+        let toml = "[mcp_servers.memnos.env]\nMEMNOS_URL = \"http://old\"\nMEMNOS_TOKEN = \"a\"\nMEMNOS_NS = \"auto\"\n[other]\nMEMNOS_URL = \"keep\"\n";
+        let out = super::set_codex_env(toml, "https://memnos.example.com", "b");
+        assert_eq!(
+            out,
+            "[mcp_servers.memnos.env]\nMEMNOS_URL = \"https://memnos.example.com\"\nMEMNOS_TOKEN = \"b\"\nMEMNOS_NS = \"auto\"\n[other]\nMEMNOS_URL = \"keep\"\n"
+        );
+    }
+
     use super::*;
     use std::sync::Mutex;
 

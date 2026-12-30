@@ -1843,3 +1843,12 @@ input.masked-secret {
   gap: 6px;
   flex-shrink: 0;
 }
+
+/* Harnesses & Setup */
+#harness-pill[hidden] { display: none; }
+#harness-pill.warn { color: var(--warn); border-color: var(--warn); }
+.harness-list { display: flex; flex-direction: column; gap: 6px; max-height: 45vh; overflow: auto; }
+.harness-row { display: flex; flex-wrap: wrap; text-align: left; align-items: center; gap: 10px; padding: 7px 10px; border: 1px solid var(--border-strong); border-radius: 8px; cursor: pointer; }
+.harness-row input { flex: none; width: 16px; height: 16px; margin: 0; }
+.harness-name { flex: 1; }
+.harness-row .err { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }

@@ -226,7 +226,7 @@ enum Commands {
         /// access token (admin or role-scoped; defaults to local config or MEMNOS_TOKEN)
         #[arg(long)]
         token: Option<String>,
-        /// install ~/Applications/MEMNOS.app bundle on macOS for Dock & Spotlight launch
+        /// install the desktop launcher (macOS app bundle, Linux menu entry, Windows Start Menu shortcut)
         #[arg(long)]
         install: bool,
     },

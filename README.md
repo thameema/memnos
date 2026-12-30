@@ -18,6 +18,7 @@
   <a href="https://memnos.net"><strong>Interactive Demo &amp; Site</strong></a> ·
   <a href="https://memnos.net/blog-turn-500.html"><strong>Why Markdown Fails at Turn 500</strong></a> ·
   <a href="https://memnos.net/blog-cross-harness.html"><strong>Cross-Harness Bus Architecture</strong></a> ·
+  <a href="https://memnos.net/blog-v0211-benchmarks.html"><strong>v0.2.11 Benchmarks</strong></a> ·
   <a href="https://glama.ai/mcp/servers/thameema/memnos"><strong>Glama MCP Listing</strong></a> ·
   <a href="https://memnos.net/pricing.html#cloud-access"><strong>Memnos Cloud (Early Access)</strong></a>
 </p>
@@ -31,6 +32,8 @@
 Switch models or cancel subscriptions anytime without losing what your agents learned. Run multiple coding harnesses in parallel across local terminals and remote headless servers without copy-pasting between windows.
 
 ### Install in 60 seconds
+
+**Homebrew (macOS / Linux):** `brew install thameema/tap/memnos`
 
 **Option 1 — Paste one prompt into Claude Code, Codex, Gemini CLI, or Cursor:**
 

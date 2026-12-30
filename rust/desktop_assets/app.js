@@ -196,6 +196,77 @@ function sameServerOrigin(a, b) {
 })();
 
 const tok = () => localStorage.getItem("memnos_admin_token") || "";
+
+// ---- Local Desktop IPC (harness wiring + saved server). Absent in a plain browser. ----
+const IPC = (BOOT_INFO && BOOT_INFO.desktop && BOOT_INFO.ipc) || null;
+const ipcPending = new Map();
+let ipcSeq = 0;
+window.__memnosIpcReply = (id, res) => {
+  const done = ipcPending.get(id);
+  ipcPending.delete(id);
+  if (done) done(res);
+};
+
+async function desktopIpc(action, payload = {}) {
+  if (!IPC) throw new Error("Available in the MEMNOS desktop app only.");
+  let res;
+  if (IPC.mode === "wry") {
+    res = await new Promise((resolve) => {
+      const id = ++ipcSeq;
+      ipcPending.set(id, resolve);
+      window.ipc.postMessage(JSON.stringify({ id, action, payload }));
+    });
+  } else {
+    const r = await fetch("/desktop-ipc/" + action, {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + IPC.nonce, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) throw new Error("Desktop bridge unavailable (" + r.status + "). Relaunch MEMNOS.");
+    res = await r.json();
+  }
+  if (res && res.error) throw new Error(res.error);
+  return res;
+}
+
+function saveDesktopPrefs(url, token) {
+  if (!IPC) return;
+  const prefs = isLoopbackUrl(url)
+    ? { last_mode_remote: false }
+    : { remote_url: url, remote_token: token, last_mode_remote: true };
+  desktopIpc("save_desktop_prefs", prefs).catch((e) => console.warn("saving server choice failed", e));
+}
+
+function renderHarnesses(scan) {
+  const found = scan.harnesses.filter((h) => h.installed);
+  const wired = found.filter((h) => h.wired).length;
+  const pill = $("#harness-pill");
+  pill.textContent = `${wired}/${found.length} wired`;
+  pill.classList.toggle("warn", wired < found.length);
+  $("#harness-cli-warn").hidden = scan.cli_in_path;
+  const failed = new Map((scan.results || []).filter((r) => !r.ok).map((r) => [r.id, r.error]));
+  $("#harness-list").innerHTML = found.map((h) => `
+    <label class="harness-row">
+      <input type="checkbox" value="${esc(h.id)}"${h.wired ? "" : " checked"}>
+      <span class="harness-name">${esc(h.label)}</span>
+      <span class="pill ${h.wired ? "ok" : "warn"}">${h.wired ? "Wired" : "Not wired"}</span>
+      ${failed.has(h.id) ? `<span class="err">${esc(failed.get(h.id))}</span>` : ""}
+    </label>`).join("") || `<div class="muted">No supported AI harnesses found on this machine.</div>`;
+  $("#harness-wire").disabled = !found.length;
+}
+
+async function runHarnessAction(action, payload) {
+  const buttons = [$("#harness-rescan"), $("#harness-wire")];
+  buttons.forEach((b) => { b.disabled = true; });
+  $("#harness-err").textContent = "";
+  try {
+    renderHarnesses(await desktopIpc(action, payload));
+    $("#harness-rescan").disabled = false;
+  } catch (e) {
+    $("#harness-err").textContent = e.message;
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
 function serverBase() {
   const saved = (localStorage.getItem("memnos_server_url") || "").trim().replace(/\/+$/, "");
   if (saved) return saved;
@@ -540,6 +611,7 @@ async function connectWorkspace(tokenVal, urlVal) {
     $("#login").hidden = true;
     $("#server-modal").hidden = true;
     $("#app").hidden = false;
+    saveDesktopPrefs(serverBase(), tok());
     loadInitialActivity();
     startRealtime();
   } catch (e) {
@@ -559,7 +631,10 @@ $("#signin").onclick = () => {
   connectWorkspace(t, u);
 };
 $("#token").addEventListener("keydown", e => { if (e.key === "Enter") $("#signin").click(); });
-$("#logout").onclick = () => disconnectToLogin();
+$("#logout").onclick = () => {
+  saveDesktopPrefs(serverBase(), ""); // forget the saved remote token on explicit disconnect
+  disconnectToLogin();
+};
 
 // Server Connection Modal (Local vs Remote while inside the workspace)
 function setModalMode(mode) {
@@ -624,12 +699,30 @@ $("#modal-connect").onclick = async () => {
     localStorage.setItem("memnos_admin_token", nextTok);
     await refreshOverview(true);
     $("#server-modal").hidden = true;
+    saveDesktopPrefs(nextUrl, nextTok);
     loadInitialActivity();
     startRealtime();
   } catch (e) {
     $("#modal-err").textContent = e.message;
   }
 };
+
+if (IPC) {
+  $("#harness-pill").hidden = false;
+  $("#harness-pill").onclick = () => {
+    $("#harness-target").textContent = serverBase();
+    $("#harness-modal").hidden = false;
+    runHarnessAction("harnesses_scan");
+  };
+  $("#harness-close").onclick = () => { $("#harness-modal").hidden = true; };
+  $("#harness-rescan").onclick = () => runHarnessAction("harnesses_scan");
+  $("#harness-wire").onclick = () => {
+    const targets = $$("#harness-list input:checked").map((i) => i.value);
+    if (!targets.length) { $("#harness-err").textContent = "Select at least one harness."; return; }
+    runHarnessAction("harnesses_wire", { targets, url: serverBase(), token: tok() });
+  };
+  desktopIpc("harnesses_scan").then(renderHarnesses).catch((e) => console.warn("harness scan failed", e));
+}
 
 $("#live-op-pill").onclick = () => switchSection("live");
 
