@@ -101,6 +101,12 @@ fn memnos_exe_string() -> String {
             .unwrap_or("")
             .to_ascii_lowercase();
         if fname.contains("desktop") {
+            // Hooks must survive the app being moved or replaced, so prefer the installed CLI.
+            if p.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")) {
+                if let Some(cli) = crate::desktop::installed_cli() {
+                    return cli.to_string_lossy().to_string();
+                }
+            }
             if let Some(dir) = p.parent() {
                 #[cfg(windows)]
                 let sib = dir.join("memnos.exe");
@@ -176,10 +182,35 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
+/// Write a token-bearing file readable by the owner only; permissions are set before the content.
+fn write_private(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    restrict(path, 0o600);
+    file.set_len(0)?;
+    file.write_all(content.as_ref())
+}
+
+fn restrict(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
 fn backup_file(path: &Path) {
-    if path.exists() {
-        let bak = PathBuf::from(format!("{}.bak", path.display()));
-        let _ = fs::copy(path, bak);
+    if let Ok(body) = fs::read(path) {
+        let _ = write_private(&PathBuf::from(format!("{}.bak", path.display())), body);
     }
 }
 
@@ -207,7 +238,7 @@ fn write_json_pretty(path: &Path, val: &Value) -> Result<(), String> {
     }
     backup_file(path);
     let raw = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
-    fs::write(path, format!("{}\n", raw)).map_err(|e| e.to_string())
+    write_private(path, format!("{}\n", raw)).map_err(|e| e.to_string())
 }
 
 fn default_user_ns() -> String {
@@ -323,18 +354,17 @@ fn install_statusline_shim(memnos_sl_cmd: &str) {
     #[cfg(unix)]
     {
         let body = format!("#!/bin/sh\nexec /usr/bin/env {} \"$@\"\n", memnos_sl_cmd);
-        use std::os::unix::fs::PermissionsExt;
         let shim_path = bin_dir.join("statusline");
-        if fs::write(&shim_path, &body).is_ok() {
-            let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
+        if write_private(&shim_path, &body).is_ok() {
+            restrict(&shim_path, 0o700);
         }
         let local_shim = local_bin_dir.join("statusline");
         let can_write_local = !local_shim.exists()
             || fs::read_to_string(&local_shim)
                 .map(|s| s.contains("memnos"))
                 .unwrap_or(false);
-        if can_write_local && fs::write(&local_shim, &body).is_ok() {
-            let _ = fs::set_permissions(&local_shim, fs::Permissions::from_mode(0o755));
+        if can_write_local && write_private(&local_shim, &body).is_ok() {
+            restrict(&local_shim, 0o700);
         }
     }
     #[cfg(windows)]
@@ -383,9 +413,8 @@ fn build_chained_statusline_value(
                 "#!/bin/sh\npayload=$(cat 2>/dev/null || true)\n(printf '%s' \"$payload\" | {} >/dev/null 2>&1 &)\nprintf '%s' \"$payload\" | {} 2>/dev/null || true\n",
                 prev_cmd, memnos_sl_cmd
             );
-            if fs::write(&mux_path, mux_script).is_ok() {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&mux_path, fs::Permissions::from_mode(0o755));
+            if write_private(&mux_path, mux_script).is_ok() {
+                restrict(&mux_path, 0o700);
                 shell_quote(&mux_path.to_string_lossy())
             } else {
                 memnos_sl_cmd.to_string()
@@ -606,6 +635,21 @@ pub fn inspect_installed_agent_wiring() -> (Vec<&'static str>, Vec<&'static str>
         }
     }
     (detected, unwired)
+}
+
+fn wiring_blocked(skip_env: &str, prefs: Option<&crate::desktop::DesktopPrefs>) -> bool {
+    matches!(
+        skip_env.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    ) || prefs.is_some_and(|p| p.last_mode_remote)
+}
+
+/// `upgrade` must not force-rewire to local when told not to, or when the desktop app is remote.
+pub fn post_upgrade_wiring_blocked() -> bool {
+    wiring_blocked(
+        &env::var("MEMNOS_SKIP_AUTO_WIRE").unwrap_or_default(),
+        crate::desktop::load_desktop_prefs().as_ref(),
+    )
 }
 
 pub fn auto_sync_installed_agents(cfg: &Config) -> Vec<&'static str> {
@@ -1231,7 +1275,7 @@ fn run_agent_setup_impl(
             let next = set_codex_env(&existing, &url, &token);
             if next != existing {
                 backup_file(&toml_path);
-                fs::write(&toml_path, &next).map_err(|e| e.to_string())?;
+                write_private(&toml_path, &next).map_err(|e| e.to_string())?;
                 existing = next;
             }
         }
@@ -1242,12 +1286,12 @@ fn run_agent_setup_impl(
                 "\n[mcp_servers.memnos]\ncommand = {:?}\nargs = [\"mcp\", \"--profile\", {:?}]\n\n[mcp_servers.memnos.env]\nMEMNOS_URL = {:?}\nMEMNOS_TOKEN = {:?}\nMEMNOS_NS = {:?}\n",
                 exe, new_profile.as_str(), url, token, ns
             );
-            fs::write(&toml_path, format!("{}{}", existing, block)).map_err(|e| e.to_string())?;
+            write_private(&toml_path, format!("{}{}", existing, block)).map_err(|e| e.to_string())?;
         } else if let Some(req_profile) = explicit_profile {
             // Only modify existing Codex TOML when user explicitly passed --profile
             if let Some(rebuilt) = update_codex_toml_profile(&existing, req_profile) {
                 backup_file(&toml_path);
-                fs::write(&toml_path, rebuilt).map_err(|e| e.to_string())?;
+                write_private(&toml_path, rebuilt).map_err(|e| e.to_string())?;
             } else if !quiet {
                 println!(
                     "[memnos] note: existing [mcp_servers.memnos] in {} has multi-line or missing `args`; update `--profile {}` manually.",
@@ -1256,6 +1300,7 @@ fn run_agent_setup_impl(
                 );
             }
         }
+        restrict(&toml_path, 0o600);
         let agents_md = codex_dir.join("AGENTS.md");
         let cur = fs::read_to_string(&agents_md).unwrap_or_default();
         if !cur.contains("## memnos — long-term memory") {
@@ -1750,6 +1795,20 @@ pub fn run_autostart(remove: bool, include_proxy: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn upgrade_wiring_is_blocked_by_env_or_remote_desktop() {
+        let prefs = |remote| crate::desktop::DesktopPrefs {
+            last_mode_remote: remote,
+            ..Default::default()
+        };
+        for on in ["1", "true", "YES", " on "] {
+            assert!(super::wiring_blocked(on, None), "{on}");
+        }
+        assert!(super::wiring_blocked("", Some(&prefs(true))));
+        assert!(!super::wiring_blocked("", Some(&prefs(false))));
+        assert!(!super::wiring_blocked("0", None));
+    }
+
+    #[test]
     fn set_codex_env_repoints_only_the_memnos_env_table() {
         let toml = "[mcp_servers.memnos.env]\nMEMNOS_URL = \"http://old\"\nMEMNOS_TOKEN = \"a\"\nMEMNOS_NS = \"auto\"\n[other]\nMEMNOS_URL = \"keep\"\n";
         let out = super::set_codex_env(toml, "https://memnos.example.com", "b");
@@ -1905,6 +1964,30 @@ mod tests {
                 .join("bin")
                 .join("statusline.cmd")
                 .is_file());
+        }
+
+        // Token-bearing shims, configs and backups are private to the owner
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| fs::metadata(tmp.join(p)).unwrap().permissions().mode() & 0o777;
+            for shim in [
+                ".memnos/bin/statusline",
+                ".local/bin/statusline",
+                ".memnos/bin/claude-statusline-mux.sh",
+            ] {
+                assert_eq!(mode(shim), 0o700, "{shim}");
+            }
+            for file in [
+                ".claude.json",
+                ".claude/settings.json",
+                ".claude/settings.json.bak",
+                ".cursor/mcp.json",
+                ".codex/config.toml",
+                ".gemini/settings.json.bak",
+            ] {
+                assert_eq!(mode(file), 0o600, "{file}");
+            }
         }
 
         // Verify third-party hooks were preserved alongside memnos hooks

@@ -259,7 +259,7 @@ struct UpdateCache {
 }
 
 /// The CLI the user actually runs; the copy inside an app bundle is only the last resort.
-fn installed_cli() -> Option<PathBuf> {
+pub(crate) fn installed_cli() -> Option<PathBuf> {
     let name = if cfg!(windows) { "memnos.exe" } else { "memnos" };
     let home = home_dir();
     let mut dirs: Vec<PathBuf> = env::var_os("PATH")
@@ -276,7 +276,18 @@ fn installed_cli() -> Option<PathBuf> {
     if let Some(dir) = env::current_exe().ok().as_deref().and_then(Path::parent) {
         dirs.push(dir.to_path_buf());
     }
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+    first_cli(dirs, name)
+}
+
+/// A copy inside an app bundle only wins when nothing else exists.
+fn first_cli(dirs: Vec<PathBuf>, name: &str) -> Option<PathBuf> {
+    let found: Vec<PathBuf> = dirs
+        .into_iter()
+        .map(|d| d.join(name))
+        .filter(|p| p.is_file())
+        .collect();
+    let bundled = |p: &&PathBuf| p.to_string_lossy().contains(".app/");
+    found.iter().find(|p| !bundled(p)).or(found.first()).cloned()
 }
 
 fn cli_version(cli: &Path) -> Option<String> {
@@ -397,6 +408,28 @@ fn relaunch_app_bundle() -> bool {
     spawned
 }
 
+fn desktop_version_ok(found: Option<&str>, expected: &str) -> Result<(), String> {
+    match found {
+        Some(v) if v == expected => Ok(()),
+        _ => Err(format!(
+            "the desktop app is {} but the command line is v{}; reinstall MEMNOS to update the desktop app",
+            found.map_or_else(|| "missing".to_string(), |v| format!("v{}", v)),
+            expected
+        )),
+    }
+}
+
+/// Outside macOS nothing rebuilds the app, so check what actually sits beside the CLI.
+fn verify_desktop_beside(cli: &Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let cli = fs::canonicalize(cli).unwrap_or_else(|_| cli.to_path_buf());
+    let name = if cfg!(windows) { "memnos-desktop.exe" } else { "memnos-desktop" };
+    let expected = cli_version(&cli).ok_or("could not read the `memnos` version")?;
+    desktop_version_ok(cli_version(&cli.with_file_name(name)).as_deref(), &expected)
+}
+
 fn run_update() -> Result<Value, String> {
     let cli = installed_cli().ok_or("the `memnos` command was not found")?;
     let have = cli_version(&cli).ok_or("could not read the `memnos` version")?;
@@ -405,6 +438,7 @@ fn run_update() -> Result<Value, String> {
         UpdateStep::InstallApp => run_logged(&cli, &["app", "--install"])?,
         UpdateStep::Nothing => return Ok(json!({ "message": "Already up to date." })),
     }
+    verify_desktop_beside(&cli)?;
     let message = if relaunch_app_bundle() {
         "Updated. Restarting…"
     } else {
@@ -454,16 +488,49 @@ fn reply(ctype: &str, body: impl Into<Body>) -> Response {
             (header::CONTENT_SECURITY_POLICY, STUDIO_CSP),
             (header::CACHE_CONTROL, "no-store"),
             (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                "same-origin",
+            ),
         ],
         body.into(),
     )
         .into_response()
 }
 
+/// UID owning the client end of a 127.0.0.1 connection, from `/proc/net/tcp` content.
+#[cfg(any(test, target_os = "linux"))]
+fn loopback_peer_uid(proc_net_tcp: &str, peer_port: u16, server_port: u16) -> Option<u32> {
+    let ip = u32::from_ne_bytes([127, 0, 0, 1]);
+    let local = format!("{:08X}:{:04X}", ip, peer_port);
+    let remote = format!("{:08X}:{:04X}", ip, server_port);
+    proc_net_tcp.lines().find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // sl local remote state queues timer retransmits uid ...; 01 = established
+        (f.get(1) == Some(&local.as_str())
+            && f.get(2) == Some(&remote.as_str())
+            && f.get(3) == Some(&"01"))
+        .then(|| f.get(7)?.parse().ok())
+        .flatten()
+    })
+}
+
+/// Fails closed. Retries because `/proc/net/tcp` can skip rows while the table changes.
+#[cfg(target_os = "linux")]
+pub fn peer_is_current_user(peer: std::net::SocketAddr, server_port: u16) -> bool {
+    let me = unsafe { libc::geteuid() };
+    peer.ip() == std::net::Ipv4Addr::LOCALHOST
+        && (0..3).any(|_| {
+            fs::read_to_string("/proc/net/tcp")
+                .is_ok_and(|t| loopback_peer_uid(&t, peer.port(), server_port) == Some(me))
+        })
+}
+
 pub async fn studio_handle(studio: std::sync::Arc<Studio>, req: Request<Body>) -> Response {
     let cookie = format!("memnos_studio_{}={}", studio.port, studio.session);
     // Scoped so no borrow of the body is held across an await (the future must stay `Send`).
-    let (host_ok, has_cookie, bearer_ok) = {
+    let (host_ok, has_cookie, bearer_ok, same_origin_fetch) = {
         let head = |name: header::HeaderName| {
             req.headers()
                 .get(name)
@@ -474,6 +541,11 @@ pub async fn studio_handle(studio: std::sync::Arc<Studio>, req: Request<Body>) -
             head(header::HOST) == format!("127.0.0.1:{}", studio.port),
             head(header::COOKIE).split(';').any(|c| c.trim() == cookie),
             head(header::AUTHORIZATION) == format!("Bearer {}", studio.nonce),
+            // Ports do not separate sites: another localhost page is "same-site" and carries cookies.
+            matches!(
+                head(header::HeaderName::from_static("sec-fetch-site")),
+                "" | "same-origin" | "none"
+            ),
         )
     };
     // Exact Host match defeats DNS rebinding.
@@ -512,7 +584,7 @@ pub async fn studio_handle(studio: std::sync::Arc<Studio>, req: Request<Body>) -
             );
             reply("text/html; charset=utf-8", html)
         }
-        "/boot.js" if has_cookie => reply(
+        "/boot.js" if has_cookie && same_origin_fetch => reply(
             "application/javascript; charset=utf-8",
             studio.boot_js.clone(),
         ),
@@ -1189,10 +1261,12 @@ mod tests {
     use super::{
         is_loopback_url, merge_desktop_prefs, render_linux_desktop_entry, render_macos_info_plist,
         render_windows_shortcut_script, resolve_app_target, resolve_app_target_inner, same_origin,
-        plan_update, semver_gt, studio_handle, update_status, wire_config, write_private_file, Body, DesktopPrefs, Request, Studio,
+        desktop_version_ok, first_cli, loopback_peer_uid, plan_update, semver_gt, studio_handle, update_status, wire_config, write_private_file, Body, DesktopPrefs, Request, Studio,
         UpdateStep, WireRequest,
     };
     use crate::config::Config;
+    #[cfg(target_os = "linux")]
+    use super::peer_is_current_user;
 
     #[test]
     fn test_macos_info_plist_enables_ats_and_local_network() {
@@ -1280,6 +1354,54 @@ mod tests {
     }
 
     #[test]
+    fn test_loopback_peer_uid_matches_only_the_established_client_row() {
+        let ip = format!("{:08X}", u32::from_ne_bytes([127, 0, 0, 1]));
+        let row = |l: u16, r: u16, st: &str, uid: u32| {
+            format!("  0: {ip}:{l:04X} {ip}:{r:04X} {st} 00000000:00000000 00:00000000 00000000  {uid}        0 99 1\n")
+        };
+        let table = format!(
+            "  sl  local_address rem_address st\n{}{}{}",
+            row(4242, 50000, "01", 7), // server side of the connection, owned by us
+            row(50000, 4242, "01", 1001),
+            row(50001, 4242, "06", 0), // TIME_WAIT
+        );
+        assert_eq!(loopback_peer_uid(&table, 50000, 4242), Some(1001));
+        assert_eq!(loopback_peer_uid(&table, 50001, 4242), None);
+        assert_eq!(loopback_peer_uid(&table, 50002, 4242), None);
+        assert_eq!(loopback_peer_uid("", 50000, 4242), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_peer_is_current_user_on_a_real_socket() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_accepted, peer) = server.accept().unwrap();
+        assert!(peer_is_current_user(peer, port));
+        assert!(!peer_is_current_user(peer, port.wrapping_add(1)));
+        drop(client);
+    }
+
+    #[test]
+    fn test_desktop_version_and_cli_choice() {
+        assert!(desktop_version_ok(Some("0.2.12"), "0.2.12").is_ok());
+        assert!(desktop_version_ok(Some("0.2.11"), "0.2.12").unwrap_err().contains("reinstall"));
+        assert!(desktop_version_ok(None, "0.2.12").is_err());
+
+        let dir = std::env::temp_dir().join(format!("memnos-cli-pick-{}", std::process::id()));
+        let (bundle, user) = (dir.join("MEMNOS.app/Contents/MacOS"), dir.join("bin"));
+        for d in [&bundle, &user] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("memnos"), "").unwrap();
+        }
+        let dirs = vec![bundle.clone(), user.clone()];
+        assert_eq!(first_cli(dirs, "memnos"), Some(user.join("memnos")));
+        assert_eq!(first_cli(vec![bundle.clone()], "memnos"), Some(bundle.join("memnos")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn test_launcher_rendering_escapes_paths() {
         let entry = render_linux_desktop_entry("/opt/a $b/memnos-desktop");
         assert!(entry.contains("Exec=\"/opt/a \\$b/memnos-desktop\""));
@@ -1319,6 +1441,16 @@ mod tests {
         assert_eq!(call("GET", "/?k=t1", &[host]).await.status(), 303);
         assert_eq!(call("GET", "/?k=t1", &[host]).await.status(), 403, "ticket is one-time");
         assert_eq!(call("GET", "/boot.js", &[host, cookie]).await.status(), 200);
+        for site in ["cross-site", "same-site"] {
+            let r = call("GET", "/boot.js", &[host, cookie, ("sec-fetch-site", site)]).await;
+            assert_eq!(r.status(), 404, "{site}");
+        }
+        for site in ["same-origin", "none"] {
+            let r = call("GET", "/boot.js", &[host, cookie, ("sec-fetch-site", site)]).await;
+            assert_eq!(r.status(), 200, "{site}");
+            assert_eq!(r.headers()["cross-origin-resource-policy"], "same-origin");
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        }
         assert_eq!(call("GET", "/", &[("host", "evil.example"), cookie]).await.status(), 403);
         assert_eq!(call("POST", "/desktop-ipc/nope", &[host, cookie]).await.status(), 403);
         let auth = ("authorization", "Bearer n1");

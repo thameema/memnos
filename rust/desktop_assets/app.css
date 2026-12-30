@@ -1854,3 +1854,5 @@ input.masked-secret {
 .harness-row .err { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
 .update-banner { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 1000; display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 14px; max-width: 92vw; background: var(--warn-bg); border: 1px solid var(--warn); border-radius: 999px; backdrop-filter: blur(12px); font-size: 13px; }
 .update-banner[hidden] { display: none; }
+.harness-note { padding: 8px 10px; border: 1px solid var(--warn); border-radius: 8px; background: var(--warn-bg); font-size: 13px; }
+.harness-note[hidden] { display: none; }

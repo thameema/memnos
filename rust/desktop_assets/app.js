@@ -525,7 +525,7 @@ let sseSource = null;
 let sseRefreshTimer = null;
 let pollFallbackTimer = null;
 
-// ---- Theme Switcher (Slack Aubergine default) ----
+// ---- Theme Switcher (Daylight (Light) default) ----
 const themeSel = $("#theme-select");
 themeSel.value = localStorage.getItem(THEME_KEY) || "daylight";
 themeSel.onchange = () => {
@@ -705,6 +705,7 @@ if (IPC) {
   $("#harness-pill").hidden = false;
   $("#harness-pill").onclick = () => {
     $("#harness-target").textContent = serverBase();
+    $("#harness-admin-note").hidden = !(wsData && wsData.is_admin && !isLoopbackUrl(serverBase()));
     $("#harness-modal").hidden = false;
     runHarnessAction("harnesses_scan");
   };

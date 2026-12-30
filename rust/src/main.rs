@@ -3,7 +3,7 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use memnos_core::{
     agent_setup::{
-        auto_sync_installed_agents, is_agent_target, run_agent_setup, run_agent_setup_with_profile,
+        auto_sync_installed_agents, is_agent_target, post_upgrade_wiring_blocked, run_agent_setup, run_agent_setup_with_profile,
         run_autostart,
     },
     code_anchors::extract_code_anchors,
@@ -3399,7 +3399,10 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                         .as_str(),
                     "1" | "true" | "yes" | "on"
                 );
-                if !in_ci && !session_token(&cfg).trim().is_empty() {
+                if !in_ci
+                    && !post_upgrade_wiring_blocked()
+                    && !session_token(&cfg).trim().is_empty()
+                {
                     let _ = Command::new(&installed_exe)
                         .args(["agent-setup", "all", "--namespace", "auto", "--force"])
                         .stdout(Stdio::null())

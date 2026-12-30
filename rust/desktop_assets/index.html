@@ -140,6 +140,7 @@
         <button type="button" id="harness-close" class="ghost sm" aria-label="Close">✕</button>
       </div>
       <p class="muted">AI tools found on this machine. Wiring connects them to <code id="harness-target"></code> using your current server sign-in, and keeps a <code>.bak</code> copy of edited config files.</p>
+      <p id="harness-admin-note" class="harness-note" hidden>You are signed in as <b>admin</b>. Wiring copies this admin token into your harness config files (owner-only permissions on macOS and Linux). Consider connecting with a scoped token first.</p>
       <p id="harness-cli-warn" class="err" hidden>The <code>memnos</code> command was not found. Install it first, or wired hooks will not run.</p>
       <div id="harness-list" class="harness-list"><div class="muted">Scanning…</div></div>
       <p id="harness-err" class="err" role="alert"></p>

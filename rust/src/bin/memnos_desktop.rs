@@ -209,6 +209,10 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
                 let _ = proxy.send_event(format!("window.__memnosIpcReply({},{});", id, out));
             });
         })
+        // The init script carries tokens: never let the view leave the embedded page.
+        .with_navigation_handler(|uri| {
+            uri.starts_with("memnos://localhost/") || uri.starts_with("http://memnos.localhost/")
+        })
         .with_custom_protocol("memnos".into(), |_id, req| {
             let path = req.uri().path();
             let (ctype, bytes): (&str, &[u8]) = match path {
@@ -322,9 +326,29 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
         });
         let app = axum::Router::new()
             .fallback(move |req: axum::extract::Request| studio_handle(studio.clone(), req));
+        // The launch URL is visible in process arguments, so refuse other local users outright.
+        #[cfg(target_os = "linux")]
+        let app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                use axum::{extract::ConnectInfo, http::StatusCode, response::IntoResponse};
+                let ours = req
+                    .extensions()
+                    .get::<ConnectInfo<std::net::SocketAddr>>()
+                    .is_some_and(|c| memnos_core::desktop::peer_is_current_user(c.0, port));
+                if ours {
+                    next.run(req).await
+                } else {
+                    StatusCode::FORBIDDEN.into_response()
+                }
+            },
+        ));
         open_app_window(&url);
         // shortcut: runs until interrupted, one process per launch; add an idle exit if they pile up.
-        axum::serve(listener, app).await.map_err(|e| e.to_string())
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await.map_err(|e| e.to_string())
     })
 }
 

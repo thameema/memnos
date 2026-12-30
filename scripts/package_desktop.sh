@@ -53,11 +53,18 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 foreach ($exe in 'memnos.exe', 'memnos-desktop.exe') {
     Copy-Item -Force (Join-Path $PSScriptRoot $exe) $dest
 }
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+# Read and write the registry value unexpanded so %VAR% entries stay as the user wrote them.
+$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+$userPath = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 if (($userPath -split ';') -notcontains $dest) {
-    $newPath = (@($userPath, $dest) | Where-Object { $_ }) -join ';'
-    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
+    $newPath = (@($userPath.TrimEnd(';'), $dest) | Where-Object { $_ }) -join ';'
+    $key.SetValue('Path', $newPath, $kind)
+    # Clearing a missing variable makes Windows announce the environment change.
+    [Environment]::SetEnvironmentVariable('MEMNOS_PATH_REFRESH', $null, 'User')
 }
+$key.Close()
 & (Join-Path $dest 'memnos.exe') app --install
 if ($LASTEXITCODE -ne 0) { throw 'Start Menu shortcut creation failed' }
 Write-Host "MEMNOS installed to $dest (open a new terminal to use 'memnos')."
