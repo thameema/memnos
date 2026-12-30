@@ -4,14 +4,26 @@
 //! the macOS `MEMNOS.app` bundle (with Retina `AppIcon.icns`) without any browser or WebView
 //! dependencies in `memnos`.
 
-use crate::config::{config_dir, home_dir, server_port, session_token, Config, BUILD_SHA, VERSION};
-use serde::Deserialize;
+use crate::agent_setup::{
+    canonical_agent_name, detect_installed_agents, inspect_installed_agent_wiring,
+    memnos_cli_available, run_agent_setup_with_profile, SUPPORTED_AGENTS,
+};
+use crate::config::{
+    config_dir, home_dir, load_config, server_port, session_token, Config, BUILD_SHA, VERSION,
+};
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct DesktopPrefs {
     #[serde(default)]
     pub remote_url: String,
@@ -32,6 +44,566 @@ pub fn load_desktop_prefs() -> Option<DesktopPrefs> {
     let path = config_dir().join("desktop_prefs.json");
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str::<DesktopPrefs>(&raw).ok()
+}
+
+// ---- Desktop IPC: runs on the user's machine, never on the MEMNOS server ----
+
+fn harness_label(id: &str) -> &str {
+    match id {
+        "claude-code" => "Claude Code",
+        "antigravity" => "Antigravity",
+        "cursor" => "Cursor",
+        "codex" => "Codex",
+        "windsurf" => "Windsurf",
+        "gemini-cli" => "Gemini CLI",
+        "claude-desktop" => "Claude Desktop",
+        "zed" => "Zed",
+        "omnigent" => "Omnigent",
+        "hermes" => "Hermes",
+        "openclaw" => "OpenClaw",
+        other => other,
+    }
+}
+
+pub fn harnesses_scan() -> Value {
+    let (detected, unwired) = inspect_installed_agent_wiring();
+    let harnesses: Vec<Value> = SUPPORTED_AGENTS
+        .iter()
+        .map(|&id| {
+            let installed = detected.contains(&id);
+            json!({
+                "id": id,
+                "label": harness_label(id),
+                "installed": installed,
+                "wired": installed && !unwired.contains(&id),
+            })
+        })
+        .collect();
+    json!({ "cli_in_path": memnos_cli_available(), "harnesses": harnesses })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireRequest {
+    #[serde(default)]
+    targets: Vec<String>,
+    url: Option<String>,
+    token: Option<String>,
+    namespace: Option<String>,
+}
+
+/// These values are written into shell hook commands, so only a safe alphabet is accepted.
+fn checked(value: Option<String>, what: &str, extra: &str) -> Result<Option<String>, String> {
+    let Some(v) = value.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if v.chars()
+        .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    {
+        Ok(Some(v))
+    } else {
+        Err(format!("{} contains unsupported characters", what))
+    }
+}
+
+fn wire_config(mut cfg: Config, req: &WireRequest) -> Result<Config, String> {
+    let url = checked(req.url.clone(), "server URL", ":/.-_[]")?;
+    let token = checked(req.token.clone(), "token", "._-")?;
+    let Some(url) = url else { return Ok(cfg) };
+    let url = url.trim_end_matches('/').to_string();
+    if !url::Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+        return Err("server URL must be http(s)".to_string());
+    }
+    // Local servers keep the config's own agent token rather than the UI's (admin) token,
+    // unless the config has none.
+    if !is_loopback_url(&url) || session_token(&cfg).is_empty() {
+        cfg.token_override = Some(token.ok_or("an access token is required for this server")?);
+    }
+    cfg.url_override = Some(url);
+    Ok(cfg)
+}
+
+fn harnesses_wire(payload: &Value) -> Result<Value, String> {
+    let req: WireRequest = serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    let namespace = checked(req.namespace.clone(), "namespace", ":_./-")?;
+    let cfg = wire_config(load_config(), &req)?;
+    let detected = detect_installed_agents();
+    let mut results = Vec::new();
+    for target in &req.targets {
+        let outcome = match canonical_agent_name(target).filter(|n| detected.contains(n)) {
+            Some(name) => run_agent_setup_with_profile(
+                name,
+                namespace.as_deref(),
+                None,
+                None,
+                true,
+                None,
+                &cfg,
+            ),
+            None => Err("not detected on this machine".to_string()),
+        };
+        results.push(json!({ "id": target, "ok": outcome.is_ok(), "error": outcome.err() }));
+    }
+    let mut out = harnesses_scan();
+    out["results"] = Value::Array(results);
+    Ok(out)
+}
+
+/// A Local connect only flips the mode, so the saved remote server survives the round trip.
+fn merge_desktop_prefs(old: DesktopPrefs, new: DesktopPrefs) -> DesktopPrefs {
+    if new.last_mode_remote {
+        new
+    } else {
+        DesktopPrefs {
+            last_mode_remote: false,
+            ..old
+        }
+    }
+}
+
+fn write_private_file(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&tmp)?.write_all(body.as_bytes())?;
+    fs::rename(&tmp, path)
+}
+
+fn save_desktop_prefs(payload: &Value) -> Result<Value, String> {
+    let new: DesktopPrefs = serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    let merged = merge_desktop_prefs(load_desktop_prefs().unwrap_or_default(), new);
+    let body = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
+    write_private_file(&config_dir().join("desktop_prefs.json"), &body)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true }))
+}
+
+// ---- Updates: keep the `memnos` CLI and the desktop app on the same version ----
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn semver_gt(candidate: &str, current: &str) -> bool {
+    match (parse_semver_tuple(candidate), parse_semver_tuple(current)) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
+}
+
+pub fn fetch_latest_published_version() -> Option<String> {
+    if let Ok(explicit) = env::var("MEMNOS_VERSION") {
+        let clean = explicit.trim().trim_start_matches(['v', 'V']).to_string();
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    let repo = env::var("MEMNOS_GITHUB_REPO").unwrap_or_else(|_| "thameema/memnos".to_string());
+    let gh_api = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    if let Ok(r) = ureq::get(&gh_api)
+        .set("User-Agent", "memnos-cli")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(4))
+        .call()
+    {
+        if let Ok(v) = r.into_json::<Value>() {
+            if let Some(tag) = v.get("tag_name").and_then(|s| s.as_str()) {
+                let clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    if let Ok(r) = ureq::get("https://pypi.org/pypi/memnos/json")
+        .timeout(std::time::Duration::from_secs(4))
+        .call()
+    {
+        if let Ok(v) = r.into_json::<Value>() {
+            if let Some(latest) = v
+                .get("info")
+                .and_then(|i| i.get("version"))
+                .and_then(|s| s.as_str())
+            {
+                let clean = latest.trim().trim_start_matches(['v', 'V']).to_string();
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
+}
+
+const UPDATE_CACHE_SECS: u64 = 6 * 60 * 60;
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct UpdateCache {
+    checked_at: u64,
+    latest: String,
+}
+
+/// The CLI the user actually runs; the copy inside an app bundle is only the last resort.
+pub(crate) fn installed_cli() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "memnos.exe" } else { "memnos" };
+    let home = home_dir();
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.push(home.join(".local").join("bin"));
+    #[cfg(unix)]
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    #[cfg(windows)]
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Memnos").join("bin"));
+    }
+    dirs.push(home.join(".memnos").join("bin"));
+    if let Some(dir) = env::current_exe().ok().as_deref().and_then(Path::parent) {
+        dirs.push(dir.to_path_buf());
+    }
+    first_cli(dirs, name)
+}
+
+/// A copy inside an app bundle only wins when nothing else exists.
+fn first_cli(dirs: Vec<PathBuf>, name: &str) -> Option<PathBuf> {
+    let found: Vec<PathBuf> = dirs
+        .into_iter()
+        .map(|d| d.join(name))
+        .filter(|p| p.is_file())
+        .collect();
+    let bundled = |p: &&PathBuf| p.to_string_lossy().contains(".app/");
+    found.iter().find(|p| !bundled(p)).or(found.first()).cloned()
+}
+
+fn cli_version(cli: &Path) -> Option<String> {
+    let out = Command::new(cli).arg("--version").output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| parse_semver_tuple(w).is_some())
+        .map(|w| w.trim_start_matches(['v', 'V']).to_string())
+}
+
+fn latest_version_cached() -> Option<String> {
+    let path = config_dir().join("update_check.json");
+    let cache: UpdateCache = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if !cache.latest.is_empty() && now.saturating_sub(cache.checked_at) < UPDATE_CACHE_SECS {
+        return Some(cache.latest);
+    }
+    // Offline: fall back to the stale answer and try again next launch.
+    let Some(latest) = fetch_latest_published_version() else {
+        return Some(cache.latest).filter(|l| !l.is_empty());
+    };
+    let fresh = UpdateCache {
+        checked_at: now,
+        latest: latest.clone(),
+    };
+    if let Ok(body) = serde_json::to_string(&fresh) {
+        let _ = write_private_file(&path, &body);
+    }
+    Some(latest)
+}
+
+fn update_status(current: &str, cli: Option<&str>, latest: Option<&str>) -> Value {
+    let newer = latest.is_some_and(|l| {
+        semver_gt(l, current) || cli.is_some_and(|c| semver_gt(l, c))
+    });
+    json!({
+        "current_version": current,
+        "cli_version": cli,
+        "latest_version": latest,
+        "update_available": newer,
+        "cli_mismatch": cli.is_some_and(|c| c != current),
+    })
+}
+
+pub fn check_update() -> Value {
+    let cli = installed_cli().as_deref().and_then(cli_version);
+    update_status(VERSION, cli.as_deref(), latest_version_cached().as_deref())
+}
+
+#[derive(Debug, PartialEq)]
+enum UpdateStep {
+    Upgrade,
+    InstallApp,
+    Nothing,
+}
+
+fn plan_update(current: &str, cli: &str, latest: Option<&str>) -> UpdateStep {
+    if latest.is_some_and(|l| semver_gt(l, cli)) || semver_gt(current, cli) {
+        UpdateStep::Upgrade
+    } else if semver_gt(cli, current) {
+        UpdateStep::InstallApp
+    } else {
+        UpdateStep::Nothing
+    }
+}
+
+/// Output goes to a file, not a pipe: on macOS `upgrade` closes this app while it is still running.
+fn run_logged(cli: &Path, args: &[&str]) -> Result<(), String> {
+    let log = config_dir().join("update.log");
+    fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
+    let out = fs::File::create(&log).map_err(|e| e.to_string())?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    let ok = Command::new(cli)
+        .args(args)
+        .env("MEMNOS_SKIP_AUTO_WIRE", "1")
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("update failed, details in {}", log.display()))
+    }
+}
+
+/// Reopen the app bundle once this process has exited. Returns false when not running from one.
+fn relaunch_app_bundle() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let Some(bundle) = env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .find(|a| a.extension().is_some_and(|x| x == "app"))
+            .map(Path::to_path_buf)
+    }) else {
+        return false;
+    };
+    let spawned = Command::new("/bin/sh")
+        .args(["-c", "sleep 1; open -n \"$0\""])
+        .arg(bundle)
+        .spawn()
+        .is_ok();
+    if spawned {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::process::exit(0);
+        });
+    }
+    spawned
+}
+
+fn desktop_version_ok(found: Option<&str>, expected: &str) -> Result<(), String> {
+    match found {
+        Some(v) if v == expected => Ok(()),
+        _ => Err(format!(
+            "the desktop app is {} but the command line is v{}; reinstall MEMNOS to update the desktop app",
+            found.map_or_else(|| "missing".to_string(), |v| format!("v{}", v)),
+            expected
+        )),
+    }
+}
+
+/// Outside macOS nothing rebuilds the app, so check what actually sits beside the CLI.
+fn verify_desktop_beside(cli: &Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let cli = fs::canonicalize(cli).unwrap_or_else(|_| cli.to_path_buf());
+    let name = if cfg!(windows) { "memnos-desktop.exe" } else { "memnos-desktop" };
+    let expected = cli_version(&cli).ok_or("could not read the `memnos` version")?;
+    desktop_version_ok(cli_version(&cli.with_file_name(name)).as_deref(), &expected)
+}
+
+fn run_update() -> Result<Value, String> {
+    let cli = installed_cli().ok_or("the `memnos` command was not found")?;
+    let have = cli_version(&cli).ok_or("could not read the `memnos` version")?;
+    match plan_update(VERSION, &have, latest_version_cached().as_deref()) {
+        UpdateStep::Upgrade => run_logged(&cli, &["upgrade"])?,
+        UpdateStep::InstallApp => run_logged(&cli, &["app", "--install"])?,
+        UpdateStep::Nothing => return Ok(json!({ "message": "Already up to date." })),
+    }
+    verify_desktop_beside(&cli)?;
+    let message = if relaunch_app_bundle() {
+        "Updated. Restarting…"
+    } else {
+        "Updated. Quit and reopen MEMNOS to finish."
+    };
+    Ok(json!({ "message": message }))
+}
+
+/// Single dispatcher shared by the native webview bridge and the Linux loopback routes.
+pub fn desktop_ipc(action: &str, payload: &Value) -> Value {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Reads stay lock-free so a slow update check never stalls the harness list.
+    let _guard = matches!(action, "harnesses_wire" | "save_desktop_prefs" | "run_update")
+        .then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    let out = match action {
+        "harnesses_scan" => Ok(harnesses_scan()),
+        "harnesses_wire" => harnesses_wire(payload),
+        "save_desktop_prefs" => save_desktop_prefs(payload),
+        "check_update" => Ok(check_update()),
+        "run_update" => run_update(),
+        _ => Err("unknown desktop action".to_string()),
+    };
+    out.unwrap_or_else(|e| json!({ "error": e }))
+}
+
+// ---- Loopback studio (Linux): same UI and IPC over 127.0.0.1 ----
+
+pub struct Studio {
+    pub port: u16,
+    /// One-time launch key: it is visible in the browser's process arguments.
+    pub ticket: std::sync::Mutex<Option<String>>,
+    pub session: String,
+    pub nonce: String,
+    pub boot_js: String,
+    pub html: &'static [u8],
+    pub css: &'static [u8],
+    pub js: &'static [u8],
+    pub cli: &'static [u8],
+}
+
+pub const STUDIO_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+fn reply(ctype: &str, body: impl Into<Body>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, ctype),
+            (header::CONTENT_SECURITY_POLICY, STUDIO_CSP),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                "same-origin",
+            ),
+        ],
+        body.into(),
+    )
+        .into_response()
+}
+
+/// UID owning the client end of a 127.0.0.1 connection, from `/proc/net/tcp` content.
+#[cfg(any(test, target_os = "linux"))]
+fn loopback_peer_uid(proc_net_tcp: &str, peer_port: u16, server_port: u16) -> Option<u32> {
+    let ip = u32::from_ne_bytes([127, 0, 0, 1]);
+    let local = format!("{:08X}:{:04X}", ip, peer_port);
+    let remote = format!("{:08X}:{:04X}", ip, server_port);
+    proc_net_tcp.lines().find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // sl local remote state queues timer retransmits uid ...; 01 = established
+        (f.get(1) == Some(&local.as_str())
+            && f.get(2) == Some(&remote.as_str())
+            && f.get(3) == Some(&"01"))
+        .then(|| f.get(7)?.parse().ok())
+        .flatten()
+    })
+}
+
+/// Fails closed. Retries because `/proc/net/tcp` can skip rows while the table changes.
+#[cfg(target_os = "linux")]
+pub fn peer_is_current_user(peer: std::net::SocketAddr, server_port: u16) -> bool {
+    let me = unsafe { libc::geteuid() };
+    peer.ip() == std::net::Ipv4Addr::LOCALHOST
+        && (0..3).any(|_| {
+            fs::read_to_string("/proc/net/tcp")
+                .is_ok_and(|t| loopback_peer_uid(&t, peer.port(), server_port) == Some(me))
+        })
+}
+
+pub async fn studio_handle(studio: std::sync::Arc<Studio>, req: Request<Body>) -> Response {
+    let cookie = format!("memnos_studio_{}={}", studio.port, studio.session);
+    // Scoped so no borrow of the body is held across an await (the future must stay `Send`).
+    let (host_ok, has_cookie, bearer_ok, same_origin_fetch) = {
+        let head = |name: header::HeaderName| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        };
+        (
+            head(header::HOST) == format!("127.0.0.1:{}", studio.port),
+            head(header::COOKIE).split(';').any(|c| c.trim() == cookie),
+            head(header::AUTHORIZATION) == format!("Bearer {}", studio.nonce),
+            // Ports do not separate sites: another localhost page is "same-site" and carries cookies.
+            matches!(
+                head(header::HeaderName::from_static("sec-fetch-site")),
+                "" | "same-origin" | "none"
+            ),
+        )
+    };
+    // Exact Host match defeats DNS rebinding.
+    if !host_ok {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let path = req.uri().path().to_string();
+    match path.as_str() {
+        "/admin/app.css" => reply("text/css; charset=utf-8", studio.css),
+        "/admin/app.js" => reply("application/javascript; charset=utf-8", studio.js),
+        "/admin/cli-reference.json" => reply("application/json; charset=utf-8", studio.cli),
+        "/" | "/index.html" => {
+            let key = req.uri().query().and_then(|q| q.strip_prefix("k="));
+            let mut ticket = studio.ticket.lock().unwrap_or_else(|e| e.into_inner());
+            if key.is_some() && key == ticket.as_deref() {
+                *ticket = None;
+                return (
+                    StatusCode::SEE_OTHER,
+                    [
+                        (header::LOCATION, "/".to_string()),
+                        (
+                            header::SET_COOKIE,
+                            format!("{}; Path=/; HttpOnly; SameSite=Strict", cookie),
+                        ),
+                    ],
+                )
+                    .into_response();
+            }
+            if !has_cookie {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let html = String::from_utf8_lossy(studio.html).replacen(
+                "<script src=\"/admin/app.js",
+                "<script src=\"/boot.js\"></script>\n  <script src=\"/admin/app.js",
+                1,
+            );
+            reply("text/html; charset=utf-8", html)
+        }
+        "/boot.js" if has_cookie && same_origin_fetch => reply(
+            "application/javascript; charset=utf-8",
+            studio.boot_js.clone(),
+        ),
+        p if p.starts_with("/desktop-ipc/") => {
+            if req.method() != Method::POST || !bearer_ok {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let action = p["/desktop-ipc/".len()..].to_string();
+            let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            };
+            let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let out = tokio::task::spawn_blocking(move || desktop_ipc(&action, &payload))
+                .await
+                .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+            reply("application/json; charset=utf-8", out.to_string())
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 pub fn same_origin(a: &str, b: &str) -> bool {
@@ -232,7 +804,7 @@ pub fn render_memnos_brand_rgba(size: u32) -> Vec<u8> {
     buf
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, not(target_os = "windows")))]
 fn crc32_png(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     for &b in data {
@@ -248,7 +820,7 @@ fn crc32_png(data: &[u8]) -> u32 {
     !crc
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, not(target_os = "windows")))]
 fn encode_uncompressed_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(((w * 4 + 1) * h) as usize);
     for y in 0..h {
@@ -540,9 +1112,86 @@ pub fn install_macos_app_bundle() -> Result<PathBuf, String> {
         Ok(bundle)
     };
 
+    // Packaging stages the bundle elsewhere without touching installed apps.
+    if let Some(dir) = env::var_os("MEMNOS_APP_DIR") {
+        return write_bundle(Path::new(&dir));
+    }
+
     let primary = write_bundle(&user_apps)?;
     let _ = write_bundle(&sys_apps);
     Ok(primary)
+}
+
+pub fn render_linux_desktop_entry(exec: &str) -> String {
+    let mut quoted = String::new();
+    for c in exec.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => quoted.push('\\'),
+            '%' => quoted.push('%'),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    format!(
+        "[Desktop Entry]\nType=Application\nName=MEMNOS\nComment=MEMNOS Workspace\nExec=\"{}\"\nIcon=memnos\nTerminal=false\nCategories=Development;\n",
+        quoted
+    )
+}
+
+pub fn render_windows_shortcut_script(target: &str, lnk: &str) -> String {
+    let q = |s: &str| s.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference='Stop'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Description='MEMNOS Workspace'; $s.Save()",
+        q(lnk),
+        q(target)
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_desktop_launcher() -> Result<PathBuf, String> {
+    install_macos_app_bundle()
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_desktop_launcher() -> Result<PathBuf, String> {
+    let bin = find_desktop_binary()?;
+    let bin = bin.to_string_lossy();
+    // canonicalize() yields a verbatim `\\?\` path, which shortcuts reject.
+    let bin = bin.strip_prefix(r"\\?\").unwrap_or(&bin);
+    let appdata = env::var("APPDATA").map_err(|_| "APPDATA is not set".to_string())?;
+    let lnk = PathBuf::from(appdata)
+        .join(r"Microsoft\Windows\Start Menu\Programs")
+        .join("MEMNOS.lnk");
+    let script = render_windows_shortcut_script(bin, &lnk.to_string_lossy());
+    let ok = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if ok {
+        Ok(lnk)
+    } else {
+        Err("could not create the Start Menu shortcut".to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn install_desktop_launcher() -> Result<PathBuf, String> {
+    let bin = find_desktop_binary()?;
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".local").join("share"));
+    let icons = data.join("icons/hicolor/256x256/apps");
+    let apps = data.join("applications");
+    fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
+    let png = encode_uncompressed_rgba_png(256, 256, &render_memnos_brand_rgba(256));
+    fs::write(icons.join("memnos.png"), png).map_err(|e| e.to_string())?;
+    let entry = apps.join("memnos.desktop");
+    fs::write(&entry, render_linux_desktop_entry(&bin.to_string_lossy()))
+        .map_err(|e| e.to_string())?;
+    Ok(entry)
 }
 
 pub fn run_desktop_app(
@@ -551,22 +1200,9 @@ pub fn run_desktop_app(
     install_bundle: bool,
     cfg: &Config,
 ) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
     if install_bundle {
-        let bundle = install_macos_app_bundle()?;
-        println!(
-            "[memnos] installed macOS desktop bundle -> {}",
-            bundle.display()
-        );
-        return Ok(());
-    }
-    #[cfg(not(target_os = "macos"))]
-    if install_bundle {
-        let bin = find_desktop_binary()?;
-        println!(
-            "[memnos] desktop binary ready at {} (run `memnos app` to launch)",
-            bin.display()
-        );
+        let path = install_desktop_launcher()?;
+        println!("[memnos] installed desktop launcher -> {}", path.display());
         return Ok(());
     }
 
@@ -623,10 +1259,14 @@ pub fn run_desktop_app(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_loopback_url, render_macos_info_plist, resolve_app_target, resolve_app_target_inner,
-        same_origin, DesktopPrefs,
+        is_loopback_url, merge_desktop_prefs, render_linux_desktop_entry, render_macos_info_plist,
+        render_windows_shortcut_script, resolve_app_target, resolve_app_target_inner, same_origin,
+        desktop_version_ok, first_cli, loopback_peer_uid, plan_update, semver_gt, studio_handle, update_status, wire_config, write_private_file, Body, DesktopPrefs, Request, Studio,
+        UpdateStep, WireRequest,
     };
     use crate::config::Config;
+    #[cfg(target_os = "linux")]
+    use super::peer_is_current_user;
 
     #[test]
     fn test_macos_info_plist_enables_ats_and_local_network() {
@@ -638,6 +1278,183 @@ mod tests {
         assert!(!xml.contains("NSAllowsLocalNetworking"));
         assert!(xml.contains("<key>NSLocalNetworkUsageDescription</key>"));
         assert!(xml.contains("<string>0.2.6.9766a99</string>"));
+    }
+
+    #[test]
+    fn test_wire_config_guards_url_and_token() {
+        let req = |url: &str, token: &str| WireRequest {
+            url: Some(url.to_string()),
+            token: Some(token.to_string()),
+            ..Default::default()
+        };
+        let cfg = wire_config(Config::default(), &req("https://memnos.example.com/", "mnk_a")).unwrap();
+        assert_eq!(cfg.url_override.as_deref(), Some("https://memnos.example.com"));
+        assert_eq!(cfg.token_override.as_deref(), Some("mnk_a"));
+
+        let mut with_token = Config::default();
+        with_token.admin_token = Some("mnk_local".to_string());
+        let local = wire_config(with_token, &req("http://127.0.0.1:8900", "mnk_admin")).unwrap();
+        assert_eq!(local.token_override, None);
+
+        for (u, t) in [
+            ("https://memnos.example.com", ""),
+            ("https://a.com\" & calc", "mnk_a"),
+            ("file:///etc/passwd", "mnk_a"),
+            ("https://memnos.example.com", "x$(id)"),
+        ] {
+            assert!(wire_config(Config::default(), &req(u, t)).is_err(), "{u} {t}");
+        }
+    }
+
+    #[test]
+    fn test_local_connect_keeps_saved_remote_and_file_is_private() {
+        let remote = DesktopPrefs {
+            remote_url: "https://memnos.example.com".to_string(),
+            remote_token: "mnk_r".to_string(),
+            last_mode_remote: true,
+        };
+        let merged = merge_desktop_prefs(remote, DesktopPrefs::default());
+        assert!(!merged.last_mode_remote);
+        assert_eq!(merged.remote_token, "mnk_r");
+
+        let dir = std::env::temp_dir().join(format!("memnos-prefs-test-{}", std::process::id()));
+        let path = dir.join("desktop_prefs.json");
+        write_private_file(&path, "{}").unwrap();
+        write_private_file(&path, "{}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_semver_and_update_payload() {
+        assert!(semver_gt("v0.2.12", "0.2.11"));
+        assert!(semver_gt("0.10.0", "0.9.9"));
+        assert!(!semver_gt("0.2.11", "0.2.11"));
+        assert!(!semver_gt("garbage", "0.2.11"));
+
+        let same = update_status("0.2.11", Some("0.2.11"), Some("0.2.11"));
+        assert_eq!(same["update_available"], false);
+        assert_eq!(same["cli_mismatch"], false);
+        let offline = update_status("0.2.11", None, None);
+        assert_eq!(offline["update_available"], false);
+        assert_eq!(offline["cli_mismatch"], false);
+        let new = update_status("0.2.11", Some("0.2.12"), Some("0.2.12"));
+        assert_eq!(new["update_available"], true);
+        assert_eq!(new["cli_mismatch"], true);
+        assert_eq!(new["latest_version"], "0.2.12");
+
+        assert_eq!(plan_update("0.2.11", "0.2.11", Some("0.2.12")), UpdateStep::Upgrade);
+        assert_eq!(plan_update("0.2.11", "0.2.12", Some("0.2.12")), UpdateStep::InstallApp);
+        assert_eq!(plan_update("0.2.12", "0.2.11", None), UpdateStep::Upgrade);
+        assert_eq!(plan_update("0.2.11", "0.2.11", Some("0.2.11")), UpdateStep::Nothing);
+    }
+
+    #[test]
+    fn test_loopback_peer_uid_matches_only_the_established_client_row() {
+        let ip = format!("{:08X}", u32::from_ne_bytes([127, 0, 0, 1]));
+        let row = |l: u16, r: u16, st: &str, uid: u32| {
+            format!("  0: {ip}:{l:04X} {ip}:{r:04X} {st} 00000000:00000000 00:00000000 00000000  {uid}        0 99 1\n")
+        };
+        let table = format!(
+            "  sl  local_address rem_address st\n{}{}{}",
+            row(4242, 50000, "01", 7), // server side of the connection, owned by us
+            row(50000, 4242, "01", 1001),
+            row(50001, 4242, "06", 0), // TIME_WAIT
+        );
+        assert_eq!(loopback_peer_uid(&table, 50000, 4242), Some(1001));
+        assert_eq!(loopback_peer_uid(&table, 50001, 4242), None);
+        assert_eq!(loopback_peer_uid(&table, 50002, 4242), None);
+        assert_eq!(loopback_peer_uid("", 50000, 4242), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_peer_is_current_user_on_a_real_socket() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_accepted, peer) = server.accept().unwrap();
+        assert!(peer_is_current_user(peer, port));
+        assert!(!peer_is_current_user(peer, port.wrapping_add(1)));
+        drop(client);
+    }
+
+    #[test]
+    fn test_desktop_version_and_cli_choice() {
+        assert!(desktop_version_ok(Some("0.2.12"), "0.2.12").is_ok());
+        assert!(desktop_version_ok(Some("0.2.11"), "0.2.12").unwrap_err().contains("reinstall"));
+        assert!(desktop_version_ok(None, "0.2.12").is_err());
+
+        let dir = std::env::temp_dir().join(format!("memnos-cli-pick-{}", std::process::id()));
+        let (bundle, user) = (dir.join("MEMNOS.app/Contents/MacOS"), dir.join("bin"));
+        for d in [&bundle, &user] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("memnos"), "").unwrap();
+        }
+        let dirs = vec![bundle.clone(), user.clone()];
+        assert_eq!(first_cli(dirs, "memnos"), Some(user.join("memnos")));
+        assert_eq!(first_cli(vec![bundle.clone()], "memnos"), Some(bundle.join("memnos")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_launcher_rendering_escapes_paths() {
+        let entry = render_linux_desktop_entry("/opt/a $b/memnos-desktop");
+        assert!(entry.contains("Exec=\"/opt/a \\$b/memnos-desktop\""));
+        assert!(entry.contains("Icon=memnos"));
+        let ps = render_windows_shortcut_script("C:\\o'x\\memnos-desktop.exe", "a.lnk");
+        assert!(ps.contains("o''x"));
+    }
+
+    #[tokio::test]
+    async fn test_loopback_studio_requires_ticket_cookie_nonce_and_host() {
+        let studio = std::sync::Arc::new(Studio {
+            port: 4242,
+            ticket: std::sync::Mutex::new(Some("t1".to_string())),
+            session: "s1".to_string(),
+            nonce: "n1".to_string(),
+            boot_js: "secret".to_string(),
+            html: b"<script src=\"/admin/app.js\"></script>",
+            css: b"",
+            js: b"",
+            cli: b"{}",
+        });
+        let call = |method: &str, uri: &str, headers: &[(&str, &str)]| {
+            let mut b = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let fut = studio_handle(studio.clone(), b.body(Body::empty()).unwrap());
+            fn served_by_axum<T: Send>(t: T) -> T {
+                t // the Linux router needs a `Send` future; assert it on every platform
+            }
+            served_by_axum(fut)
+        };
+        let host = ("host", "127.0.0.1:4242");
+        let cookie = ("cookie", "memnos_studio_4242=s1");
+        assert_eq!(call("GET", "/boot.js", &[host]).await.status(), 404);
+        assert_eq!(call("GET", "/", &[host]).await.status(), 403);
+        assert_eq!(call("GET", "/?k=t1", &[host]).await.status(), 303);
+        assert_eq!(call("GET", "/?k=t1", &[host]).await.status(), 403, "ticket is one-time");
+        assert_eq!(call("GET", "/boot.js", &[host, cookie]).await.status(), 200);
+        for site in ["cross-site", "same-site"] {
+            let r = call("GET", "/boot.js", &[host, cookie, ("sec-fetch-site", site)]).await;
+            assert_eq!(r.status(), 404, "{site}");
+        }
+        for site in ["same-origin", "none"] {
+            let r = call("GET", "/boot.js", &[host, cookie, ("sec-fetch-site", site)]).await;
+            assert_eq!(r.status(), 200, "{site}");
+            assert_eq!(r.headers()["cross-origin-resource-policy"], "same-origin");
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        }
+        assert_eq!(call("GET", "/", &[("host", "evil.example"), cookie]).await.status(), 403);
+        assert_eq!(call("POST", "/desktop-ipc/nope", &[host, cookie]).await.status(), 403);
+        let auth = ("authorization", "Bearer n1");
+        assert_eq!(call("POST", "/desktop-ipc/nope", &[host, auth]).await.status(), 200);
     }
 
     #[test]

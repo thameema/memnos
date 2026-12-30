@@ -47,13 +47,10 @@ jobs:
         shell: bash
         run: |
           rm -rf dist && mkdir -p dist
-          BIN="./target/release/memnos${{ matrix.ext }}"
-          DBIN="./target/release/memnos-desktop${{ matrix.ext }}"
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            powershell -NoProfile -Command "Compress-Archive -Path '$BIN','$DBIN' -DestinationPath 'dist/memnos-${{ matrix.target_label }}.zip' -Force"
-          else
+          if [[ "${{ matrix.os }}" != "windows-latest" ]]; then
             tar -czf "dist/memnos-${{ matrix.target_label }}.tar.gz" -C ./target/release memnos memnos-desktop
           fi
+          bash scripts/package_desktop.sh
           python scripts/build_native_wheel.py --bin-dir ./target/release --out-dir dist --platform-tag "${{ matrix.wheel_tag }}"
       - name: Run release hygiene gate on binaries, archive, and native wheel
         shell: bash
@@ -108,13 +105,10 @@ jobs:
         shell: bash
         run: |
           rm -rf dist && mkdir -p dist
-          BIN="./target/release/memnos${{ matrix.ext }}"
-          DBIN="./target/release/memnos-desktop${{ matrix.ext }}"
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            powershell -NoProfile -Command "Compress-Archive -Path '$BIN','$DBIN' -DestinationPath 'dist/memnos-${{ matrix.target_label }}.zip' -Force"
-          else
+          if [[ "${{ matrix.os }}" != "windows-latest" ]]; then
             tar -czf "dist/memnos-${{ matrix.target_label }}.tar.gz" -C ./target/release memnos memnos-desktop
           fi
+          bash scripts/package_desktop.sh
       - name: Enforce release hygiene gate on binaries & archive
         shell: bash
         run: bash scripts/release_hygiene.sh "./target/release/memnos${{ matrix.ext }}"

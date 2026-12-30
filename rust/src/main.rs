@@ -3,7 +3,7 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use memnos_core::{
     agent_setup::{
-        auto_sync_installed_agents, is_agent_target, run_agent_setup, run_agent_setup_with_profile,
+        auto_sync_installed_agents, is_agent_target, post_upgrade_wiring_blocked, run_agent_setup, run_agent_setup_with_profile,
         run_autostart,
     },
     code_anchors::extract_code_anchors,
@@ -13,7 +13,7 @@ use memnos_core::{
     },
     control::Control,
     db::build_pool,
-    desktop::run_desktop_app,
+    desktop::{fetch_latest_published_version, run_desktop_app, semver_gt},
     embed::Embedder,
     extract::Extractor,
     gateway::run_gateway,
@@ -226,7 +226,7 @@ enum Commands {
         /// access token (admin or role-scoped; defaults to local config or MEMNOS_TOKEN)
         #[arg(long)]
         token: Option<String>,
-        /// install ~/Applications/MEMNOS.app bundle on macOS for Dock & Spotlight launch
+        /// install the desktop launcher (macOS app bundle, Linux menu entry, Windows Start Menu shortcut)
         #[arg(long)]
         install: bool,
     },
@@ -2483,23 +2483,6 @@ async fn start_background_server(cfg: &mut Config, port_override: Option<u16>) -
     ))
 }
 
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
-}
-
-fn semver_gt(candidate: &str, current: &str) -> bool {
-    match (parse_semver_tuple(candidate), parse_semver_tuple(current)) {
-        (Some(c), Some(cur)) => c > cur,
-        _ => false,
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UpgradePlan {
     target_swap_ver: Option<String>,
@@ -2533,50 +2516,6 @@ fn plan_upgrade_action(
         server_needs_reload,
         needs_backup_and_apply,
     }
-}
-
-fn fetch_latest_published_version() -> Option<String> {
-    if let Ok(explicit) = env::var("MEMNOS_VERSION") {
-        let clean = explicit.trim().trim_start_matches(['v', 'V']).to_string();
-        if !clean.is_empty() {
-            return Some(clean);
-        }
-    }
-    let repo = env::var("MEMNOS_GITHUB_REPO").unwrap_or_else(|_| "thameema/memnos".to_string());
-    let gh_api = format!("https://api.github.com/repos/{}/releases/latest", repo);
-    if let Ok(r) = ureq::get(&gh_api)
-        .set("User-Agent", "memnos-cli")
-        .set("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(4))
-        .call()
-    {
-        if let Ok(v) = r.into_json::<Value>() {
-            if let Some(tag) = v.get("tag_name").and_then(|s| s.as_str()) {
-                let clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
-                if !clean.is_empty() {
-                    return Some(clean);
-                }
-            }
-        }
-    }
-    if let Ok(r) = ureq::get("https://pypi.org/pypi/memnos/json")
-        .timeout(Duration::from_secs(4))
-        .call()
-    {
-        if let Ok(v) = r.into_json::<Value>() {
-            if let Some(latest) = v
-                .get("info")
-                .and_then(|i| i.get("version"))
-                .and_then(|s| s.as_str())
-            {
-                let clean = latest.trim().trim_start_matches(['v', 'V']).to_string();
-                if !clean.is_empty() {
-                    return Some(clean);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn atomic_swap_binary(src: &Path, dst_raw: &Path) -> Result<(), String> {
@@ -3460,7 +3399,10 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
                         .as_str(),
                     "1" | "true" | "yes" | "on"
                 );
-                if !in_ci && !session_token(&cfg).trim().is_empty() {
+                if !in_ci
+                    && !post_upgrade_wiring_blocked()
+                    && !session_token(&cfg).trim().is_empty()
+                {
                     let _ = Command::new(&installed_exe)
                         .args(["agent-setup", "all", "--namespace", "auto", "--force"])
                         .stdout(Stdio::null())

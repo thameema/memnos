@@ -13,13 +13,9 @@ use memnos_core::{
     desktop::{is_loopback_url, resolve_app_target_detailed},
 };
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 const EMBED_HTML: &[u8] = include_bytes!("../../desktop_assets/index.html");
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 const EMBED_CSS: &[u8] = include_bytes!("../../desktop_assets/app.css");
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 const EMBED_JS: &[u8] = include_bytes!("../../desktop_assets/app.js");
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 const EMBED_CLI: &[u8] = include_bytes!("../../../docs/cli-reference.json");
 
 #[derive(Parser, Debug)]
@@ -36,23 +32,14 @@ struct DesktopArgs {
     /// Access token (`mnk_...`; defaults to local config admin_token on loopback)
     #[arg(long)]
     token: Option<String>,
+
+    /// Never open a window (Linux): print CLI guidance and exit
+    #[arg(long)]
+    headless: bool,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Result<(), String> {
-    use muda::{Menu, PredefinedMenuItem, Submenu};
+fn boot_script(base_url: &str, token: &str, explicit_url: bool, ipc: serde_json::Value) -> String {
     use serde_json::json;
-    use tao::{
-        dpi::LogicalSize,
-        event::{Event, WindowEvent},
-        event_loop::{ControlFlow, EventLoop},
-        window::{Icon, WindowBuilder},
-    };
-    use wry::{
-        dpi::{LogicalPosition as WryLogicalPos, LogicalSize as WryLogicalSize},
-        http::Response as HttpResponse,
-        Rect, WebViewBuilder,
-    };
 
     let local_cfg = load_config();
     let local_url = server_url(&local_cfg).trim_end_matches('/').to_string();
@@ -67,7 +54,7 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
         String::new()
     };
 
-    let boot_script = format!(
+    format!(
         "window.__MEMNOS_UI__ = {}; window.__MEMNOS_BOOT__ = {};",
         json!({
             "version": VERSION,
@@ -80,17 +67,52 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
             "local_url": local_url,
             "local_token": local_tok,
             "desktop": true,
+            "ipc": ipc,
             "app_version": VERSION,
             "app_build": BUILD_SHA,
         })
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Result<(), String> {
+    use memnos_core::desktop::desktop_ipc;
+    use muda::{Menu, PredefinedMenuItem, Submenu};
+    use tao::{
+        dpi::LogicalSize,
+        event::{Event, WindowEvent},
+        event_loop::{ControlFlow, EventLoopBuilder},
+        window::{Icon, WindowBuilder},
+    };
+    use wry::{
+        dpi::{LogicalPosition as WryLogicalPos, LogicalSize as WryLogicalSize},
+        http::Response as HttpResponse,
+        Rect, WebViewBuilder,
+    };
+
+    let boot_script = boot_script(
+        base_url,
+        token,
+        explicit_url,
+        serde_json::json!({ "mode": "wry" }),
     );
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<String>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
 
     let menu_bar = Menu::new();
     let app_m = Submenu::new("MEMNOS", true);
     let _ = app_m.append_items(&[
-        &PredefinedMenuItem::about(None, None),
+        // Explicit versions: the bundle's build string would otherwise appear in About.
+        &PredefinedMenuItem::about(
+            None,
+            Some(muda::AboutMetadata {
+                name: Some("MEMNOS".into()),
+                version: Some(VERSION.into()),
+                short_version: Some(String::new()),
+                ..Default::default()
+            }),
+        ),
         &PredefinedMenuItem::separator(),
         &PredefinedMenuItem::services(None),
         &PredefinedMenuItem::separator(),
@@ -121,19 +143,13 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
     #[cfg(target_os = "macos")]
     menu_bar.init_for_nsapp();
 
-    let title_ver = if BUILD_SHA.is_empty() {
-        format!("v{}", VERSION)
-    } else {
-        format!("v{} ({})", VERSION, BUILD_SHA)
-    };
-
     let rgba64 = memnos_core::desktop::render_memnos_brand_rgba(64);
     let win_icon = Icon::from_rgba(rgba64, 64, 64).ok();
 
     let mut wb = WindowBuilder::new()
         .with_title(format!(
-            "MEMNOS {} · {}",
-            title_ver,
+            "MEMNOS v{} · {}",
+            VERSION,
             base_url
                 .trim_start_matches("http://")
                 .trim_start_matches("https://")
@@ -171,10 +187,32 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
 
     let webview = WebViewBuilder::new()
         .with_bounds(init_bounds)
-        .with_background_color((20, 14, 24, 255))
+        .with_background_color((248, 250, 252, 255))
         .with_autoplay(false)
         .with_back_forward_navigation_gestures(false)
         .with_initialization_script(&boot_script)
+        .with_ipc_handler(move |req| {
+            // Only the embedded page may drive local wiring.
+            let origin = req.uri().to_string();
+            if !(origin.starts_with("memnos://localhost/")
+                || origin.starts_with("http://memnos.localhost/"))
+            {
+                return;
+            }
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(req.body()) else {
+                return;
+            };
+            let Some(id) = msg["id"].as_u64() else { return };
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                let out = desktop_ipc(msg["action"].as_str().unwrap_or(""), &msg["payload"]);
+                let _ = proxy.send_event(format!("window.__memnosIpcReply({},{});", id, out));
+            });
+        })
+        // The init script carries tokens: never let the view leave the embedded page.
+        .with_navigation_handler(|uri| {
+            uri.starts_with("memnos://localhost/") || uri.starts_with("http://memnos.localhost/")
+        })
         .with_custom_protocol("memnos".into(), |_id, req| {
             let path = req.uri().path();
             let (ctype, bytes): (&str, &[u8]) = match path {
@@ -203,6 +241,9 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::UserEvent(js) => {
+                let _ = webview.evaluate_script(&js);
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -240,12 +281,110 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn launch_studio_window(base_url: &str, _token: &str, _explicit_url: bool) -> Result<(), String> {
+fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Result<(), String> {
+    use memnos_core::desktop::{studio_handle, Studio};
+    use rand::{distributions::Alphanumeric, Rng};
+
+    let has_display = ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    if !has_display {
+        print_cli_guidance(base_url);
+        return Ok(());
+    }
+    let secret = || -> String {
+        rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(40)
+            .map(char::from)
+            .collect()
+    };
+    let (ticket, nonce) = (secret(), secret());
+    let boot_js = boot_script(
+        base_url,
+        token,
+        explicit_url,
+        serde_json::json!({ "mode": "http", "nonce": nonce }),
+    );
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let url = format!("http://127.0.0.1:{}/?k={}", port, ticket);
+        let studio = std::sync::Arc::new(Studio {
+            port,
+            ticket: std::sync::Mutex::new(Some(ticket)),
+            session: secret(),
+            nonce,
+            boot_js,
+            html: EMBED_HTML,
+            css: EMBED_CSS,
+            js: EMBED_JS,
+            cli: EMBED_CLI,
+        });
+        let app = axum::Router::new()
+            .fallback(move |req: axum::extract::Request| studio_handle(studio.clone(), req));
+        // The launch URL is visible in process arguments, so refuse other local users outright.
+        #[cfg(target_os = "linux")]
+        let app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                use axum::{extract::ConnectInfo, http::StatusCode, response::IntoResponse};
+                let ours = req
+                    .extensions()
+                    .get::<ConnectInfo<std::net::SocketAddr>>()
+                    .is_some_and(|c| memnos_core::desktop::peer_is_current_user(c.0, port));
+                if ours {
+                    next.run(req).await
+                } else {
+                    StatusCode::FORBIDDEN.into_response()
+                }
+            },
+        ));
+        open_app_window(&url);
+        // shortcut: runs until interrupted, one process per launch; add an idle exit if they pile up.
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await.map_err(|e| e.to_string())
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn open_app_window(url: &str) {
+    use std::process::{Command, Stdio};
+    let spawn = |bin: &str, arg: String| {
+        Command::new(bin)
+            .arg(arg)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    };
+    let opened = [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge",
+        "brave-browser",
+    ]
+    .iter()
+    .any(|b| spawn(b, format!("--app={}", url)))
+        || spawn("xdg-open", url.to_string());
+    if !opened {
+        eprintln!("[memnos-desktop] open this address in a browser on this machine: {}", url);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn print_cli_guidance(base_url: &str) {
     eprintln!(
-        "[memnos-desktop] native desktop windowing is supported on macOS and Windows; on Linux manage {} via the `memnos` CLI (`memnos status`, `memnos admin`, `memnos doctor`)",
+        "[memnos-desktop] no graphical display (or --headless); manage {} via the `memnos` CLI (`memnos status`, `memnos admin`, `memnos doctor`)",
         base_url
     );
-    Ok(())
 }
 
 fn main() {
@@ -266,6 +405,12 @@ fn main() {
 
     let cfg = load_config();
     let target = resolve_app_target_detailed(args.url.as_deref(), args.token.as_deref(), &cfg);
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if args.headless {
+        print_cli_guidance(&target.url);
+        return;
+    }
 
     if let Err(e) = launch_studio_window(&target.url, &target.token, target.explicit_url) {
         eprintln!("error: {}", e);

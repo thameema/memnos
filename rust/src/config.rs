@@ -19,6 +19,11 @@ pub struct ProxyConfig {
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
 pub struct Config {
+    /// In-process target override used by desktop harness wiring; never persisted.
+    #[serde(skip)]
+    pub url_override: Option<String>,
+    #[serde(skip)]
+    pub token_override: Option<String>,
     #[serde(default)]
     pub dsn: Option<String>,
     #[serde(default)]
@@ -274,6 +279,9 @@ pub fn server_port(cfg: &Config) -> u16 {
 }
 
 pub fn server_url(cfg: &Config) -> String {
+    if let Some(u) = &cfg.url_override {
+        return u.trim_end_matches('/').to_string();
+    }
     if let Ok(u) = env::var("MEMNOS_URL") {
         if !u.trim().is_empty() {
             return u.trim_end_matches('/').to_string();
@@ -283,6 +291,9 @@ pub fn server_url(cfg: &Config) -> String {
 }
 
 pub fn session_token(cfg: &Config) -> String {
+    if let Some(t) = &cfg.token_override {
+        return t.clone();
+    }
     if let Ok(t) = env::var("MEMNOS_TOKEN") {
         if !t.trim().is_empty() {
             return t.trim().to_string();
