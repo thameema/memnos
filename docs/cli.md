@@ -311,8 +311,8 @@ store tokens in the encrypted vault and write the bridge config
 
 | argument | description |
 |---|---|
-| `--app-token` | app-level token (xapp-...) |
-| `--bot-token` | bot token (xoxb-...) |
+| `--app-token` | app-level token (xapp-...); `-` reads stdin, omit to be prompted |
+| `--bot-token` | bot token (xoxb-...); `-` reads stdin, omit to be prompted |
 | `--allow-user` | Slack user ID allowed to use the bridge (repeatable) |
 | `--namespace` | default namespace for questions and memories |
 | `--map` | channel mapping, e.g. C01234567=#api-contract (repeatable) |
@@ -374,7 +374,8 @@ run the bridge until Ctrl+C
 | argument | description |
 |---|---|
 | `--url` | memnos server URL |
-| `--token` | memnos bearer token |
+| `--token` | memnos token the bridge reads and writes with |
+| `--allow-admin-token` | use the admin token when no scoped one is configured (reads every namespace) |
 
 
 ## Identity & access

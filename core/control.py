@@ -1951,7 +1951,25 @@ class Control:
             if r["id"] not in seen:
                 seen.add(r["id"])
                 msgs.append(Control._iso({k: v for k, v in r.items() if k != "sub_id"}))
-        return {"session_name": session, "messages": msgs, "count": len(msgs)}
+        with conn.cursor() as c:
+            c.execute("""SELECT channel FROM memnos_control.channel_subscriptions
+                         WHERE namespace=%s AND session_name=%s AND principal_id=%s AND channel LIKE '#%%'
+                         ORDER BY channel""", (namespace, session, principal_id))
+            topics = [r["channel"] for r in c.fetchall()]
+        return {"session_name": session, "channels": topics, "messages": msgs, "count": len(msgs)}
+
+    @staticmethod
+    def channel_advance(conn, namespace, session_name, principal_id, upto_id):
+        """Move a session's cursors without delivering or claiming anything (peek-only
+        observers). Clamped to the newest existing message id so a bogus value cannot mute it."""
+        session = Control._slug(session_name, "session name")
+        with conn.cursor() as c:
+            c.execute("""UPDATE memnos_control.channel_subscriptions
+                         SET cursor = GREATEST(cursor, LEAST(%s::bigint,
+                                 (SELECT COALESCE(MAX(id),0) FROM memnos_control.channel_messages))),
+                             last_polled_at = now()
+                         WHERE namespace=%s AND session_name=%s AND principal_id=%s""",
+                      (int(upto_id), namespace, session, principal_id))
 
     @staticmethod
     def channel_ack(conn, namespace, session_name, principal_id, message_id, *,

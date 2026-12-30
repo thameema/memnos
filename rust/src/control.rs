@@ -5477,7 +5477,8 @@ impl Control {
     }
 
     /// Advance a session's cursors without delivering or claiming anything (observer clients
-    /// that read with `peek`, such as the Slack bridge).
+    /// that read with `peek`, such as the Slack bridge). Clamped to the newest existing message
+    /// id (ids are global: `#topics` span namespaces), so a bogus value cannot mute the session.
     pub async fn channel_advance(
         pool: &Pool,
         namespace: &str,
@@ -5488,7 +5489,9 @@ impl Control {
         let session = slug(session_name, "session name")?;
         let c = conn(pool).await?;
         c.execute(
-            "UPDATE memnos_control.channel_subscriptions SET cursor = GREATEST(cursor, $4)
+            "UPDATE memnos_control.channel_subscriptions
+             SET cursor = GREATEST(cursor, LEAST($4::bigint, (SELECT COALESCE(MAX(id),0) FROM memnos_control.channel_messages))),
+                 last_polled_at = now()
              WHERE namespace=$1 AND session_name=$2 AND principal_id=$3",
             params![namespace, session, principal_id, upto_id],
         )

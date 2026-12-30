@@ -2554,6 +2554,7 @@ components:
       required: [session_name, messages, count]
       properties:
         session_name: { type: string }
+        channels: { type: array, items: { type: string }, description: "#topic channels this session is subscribed to" }
         messages: { type: array, items: { $ref: "#/components/schemas/ChannelMessage" } }
         count: { type: integer }
         inbox_items: { type: array, items: { $ref: "#/components/schemas/InboxItem" }, description: "pending agent-inbox items (marked read unless peek)" }
@@ -2562,6 +2563,7 @@ components:
       required: [session_name, messages, count, timed_out]
       properties:
         session_name: { type: string }
+        channels: { type: array, items: { type: string }, description: "#topic channels this session is subscribed to" }
         messages: { type: array, items: { $ref: "#/components/schemas/ChannelMessage" } }
         count: { type: integer }
         timed_out: { type: boolean }

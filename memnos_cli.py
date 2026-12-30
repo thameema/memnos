@@ -6198,8 +6198,8 @@ def build_parser():
         return sp
     _slack("manifest", "print the Slack app manifest to paste into Slack")
     sp = _slack("setup", "store tokens in the encrypted vault and write the bridge config")
-    sp.add_argument("--app-token", help="app-level token (xapp-...)")
-    sp.add_argument("--bot-token", help="bot token (xoxb-...)")
+    sp.add_argument("--app-token", help="app-level token (xapp-...); `-` reads stdin, omit to be prompted")
+    sp.add_argument("--bot-token", help="bot token (xoxb-...); `-` reads stdin, omit to be prompted")
     sp.add_argument("--allow-user", action="append", help="Slack user ID allowed to use the bridge (repeatable)")
     sp.add_argument("--namespace", help="default namespace for questions and memories")
     sp.add_argument("--map", action="append", help="channel mapping, e.g. C01234567=#api-contract (repeatable)")
@@ -6215,7 +6215,9 @@ def build_parser():
     sp.add_argument("--probe", action="store_true", help="also check the bot token against Slack")
     sp = _slack("start", "run the bridge until Ctrl+C")
     sp.add_argument("--url", help="memnos server URL")
-    sp.add_argument("--token", help="memnos bearer token")
+    sp.add_argument("--token", help="memnos token the bridge reads and writes with")
+    sp.add_argument("--allow-admin-token", action="store_true",
+                    help="use the admin token when no scoped one is configured (reads every namespace)")
     p = sub.add_parser("registry", help="join or create a global cross-namespace topic channel (or list active terminal sessions)")
     p.add_argument("topic", nargs="*", help="topic channel name or phrase (e.g. '#arch-review' or 'payments sync'); omit to list active sessions & channels")
     p.add_argument("--task", default="", help="optional competing-consumer task to post to the topic channel (claimed by one listener)")

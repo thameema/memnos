@@ -1,9 +1,9 @@
 //! Slack mobile bridge over Socket Mode (`memnos slack`): outbound WebSocket only, no open ports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,9 @@ pub const BOT_TOKEN_SECRET: &str = "slack_bot_token";
 const SESSION: &str = "slack-bridge";
 const SLACK_API: &str = "https://slack.com/api";
 const MAX_REPLY_CHARS: usize = 3500;
+const POLL_LIMIT: usize = 100;
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(600);
+const DENY_COOLDOWN: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------- config
 
@@ -27,7 +30,6 @@ pub struct SlackBridgeConfig {
     pub default_namespace: String,
     /// Slack channel ID -> `#topic` or `namespace/#topic`.
     pub channel_map: BTreeMap<String, String>,
-    pub redact_outbound: bool,
     pub memnos_url: Option<String>,
 }
 
@@ -38,7 +40,6 @@ impl Default for SlackBridgeConfig {
             allowed_user_ids: vec![],
             default_namespace: "proj:default".to_string(),
             channel_map: BTreeMap::new(),
-            redact_outbound: true,
             memnos_url: None,
         }
     }
@@ -114,12 +115,8 @@ pub fn setup_hint(user: &str) -> String {
 // ---------------------------------------------------------------- outbound text
 
 /// Redaction first, so truncation can never split a secret into an unmatched prefix.
-pub fn outbound_text(text: &str, redact: bool) -> String {
-    let mut s = if redact {
-        crate::redact::redact(text).0
-    } else {
-        text.to_string()
-    };
+pub fn outbound_text(text: &str) -> String {
+    let mut s = crate::redact::redact(text).0;
     if s.chars().count() > MAX_REPLY_CHARS {
         s = s.chars().take(MAX_REPLY_CHARS).collect::<String>() + "…";
     }
@@ -129,6 +126,20 @@ pub fn outbound_text(text: &str, redact: bool) -> String {
 
 fn unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Unfurling would make Slack fetch (and expand) any URL found in stored memory.
+pub fn post_body(channel: &str, thread_ts: Option<&str>, text: &str) -> Value {
+    let mut body = json!({
+        "channel": channel,
+        "text": outbound_text(text),
+        "unfurl_links": false,
+        "unfurl_media": false,
+    });
+    if let Some(ts) = thread_ts.filter(|t| !t.is_empty()) {
+        body["thread_ts"] = json!(ts);
+    }
+    body
 }
 
 // ---------------------------------------------------------------- Socket Mode protocol
@@ -171,7 +182,8 @@ pub fn ack_json(envelope_id: &str) -> String {
 pub enum Action {
     Ignore,
     Deny { channel: String, thread_ts: String, user: String },
-    Ask { channel: String, thread_ts: String, query: String },
+    /// `private` is true only for DMs, the one place recall may widen beyond the default namespace.
+    Ask { channel: String, thread_ts: String, query: String, private: bool },
     Mirror { channel: String, thread_ts: String, user: String, text: String },
 }
 
@@ -215,7 +227,7 @@ pub fn route_event(event: &Value, bot_user_id: &str, cfg: &SlackBridgeConfig) ->
     }
     let clean = unescape(text.replace(&mention, "").trim());
     if is_ask {
-        Action::Ask { channel, thread_ts, query: clean }
+        Action::Ask { channel, thread_ts, query: clean, private: is_dm }
     } else if clean.is_empty() {
         Action::Ignore
     } else {
@@ -304,7 +316,7 @@ settings:
 
 // ---------------------------------------------------------------- tokens
 
-/// Vault first (direct for a local server, `/secret/resolve` for a remote one), then env.
+/// Remote vault (for a remote server), then the local vault, then env.
 pub async fn resolve_slack_token(
     memnos_url: &str,
     memnos_token: &str,
@@ -312,30 +324,57 @@ pub async fn resolve_slack_token(
     secret: &str,
     env_var: &str,
 ) -> Option<String> {
+    let non_empty = |v: String| Some(v.trim().to_string()).filter(|v| !v.is_empty());
     let local = ["://127.0.0.1", "://localhost", "://[::1]"]
         .iter()
         .any(|h| memnos_url.contains(h));
-    let from_vault: Result<Option<String>, String> = if local {
-        async {
-            let pool = crate::db::build_pool(&crate::config::dsn(cfg), 1)?;
-            let client = pool.get().await.map_err(|e| e.to_string())?;
-            crate::vault::Vault::get(&client, secret).await.map_err(|e| e.to_string())
+    if !local {
+        let remote = memnos_post(&http(), memnos_url, memnos_token, "/secret/resolve", json!({ "name": secret })).await;
+        if let Some(v) = remote.ok().and_then(|v| v["value"].as_str().map(str::to_string)).and_then(non_empty) {
+            return Some(v);
         }
-        .await
-    } else {
-        memnos_post(&http(), memnos_url, memnos_token, "/secret/resolve", json!({ "name": secret }))
-            .await
-            .map(|v| v["value"].as_str().map(str::to_string))
-    };
-    match from_vault {
-        Ok(Some(v)) if !v.trim().is_empty() => return Some(v.trim().to_string()),
-        Ok(_) => {}
-        Err(e) => eprintln!("[slack] vault lookup for {secret} failed ({e}); trying {env_var}"),
     }
-    std::env::var(env_var)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    // `setup` always writes the local vault, so this covers `setup --url <remote>`.
+    let from_vault: Result<Option<String>, String> = async {
+        let pool = crate::db::build_pool(&crate::config::dsn(cfg), 1)?;
+        let client = pool.get().await.map_err(|e| e.to_string())?;
+        crate::vault::Vault::get(&client, secret).await.map_err(|e| e.to_string())
+    }
+    .await;
+    match from_vault {
+        Ok(v) => {
+            if let Some(v) = v.and_then(non_empty) {
+                return Some(v);
+            }
+        }
+        Err(e) => eprintln!("[slack] local vault lookup for {secret} failed ({e}); trying {env_var}"),
+    }
+    std::env::var(env_var).ok().and_then(non_empty)
+}
+
+/// The token the bridge reads memory with. The admin token is never picked up silently.
+/// Returns `(token, is_admin_fallback)`.
+pub fn choose_bridge_token(
+    explicit: Option<String>,
+    env_token: Option<String>,
+    agent_token: Option<String>,
+    admin_token: Option<String>,
+    allow_admin: bool,
+) -> Result<(String, bool), String> {
+    let set = |t: Option<String>| t.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let admin = set(admin_token);
+    if let Some(t) = set(explicit).or_else(|| set(env_token)) {
+        return Ok((t, false));
+    }
+    if let Some(t) = set(agent_token).filter(|t| Some(t) != admin.as_ref()) {
+        return Ok((t, false));
+    }
+    match admin {
+        Some(t) if allow_admin => Ok((t, true)),
+        _ => Err("no scoped memnos token: pass `--token` (or set MEMNOS_TOKEN), see `memnos token mint`; \
+                  `--allow-admin-token` uses the admin token, which can read every namespace"
+            .to_string()),
+    }
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -379,10 +418,10 @@ pub async fn slack_call(method: &str, token: &str, body: Value) -> Result<Value,
         .body(body.to_string())
         .send()
         .await
-        .map_err(|e| format!("slack {method}: {e}"))?
+        .map_err(|e| format!("slack {method}: transport: {e}"))?
         .json()
         .await
-        .map_err(|e| format!("slack {method}: {e}"))?;
+        .map_err(|e| format!("slack {method}: transport: {e}"))?;
     if v["ok"] == true {
         Ok(v)
     } else {
@@ -390,11 +429,42 @@ pub async fn slack_call(method: &str, token: &str, body: Value) -> Result<Value,
     }
 }
 
-/// Errors that will not fix themselves: skip the message instead of blocking the mirror on it.
-fn is_permanent_post_error(e: &str) -> bool {
-    ["channel_not_found", "not_in_channel", "is_archived", "msg_too_long", "no_text"]
-        .iter()
-        .any(|k| e.ends_with(k))
+/// Whether to retry a failed mirror post; `failures` counts this message+channel so far.
+/// Outages retry until they pass; errors that will not fix themselves are skipped at once.
+fn should_retry_post(err: &str, failures: u32) -> bool {
+    if err.contains(": transport: ") {
+        return true;
+    }
+    match err.rsplit(": ").next().unwrap_or("") {
+        "ratelimited" | "internal_error" | "fatal_error" | "service_unavailable" | "request_timeout" => true,
+        "restricted_action" | "channel_not_found" | "not_in_channel" | "is_archived"
+        | "account_inactive" | "invalid_auth" | "msg_too_long" | "no_text" => false,
+        _ => failures < 3,
+    }
+}
+
+/// Mapped channels the server no longer lists as subscribed. A server that does not
+/// report `channels` gives nothing to compare against.
+fn missing_channels<'a>(poll: &Value, mapped: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
+    let Some(have) = poll["channels"].as_array() else {
+        return vec![];
+    };
+    mapped.filter(|m| !have.iter().any(|h| h.as_str() == Some(m.as_str()))).collect()
+}
+
+/// A full page with nothing new means the server is not moving the cursor.
+fn page_stalled(poll: &Value, last: i64) -> bool {
+    poll["messages"].as_array().is_some_and(|m| m.len() >= POLL_LIMIT) && max_id(poll) <= last
+}
+
+/// At most one "not authorized" reply per user per cooldown.
+fn deny_allowed(seen: &mut HashMap<String, Instant>, user: &str, now: Instant) -> bool {
+    if seen.get(user).is_some_and(|t| now.duration_since(*t) < DENY_COOLDOWN) {
+        return false;
+    }
+    seen.retain(|_, t| now.duration_since(*t) < DENY_COOLDOWN);
+    seen.insert(user.to_string(), now);
+    true
 }
 
 // ---------------------------------------------------------------- bridge
@@ -414,24 +484,19 @@ impl Bridge {
     }
 
     async fn post(&self, channel: &str, thread_ts: Option<&str>, text: &str) -> Result<(), String> {
-        let mut body = json!({
-            "channel": channel,
-            "text": outbound_text(text, self.cfg.redact_outbound),
-        });
-        if let Some(ts) = thread_ts.filter(|t| !t.is_empty()) {
-            body["thread_ts"] = json!(ts);
-        }
+        let body = post_body(channel, thread_ts, text);
         slack_call("chat.postMessage", &self.bot_token, body).await.map(drop)
     }
 
-    async fn ask(&self, query: &str) -> Result<String, String> {
+    /// `private`: only the asker sees the answer, so it may widen across readable namespaces.
+    async fn ask(&self, query: &str, private: bool) -> Result<String, String> {
         if query.is_empty() {
             return Ok(HELP.to_string());
         }
         let ns = &self.cfg.default_namespace;
         let body = json!({ "namespace": ns, "query": query });
         let mut v = self.memnos("/recall", body.clone()).await?;
-        if v["results"].as_array().map_or(true, |r| r.is_empty()) {
+        if private && v["results"].as_array().map_or(true, |r| r.is_empty()) {
             // Widening is limited by the server to namespaces this token may read.
             if let Ok(wide) = self.memnos("/recall/wide", body).await {
                 v = wide;
@@ -480,7 +545,7 @@ impl Bridge {
         match cmd {
             SlashCommand::Help => Ok(HELP.to_string()),
             SlashCommand::Status => self.status().await,
-            SlashCommand::Ask(q) => self.ask(&q).await,
+            SlashCommand::Ask(q) => self.ask(&q, true).await,
             SlashCommand::Remember(text) => {
                 let ns = &self.cfg.default_namespace;
                 self.memnos("/remember", json!({ "namespace": ns, "text": format!("[slack] {text}") }))
@@ -507,17 +572,25 @@ impl Bridge {
             .unwrap_or_default();
     }
 
-    async fn handle(&mut self, envelope: Envelope, bot_user_id: &str) -> Result<(), String> {
+    async fn handle(
+        &mut self,
+        envelope: Envelope,
+        bot_user_id: &str,
+        denied: &mut HashMap<String, Instant>,
+    ) -> Result<(), String> {
         self.refresh_allowlist();
         match envelope {
             Envelope::Events { event, .. } => match route_event(&event, bot_user_id, &self.cfg) {
                 Action::Ignore => Ok(()),
                 Action::Deny { channel, thread_ts, user } => {
+                    if !deny_allowed(denied, &user, Instant::now()) {
+                        return Ok(());
+                    }
                     self.post(&channel, Some(&thread_ts), &setup_hint(&user)).await
                 }
-                Action::Ask { channel, thread_ts, query } => {
+                Action::Ask { channel, thread_ts, query, private } => {
                     let reply = self
-                        .ask(&query)
+                        .ask(&query, private)
                         .await
                         .unwrap_or_else(|e| format!("Recall failed: {e}"));
                     self.post(&channel, Some(&thread_ts), &reply).await
@@ -565,7 +638,7 @@ impl Bridge {
                     .post(url)
                     .json(&json!({
                         "response_type": "ephemeral",
-                        "text": outbound_text(&reply, self.cfg.redact_outbound),
+                        "text": outbound_text(&reply),
                     }))
                     .send()
                     .await
@@ -586,17 +659,23 @@ impl Bridge {
         }
         // namespace -> last message id handled; absent until the subscription is set up.
         let mut seen: BTreeMap<String, i64> = BTreeMap::new();
+        let mut beat: BTreeMap<String, Instant> = BTreeMap::new();
+        // Per (message, Slack channel): failed attempts, and what is already finished.
+        let mut failures: HashMap<(i64, String), u32> = HashMap::new();
+        let mut done: HashSet<(i64, String)> = HashSet::new();
         loop {
             for (ns, channels) in &namespaces {
                 let poll = |after: i64| {
-                    json!({"namespace": ns, "session_name": SESSION, "peek": true, "advance_to": after, "limit": 100})
+                    json!({"namespace": ns, "session_name": SESSION, "peek": true, "advance_to": after, "limit": POLL_LIMIT})
                 };
+                let names: Vec<&String> = channels.keys().collect();
                 if !seen.contains_key(ns) {
+                    // Registering keeps channel cleanup from reaping the subscriptions.
                     // Resubscribing moves the cursor to "now"; the drain below swallows old
                     // still-pending tasks. Nothing from before this start reaches Slack.
-                    let names: Vec<&String> = channels.keys().collect();
                     let body = json!({"namespace": ns, "session_name": SESSION, "channels": names});
                     let ready = async {
+                        self.register(ns).await?;
                         let _ = self.memnos("/channel/unsubscribe", body.clone()).await;
                         self.memnos("/channel/subscribe", body).await?;
                         self.memnos("/channel/poll", poll(0)).await
@@ -605,10 +684,24 @@ impl Bridge {
                     match ready {
                         Ok(v) => {
                             seen.insert(ns.clone(), max_id(&v));
+                            beat.insert(ns.clone(), Instant::now());
                         }
                         Err(e) => eprintln!("[slack] cannot watch {ns}: {e}"),
                     }
                     continue;
+                }
+                if beat.get(ns).map_or(true, |t| t.elapsed() >= HEARTBEAT_EVERY) {
+                    let hb = json!({"namespace": ns, "name": SESSION, "publish_status": false});
+                    let alive = match self.memnos("/session/heartbeat", hb).await {
+                        Ok(_) => Ok(()),
+                        Err(_) => self.register(ns).await,
+                    };
+                    match alive {
+                        Ok(()) => {
+                            beat.insert(ns.clone(), Instant::now());
+                        }
+                        Err(e) => eprintln!("[slack] heartbeat {ns}: {e}"),
+                    }
                 }
                 let mut last = seen[ns];
                 let v = match self.memnos("/channel/poll", poll(last)).await {
@@ -618,6 +711,17 @@ impl Bridge {
                         continue;
                     }
                 };
+                let lost = missing_channels(&v, channels.keys());
+                if !lost.is_empty() {
+                    eprintln!("[slack] {ns}: subscription lost for {lost:?}; resubscribing");
+                    let body = json!({"namespace": ns, "session_name": SESSION, "channels": lost});
+                    if let Err(e) = self.memnos("/channel/subscribe", body).await {
+                        eprintln!("[slack] resubscribe {ns}: {e}");
+                    }
+                }
+                if page_stalled(&v, last) {
+                    eprintln!("[slack] WARNING: {ns}: a full page holds nothing newer than #{last}; mirroring is stalled. Upgrade the memnos server.");
+                }
                 'messages: for msg in v["messages"].as_array().into_iter().flatten() {
                     let id = msg["id"].as_i64().unwrap_or(0);
                     if id <= last {
@@ -631,34 +735,50 @@ impl Bridge {
                             msg["content"].as_str().unwrap_or("")
                         );
                         for target in targets {
+                            let key = (id, target.clone());
+                            if done.contains(&key) {
+                                continue;
+                            }
                             if let Err(e) = self.post(target, None, &text).await {
+                                let n = failures.entry(key.clone()).or_insert(0);
+                                *n += 1;
                                 eprintln!("[slack] mirror #{id} to {target}: {e}");
-                                if !is_permanent_post_error(&e) {
+                                if should_retry_post(&e, *n) {
                                     break 'messages; // retry next tick
                                 }
+                                eprintln!("[slack] giving up on #{id} for {target}");
                             }
+                            done.insert(key);
                             // Slack allows about one message per second per channel.
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                     }
                     last = id;
                 }
+                failures.retain(|(id, t), _| *id > last || !channels.values().any(|c| c.contains(t)));
+                done.retain(|(id, t)| *id > last || !channels.values().any(|c| c.contains(t)));
                 seen.insert(ns.clone(), last);
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
 
+    async fn register(&self, ns: &str) -> Result<(), String> {
+        let body = json!({"namespace": ns, "name": SESSION, "harness": SESSION});
+        self.memnos("/session/register", body).await.map(drop)
+    }
+
     /// One Socket Mode connection; returns when Slack asks for a reconnect or the link drops.
     async fn connect_once(
         &self,
-        tx: &tokio::sync::mpsc::UnboundedSender<Envelope>,
+        tx: &tokio::sync::mpsc::Sender<Envelope>,
         backoff: &mut u64,
     ) -> Result<(), String> {
         let open = slack_call("apps.connections.open", &self.app_token, json!({})).await?;
         let url = open["url"].as_str().ok_or("slack returned no socket url")?;
-        let (mut ws, _) = tokio_tungstenite::connect_async(url)
+        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(url))
             .await
+            .map_err(|_| "socket connect timed out".to_string())?
             .map_err(|e| format!("socket connect failed: {e}"))?;
         loop {
             // Slack pings every few seconds, so silence means a dead link (e.g. after sleep).
@@ -685,7 +805,8 @@ impl Bridge {
                         Envelope::Disconnect => return Ok(()),
                         Envelope::Other { .. } => {}
                         work => {
-                            let _ = tx.send(work);
+                            // Bounded: a slow worker applies backpressure instead of piling up.
+                            tx.send(work).await.map_err(|_| "event worker stopped".to_string())?;
                         }
                     }
                 }
@@ -775,13 +896,14 @@ pub async fn run_slack_bridge(mut bridge: Bridge) -> Result<(), String> {
     }
     println!("[slack] bot {bot_user_id} → {}", bridge.memnos_url);
 
-    let poller = tokio::spawn(bridge.clone().mirror_outbound());
+    let mut poller = tokio::spawn(bridge.clone().mirror_outbound());
     // One worker keeps inbound messages in order while the socket loop keeps ACKing.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Envelope>(256);
     let socket_side = bridge.clone();
-    let worker = tokio::spawn(async move {
+    let mut worker = tokio::spawn(async move {
+        let mut denied = HashMap::new();
         while let Some(env) = rx.recv().await {
-            if let Err(e) = bridge.handle(env, &bot_user_id).await {
+            if let Err(e) = bridge.handle(env, &bot_user_id, &mut denied).await {
                 eprintln!("[slack] {e}");
             }
         }
@@ -797,21 +919,27 @@ pub async fn run_slack_bridge(mut bridge: Bridge) -> Result<(), String> {
             backoff = (backoff * 2).min(60);
         }
     };
-    tokio::select! {
-        _ = socket => {}
-        _ = shutdown_signal() => println!("[slack] shutting down"),
-    }
+    // Either task ending is a crash: stop, rather than keep ACKing messages nobody handles.
+    let outcome = tokio::select! {
+        _ = socket => Ok(()),
+        r = &mut poller => Err(format!("outbound mirror stopped: {r:?}")),
+        r = &mut worker => Err(format!("event worker stopped: {r:?}")),
+        _ = shutdown_signal() => {
+            println!("[slack] shutting down");
+            Ok(())
+        }
+    };
     poller.abort();
     worker.abort();
     // Release the session so a restart with a different token can claim it.
     let cfg = &socket_side.cfg;
-    let namespaces: std::collections::BTreeSet<String> =
+    let namespaces: BTreeSet<String> =
         cfg.channel_map.keys().filter_map(|id| cfg.mapping(id)).map(|(ns, _)| ns).collect();
     for ns in namespaces {
         let body = json!({"namespace": ns, "name": SESSION});
         let _ = socket_side.memnos("/session/unregister", body).await;
     }
-    Ok(())
+    outcome
 }
 
 #[cfg(test)]
@@ -876,7 +1004,7 @@ mod tests {
         let mention = event("app_mention", "channel", "C01234567", "<@UBOT> a &lt; b?");
         assert_eq!(
             route_event(&mention, "UBOT", &c),
-            Action::Ask { channel: "C01234567".into(), thread_ts: "1.1".into(), query: "a < b?".into() }
+            Action::Ask { channel: "C01234567".into(), thread_ts: "1.1".into(), query: "a < b?".into(), private: false }
         );
         let chat = event("message", "channel", "C01234567", "ship it");
         assert!(matches!(route_event(&chat, "UBOT", &c), Action::Mirror { text, .. } if text == "ship it"));
@@ -915,13 +1043,13 @@ mod tests {
             "xoxb-FAKE-FAKE-FAKE",
             "xapp-FAKE-FAKE-FAKE",
         ] {
-            let out = outbound_text(&format!("key {secret} end"), true);
+            let out = outbound_text(&format!("key {secret} end"));
             assert!(!out.contains(secret), "{out}");
             assert!(out.contains("[REDACTED:"), "{out}");
         }
-        assert_eq!(outbound_text("<!channel> a&b", true), "&lt;!channel&gt; a&amp;b");
+        assert_eq!(outbound_text("<!channel> a&b"), "&lt;!channel&gt; a&amp;b");
         let long = format!("{} sk-FAKEfakeFAKEfakeFAKEfake", "a ".repeat(1745));
-        assert!(!outbound_text(&long, true).contains("sk-FAKE"));
+        assert!(!outbound_text(&long).contains("sk-FAKE"));
         let row = json!({"results": [{"content": format!("{} sk-FAKEfakeFAKEfakeFAKEfake", "a ".repeat(134))}]});
         assert!(!format_recall(&row).contains("sk-FAKE"));
     }
@@ -963,7 +1091,9 @@ mod tests {
         assert_eq!(SlackBridgeConfig::load_from(&path).unwrap(), SlackBridgeConfig::default());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, "{}").unwrap();
-        assert!(SlackBridgeConfig::load_from(&path).unwrap().redact_outbound);
+        // The retired `redact_outbound` switch is ignored, not honoured.
+        std::fs::write(&path, r#"{"redact_outbound": false}"#).unwrap();
+        assert_eq!(SlackBridgeConfig::load_from(&path).unwrap(), SlackBridgeConfig::default());
         let c = cfg(&["U01234567"]);
         c.save_to(&path).unwrap();
         assert_eq!(SlackBridgeConfig::load_from(&path).unwrap(), c);
@@ -975,6 +1105,63 @@ mod tests {
         std::fs::write(&path, "{broken").unwrap();
         assert!(SlackBridgeConfig::load_from(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_dms_may_widen_recall() {
+        let c = cfg(&["U01234567"]);
+        let private = |e: &Value| matches!(route_event(e, "UBOT", &c), Action::Ask { private: true, .. });
+        assert!(private(&event("message", "im", "D1", "q")));
+        assert!(!private(&event("app_mention", "channel", "C9", "<@UBOT> q")));
+        assert!(!private(&event("app_mention", "group", "G9", "<@UBOT> q")));
+    }
+
+    #[test]
+    fn admin_token_needs_opt_in() {
+        let s = |v: &str| Some(v.to_string());
+        assert!(choose_bridge_token(None, None, None, s("adm"), false).is_err());
+        assert!(choose_bridge_token(None, s("  "), s("adm"), s("adm"), false).is_err());
+        assert_eq!(choose_bridge_token(None, None, None, s("adm"), true).unwrap(), ("adm".into(), true));
+        assert_eq!(choose_bridge_token(None, None, s("agent"), s("adm"), false).unwrap().0, "agent");
+        assert_eq!(choose_bridge_token(None, s("env"), s("agent"), None, false).unwrap().0, "env");
+        assert_eq!(choose_bridge_token(s("flag"), s("env"), None, None, false).unwrap().0, "flag");
+    }
+
+    #[test]
+    fn lost_subscriptions_and_stalls_are_detected() {
+        let mapped = ["#a".to_string(), "#b".to_string()];
+        assert_eq!(missing_channels(&json!({"channels": ["#a", "#general"]}), mapped.iter()), [&mapped[1]]);
+        assert!(missing_channels(&json!({"channels": ["#a", "#b"]}), mapped.iter()).is_empty());
+        assert!(missing_channels(&json!({}), mapped.iter()).is_empty());
+        let page = |n: usize| json!({"messages": (1..=n).map(|i| json!({"id": i})).collect::<Vec<_>>()});
+        assert!(page_stalled(&page(POLL_LIMIT), POLL_LIMIT as i64));
+        assert!(!page_stalled(&page(POLL_LIMIT), 5));
+        assert!(!page_stalled(&page(3), 5));
+    }
+
+    #[test]
+    fn post_retries_are_capped() {
+        let e = |c: &str| format!("slack chat.postMessage: {c}");
+        for c in ["restricted_action", "channel_not_found", "not_in_channel", "is_archived", "account_inactive", "invalid_auth"] {
+            assert!(!should_retry_post(&e(c), 1), "{c}");
+        }
+        assert!(should_retry_post(&e("some_new_error"), 2));
+        assert!(!should_retry_post(&e("some_new_error"), 3));
+        assert!(should_retry_post(&e("ratelimited"), 50));
+        assert!(should_retry_post(&e("transport: error sending request"), 50));
+    }
+
+    #[test]
+    fn posts_never_unfurl_and_denials_are_throttled() {
+        let b = post_body("C01234567", Some("1.1"), "see https://example.com");
+        assert_eq!(b["unfurl_links"], false);
+        assert_eq!(b["unfurl_media"], false);
+        assert_eq!(b["thread_ts"], "1.1");
+        let (mut seen, t) = (HashMap::new(), Instant::now());
+        assert!(deny_allowed(&mut seen, "U1", t));
+        assert!(!deny_allowed(&mut seen, "U1", t + Duration::from_secs(10)));
+        assert!(deny_allowed(&mut seen, "U2", t));
+        assert!(deny_allowed(&mut seen, "U1", t + DENY_COOLDOWN));
     }
 
     #[test]

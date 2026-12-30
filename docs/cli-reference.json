@@ -583,13 +583,13 @@
      "args": [
       {
        "arg": "--app-token",
-       "help": "app-level token (xapp-...)",
+       "help": "app-level token (xapp-...); `-` reads stdin, omit to be prompted",
        "positional": false,
        "required": false
       },
       {
        "arg": "--bot-token",
-       "help": "bot token (xoxb-...)",
+       "help": "bot token (xoxb-...); `-` reads stdin, omit to be prompted",
        "positional": false,
        "required": false
       },
@@ -703,7 +703,13 @@
       },
       {
        "arg": "--token",
-       "help": "memnos bearer token",
+       "help": "memnos token the bridge reads and writes with",
+       "positional": false,
+       "required": false
+      },
+      {
+       "arg": "--allow-admin-token",
+       "help": "use the admin token when no scoped one is configured (reads every namespace)",
        "positional": false,
        "required": false
       }

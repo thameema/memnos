@@ -1642,6 +1642,8 @@ class Handler(BaseHTTPRequestHandler):
                                 if host and cwd:
                                     return self._send(200, {"session_name": "", "messages": [], "count": 0})
                                 return self._send(400, {"error": "session_name (or host+cwd) required"})
+                            if req.get("advance_to") is not None:
+                                Control.channel_advance(conn, ns, sess, principal, int(req["advance_to"]))
                             out = Control.channel_poll(conn, ns, sess, principal, channel=req.get("channel") or None,
                                                        peek=bool(req.get("peek", False)),
                                                        limit=int(req.get("limit", 50)))
