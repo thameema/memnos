@@ -13,7 +13,7 @@ use memnos_core::{
     },
     control::Control,
     db::build_pool,
-    desktop::run_desktop_app,
+    desktop::{fetch_latest_published_version, run_desktop_app, semver_gt},
     embed::Embedder,
     extract::Extractor,
     gateway::run_gateway,
@@ -2483,23 +2483,6 @@ async fn start_background_server(cfg: &mut Config, port_override: Option<u16>) -
     ))
 }
 
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
-}
-
-fn semver_gt(candidate: &str, current: &str) -> bool {
-    match (parse_semver_tuple(candidate), parse_semver_tuple(current)) {
-        (Some(c), Some(cur)) => c > cur,
-        _ => false,
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UpgradePlan {
     target_swap_ver: Option<String>,
@@ -2533,50 +2516,6 @@ fn plan_upgrade_action(
         server_needs_reload,
         needs_backup_and_apply,
     }
-}
-
-fn fetch_latest_published_version() -> Option<String> {
-    if let Ok(explicit) = env::var("MEMNOS_VERSION") {
-        let clean = explicit.trim().trim_start_matches(['v', 'V']).to_string();
-        if !clean.is_empty() {
-            return Some(clean);
-        }
-    }
-    let repo = env::var("MEMNOS_GITHUB_REPO").unwrap_or_else(|_| "thameema/memnos".to_string());
-    let gh_api = format!("https://api.github.com/repos/{}/releases/latest", repo);
-    if let Ok(r) = ureq::get(&gh_api)
-        .set("User-Agent", "memnos-cli")
-        .set("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(4))
-        .call()
-    {
-        if let Ok(v) = r.into_json::<Value>() {
-            if let Some(tag) = v.get("tag_name").and_then(|s| s.as_str()) {
-                let clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
-                if !clean.is_empty() {
-                    return Some(clean);
-                }
-            }
-        }
-    }
-    if let Ok(r) = ureq::get("https://pypi.org/pypi/memnos/json")
-        .timeout(Duration::from_secs(4))
-        .call()
-    {
-        if let Ok(v) = r.into_json::<Value>() {
-            if let Some(latest) = v
-                .get("info")
-                .and_then(|i| i.get("version"))
-                .and_then(|s| s.as_str())
-            {
-                let clean = latest.trim().trim_start_matches(['v', 'V']).to_string();
-                if !clean.is_empty() {
-                    return Some(clean);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn atomic_swap_binary(src: &Path, dst_raw: &Path) -> Result<(), String> {

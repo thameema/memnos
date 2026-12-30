@@ -187,14 +187,244 @@ fn save_desktop_prefs(payload: &Value) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
+// ---- Updates: keep the `memnos` CLI and the desktop app on the same version ----
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn semver_gt(candidate: &str, current: &str) -> bool {
+    match (parse_semver_tuple(candidate), parse_semver_tuple(current)) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
+}
+
+pub fn fetch_latest_published_version() -> Option<String> {
+    if let Ok(explicit) = env::var("MEMNOS_VERSION") {
+        let clean = explicit.trim().trim_start_matches(['v', 'V']).to_string();
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    let repo = env::var("MEMNOS_GITHUB_REPO").unwrap_or_else(|_| "thameema/memnos".to_string());
+    let gh_api = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    if let Ok(r) = ureq::get(&gh_api)
+        .set("User-Agent", "memnos-cli")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(4))
+        .call()
+    {
+        if let Ok(v) = r.into_json::<Value>() {
+            if let Some(tag) = v.get("tag_name").and_then(|s| s.as_str()) {
+                let clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    if let Ok(r) = ureq::get("https://pypi.org/pypi/memnos/json")
+        .timeout(std::time::Duration::from_secs(4))
+        .call()
+    {
+        if let Ok(v) = r.into_json::<Value>() {
+            if let Some(latest) = v
+                .get("info")
+                .and_then(|i| i.get("version"))
+                .and_then(|s| s.as_str())
+            {
+                let clean = latest.trim().trim_start_matches(['v', 'V']).to_string();
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
+}
+
+const UPDATE_CACHE_SECS: u64 = 6 * 60 * 60;
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct UpdateCache {
+    checked_at: u64,
+    latest: String,
+}
+
+/// The CLI the user actually runs; the copy inside an app bundle is only the last resort.
+fn installed_cli() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "memnos.exe" } else { "memnos" };
+    let home = home_dir();
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.push(home.join(".local").join("bin"));
+    #[cfg(unix)]
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    #[cfg(windows)]
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Memnos").join("bin"));
+    }
+    dirs.push(home.join(".memnos").join("bin"));
+    if let Some(dir) = env::current_exe().ok().as_deref().and_then(Path::parent) {
+        dirs.push(dir.to_path_buf());
+    }
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+fn cli_version(cli: &Path) -> Option<String> {
+    let out = Command::new(cli).arg("--version").output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| parse_semver_tuple(w).is_some())
+        .map(|w| w.trim_start_matches(['v', 'V']).to_string())
+}
+
+fn latest_version_cached() -> Option<String> {
+    let path = config_dir().join("update_check.json");
+    let cache: UpdateCache = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if !cache.latest.is_empty() && now.saturating_sub(cache.checked_at) < UPDATE_CACHE_SECS {
+        return Some(cache.latest);
+    }
+    // Offline: fall back to the stale answer and try again next launch.
+    let Some(latest) = fetch_latest_published_version() else {
+        return Some(cache.latest).filter(|l| !l.is_empty());
+    };
+    let fresh = UpdateCache {
+        checked_at: now,
+        latest: latest.clone(),
+    };
+    if let Ok(body) = serde_json::to_string(&fresh) {
+        let _ = write_private_file(&path, &body);
+    }
+    Some(latest)
+}
+
+fn update_status(current: &str, cli: Option<&str>, latest: Option<&str>) -> Value {
+    let newer = latest.is_some_and(|l| {
+        semver_gt(l, current) || cli.is_some_and(|c| semver_gt(l, c))
+    });
+    json!({
+        "current_version": current,
+        "cli_version": cli,
+        "latest_version": latest,
+        "update_available": newer,
+        "cli_mismatch": cli.is_some_and(|c| c != current),
+    })
+}
+
+pub fn check_update() -> Value {
+    let cli = installed_cli().as_deref().and_then(cli_version);
+    update_status(VERSION, cli.as_deref(), latest_version_cached().as_deref())
+}
+
+#[derive(Debug, PartialEq)]
+enum UpdateStep {
+    Upgrade,
+    InstallApp,
+    Nothing,
+}
+
+fn plan_update(current: &str, cli: &str, latest: Option<&str>) -> UpdateStep {
+    if latest.is_some_and(|l| semver_gt(l, cli)) || semver_gt(current, cli) {
+        UpdateStep::Upgrade
+    } else if semver_gt(cli, current) {
+        UpdateStep::InstallApp
+    } else {
+        UpdateStep::Nothing
+    }
+}
+
+/// Output goes to a file, not a pipe: on macOS `upgrade` closes this app while it is still running.
+fn run_logged(cli: &Path, args: &[&str]) -> Result<(), String> {
+    let log = config_dir().join("update.log");
+    fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
+    let out = fs::File::create(&log).map_err(|e| e.to_string())?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    let ok = Command::new(cli)
+        .args(args)
+        .env("MEMNOS_SKIP_AUTO_WIRE", "1")
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("update failed, details in {}", log.display()))
+    }
+}
+
+/// Reopen the app bundle once this process has exited. Returns false when not running from one.
+fn relaunch_app_bundle() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let Some(bundle) = env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .find(|a| a.extension().is_some_and(|x| x == "app"))
+            .map(Path::to_path_buf)
+    }) else {
+        return false;
+    };
+    let spawned = Command::new("/bin/sh")
+        .args(["-c", "sleep 1; open -n \"$0\""])
+        .arg(bundle)
+        .spawn()
+        .is_ok();
+    if spawned {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::process::exit(0);
+        });
+    }
+    spawned
+}
+
+fn run_update() -> Result<Value, String> {
+    let cli = installed_cli().ok_or("the `memnos` command was not found")?;
+    let have = cli_version(&cli).ok_or("could not read the `memnos` version")?;
+    match plan_update(VERSION, &have, latest_version_cached().as_deref()) {
+        UpdateStep::Upgrade => run_logged(&cli, &["upgrade"])?,
+        UpdateStep::InstallApp => run_logged(&cli, &["app", "--install"])?,
+        UpdateStep::Nothing => return Ok(json!({ "message": "Already up to date." })),
+    }
+    let message = if relaunch_app_bundle() {
+        "Updated. Restarting…"
+    } else {
+        "Updated. Quit and reopen MEMNOS to finish."
+    };
+    Ok(json!({ "message": message }))
+}
+
 /// Single dispatcher shared by the native webview bridge and the Linux loopback routes.
 pub fn desktop_ipc(action: &str, payload: &Value) -> Value {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Reads stay lock-free so a slow update check never stalls the harness list.
+    let _guard = matches!(action, "harnesses_wire" | "save_desktop_prefs" | "run_update")
+        .then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner()));
     let out = match action {
         "harnesses_scan" => Ok(harnesses_scan()),
         "harnesses_wire" => harnesses_wire(payload),
         "save_desktop_prefs" => save_desktop_prefs(payload),
+        "check_update" => Ok(check_update()),
+        "run_update" => run_update(),
         _ => Err("unknown desktop action".to_string()),
     };
     out.unwrap_or_else(|e| json!({ "error": e }))
@@ -959,8 +1189,8 @@ mod tests {
     use super::{
         is_loopback_url, merge_desktop_prefs, render_linux_desktop_entry, render_macos_info_plist,
         render_windows_shortcut_script, resolve_app_target, resolve_app_target_inner, same_origin,
-        studio_handle, wire_config, write_private_file, Body, DesktopPrefs, Request, Studio,
-        WireRequest,
+        plan_update, semver_gt, studio_handle, update_status, wire_config, write_private_file, Body, DesktopPrefs, Request, Studio,
+        UpdateStep, WireRequest,
     };
     use crate::config::Config;
 
@@ -1023,6 +1253,30 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_semver_and_update_payload() {
+        assert!(semver_gt("v0.2.12", "0.2.11"));
+        assert!(semver_gt("0.10.0", "0.9.9"));
+        assert!(!semver_gt("0.2.11", "0.2.11"));
+        assert!(!semver_gt("garbage", "0.2.11"));
+
+        let same = update_status("0.2.11", Some("0.2.11"), Some("0.2.11"));
+        assert_eq!(same["update_available"], false);
+        assert_eq!(same["cli_mismatch"], false);
+        let offline = update_status("0.2.11", None, None);
+        assert_eq!(offline["update_available"], false);
+        assert_eq!(offline["cli_mismatch"], false);
+        let new = update_status("0.2.11", Some("0.2.12"), Some("0.2.12"));
+        assert_eq!(new["update_available"], true);
+        assert_eq!(new["cli_mismatch"], true);
+        assert_eq!(new["latest_version"], "0.2.12");
+
+        assert_eq!(plan_update("0.2.11", "0.2.11", Some("0.2.12")), UpdateStep::Upgrade);
+        assert_eq!(plan_update("0.2.11", "0.2.12", Some("0.2.12")), UpdateStep::InstallApp);
+        assert_eq!(plan_update("0.2.12", "0.2.11", None), UpdateStep::Upgrade);
+        assert_eq!(plan_update("0.2.11", "0.2.11", Some("0.2.11")), UpdateStep::Nothing);
     }
 
     #[test]

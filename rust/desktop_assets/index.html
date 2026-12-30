@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="aubergine">
+<html lang="en" data-theme="daylight">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -125,6 +125,13 @@
     </div>
   </div>
 
+  <!-- Update notice (desktop app only) -->
+  <div id="update-banner" class="update-banner" role="status" hidden>
+    <span id="update-text"></span>
+    <button type="button" id="update-run" class="btn-primary sm">Update &amp; Restart</button>
+    <button type="button" id="update-dismiss" class="ghost sm" aria-label="Dismiss">✕</button>
+  </div>
+
   <!-- Harnesses & Setup (desktop app only) -->
   <div id="harness-modal" class="modal-backdrop" hidden>
     <div class="login-card modal-card" role="dialog" aria-modal="true" aria-labelledby="harness-title">
@@ -179,9 +186,9 @@
 
         <div class="theme-picker" title="Switch theme">
           <select id="theme-select" aria-label="Theme">
+            <option value="daylight">☀ Light (Daylight)</option>
             <option value="aubergine">◈ Slack Aubergine</option>
             <option value="dusk">◑ Soft Dusk</option>
-            <option value="daylight">☀ Daylight Frost</option>
             <option value="nebula">✦ Nebula Slate</option>
             <option value="emerald">⚡ Cyber Emerald</option>
             <option value="copper">◐ Warm Copper</option>

@@ -5,7 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
 // ---- Bootstrap Auth & Theme ----
-const THEME_KEY = "memnos_ui_theme_v2";
+const THEME_KEY = "memnos_ui_theme_v3";
 const BOOT_INFO = window.__MEMNOS_BOOT__ || null;
 const UI_INFO = window.__MEMNOS_UI__ || null;
 const DEFAULT_LOCAL_URL = (BOOT_INFO && BOOT_INFO.local_url) || "http://127.0.0.1:8900";
@@ -30,18 +30,14 @@ function getClientVersionInfo() {
   };
 }
 
-function fmtVerTag(version, build, includeBuild = true) {
+function fmtVerTag(version) {
   const v = String(version || "").trim();
-  const b = String(build || "").trim();
-  if (!v) return "—";
-  return includeBuild && b ? `v${v} (${b})` : `v${v}`;
+  return v ? `v${v}` : "—";
 }
 
 function hasVersionMismatch(client, srv) {
   if (!client.version || !srv.version) return false;
-  if (client.version !== srv.version) return true;
-  if (client.build && srv.build && client.build !== srv.build) return true;
-  return false;
+  return client.version !== srv.version;
 }
 
 function updateServerVersion(version, build) {
@@ -62,31 +58,29 @@ function renderVersionSurfaces() {
   // 1. Topbar compact version chip + single-line Server switcher button
   const topBadge = $("#topbar-ver-badge");
   if (topBadge) {
-    const cShort = fmtVerTag(client.version, client.build, false);
-    const sShort = fmtVerTag(srv.version, srv.build, false);
+    const cShort = fmtVerTag(client.version);
+    const sShort = fmtVerTag(srv.version);
     const label = mismatch
-      ? (client.version !== srv.version
-          ? `⚠ ${cShort} ≠ ${sShort}`
-          : `⚠ #${client.build} ≠ #${srv.build}`)
-      : fmtVerTag(client.version || srv.version, "", false);
+      ? `⚠ ${cShort} ≠ ${sShort}`
+      : fmtVerTag(client.version || srv.version);
     if (topBadge.textContent !== label) topBadge.textContent = label;
     topBadge.classList.toggle("mismatch", mismatch);
-    topBadge.title = `${client.fullLabel}: ${fmtVerTag(client.version, client.build, true)} · Server (${hostShort}): ${fmtVerTag(srv.version, srv.build, true)}${mismatch ? " — version mismatch! Restart MEMNOS.app or server so both match." : " — click for details"}`;
+    topBadge.title = `${client.fullLabel}: ${fmtVerTag(client.version)} · Server (${hostShort}): ${fmtVerTag(srv.version)}${mismatch ? " — version mismatch! Restart MEMNOS.app or server so both match." : " — click for details"}`;
   }
 
   const swBtn = $("#switch-server");
   if (swBtn) {
     if (swBtn.textContent !== hostShort) swBtn.textContent = hostShort;
-    swBtn.title = `Connected server: ${serverBase()} (${fmtVerTag(srv.version, srv.build, true)}) — click to switch Local or Remote server`;
+    swBtn.title = `Connected server: ${serverBase()} (${fmtVerTag(srv.version)}) — click to switch Local or Remote server`;
   }
 
   // 2. Persistent Bottom Bar right-edge version readout
   const footVer = $("#footer-version");
   if (footVer) {
-    const cShort = fmtVerTag(client.version, client.build, false);
-    const sShort = fmtVerTag(srv.version, srv.build, false);
-    const cFull = fmtVerTag(client.version, client.build, true);
-    const sFull = fmtVerTag(srv.version, srv.build, true);
+    const cShort = fmtVerTag(client.version);
+    const sShort = fmtVerTag(srv.version);
+    const cFull = fmtVerTag(client.version);
+    const sFull = fmtVerTag(srv.version);
     const footText = `${mismatch ? "⚠ " : ""}${client.kind} ${cShort} · Server ${sShort}`;
     if (footVer.textContent !== footText) footVer.textContent = footText;
     footVer.classList.toggle("mismatch", mismatch);
@@ -98,8 +92,8 @@ function renderVersionSurfaces() {
   // 3. Login / Onboarding screen version line
   const loginVer = $("#login-version-line");
   if (loginVer) {
-    const cFull = fmtVerTag(client.version, client.build, true);
-    const sPart = srv.version ? ` · Server ${fmtVerTag(srv.version, srv.build, true)}` : "";
+    const cFull = fmtVerTag(client.version);
+    const sPart = srv.version ? ` · Server ${fmtVerTag(srv.version)}` : "";
     const lText = `${client.kind} ${cFull}${sPart}`;
     if (loginVer.textContent !== lText) loginVer.textContent = lText;
   }
@@ -107,8 +101,8 @@ function renderVersionSurfaces() {
   // 4. Server Connection Modal detailed side-by-side box
   const modalBox = $("#modal-version-box");
   if (modalBox) {
-    const cFull = fmtVerTag(client.version, client.build, true);
-    const sFull = fmtVerTag(srv.version, srv.build, true);
+    const cFull = fmtVerTag(client.version);
+    const sFull = fmtVerTag(srv.version);
     const sig = `${client.kind}:${cFull}|${hostShort}:${sFull}|${mismatch}`;
     const statusPill = (!client.version || !srv.version)
       ? `<span class="pill">Checking…</span>`
@@ -161,7 +155,7 @@ function sameServerOrigin(a, b) {
 }
 
 (function bootstrap() {
-  const savedTheme = localStorage.getItem(THEME_KEY) || "aubergine";
+  const savedTheme = localStorage.getItem(THEME_KEY) || "daylight";
   document.documentElement.setAttribute("data-theme", savedTheme);
 
   const prevUrl = localStorage.getItem("memnos_server_url") || "";
@@ -533,7 +527,7 @@ let pollFallbackTimer = null;
 
 // ---- Theme Switcher (Slack Aubergine default) ----
 const themeSel = $("#theme-select");
-themeSel.value = localStorage.getItem(THEME_KEY) || "aubergine";
+themeSel.value = localStorage.getItem(THEME_KEY) || "daylight";
 themeSel.onchange = () => {
   document.documentElement.setAttribute("data-theme", themeSel.value);
   localStorage.setItem(THEME_KEY, themeSel.value);
@@ -722,6 +716,31 @@ if (IPC) {
     runHarnessAction("harnesses_wire", { targets, url: serverBase(), token: tok() });
   };
   desktopIpc("harnesses_scan").then(renderHarnesses).catch((e) => console.warn("harness scan failed", e));
+}
+
+function showUpdateBanner(u) {
+  if (!u.update_available && !u.cli_mismatch) return;
+  $("#update-text").textContent = u.update_available
+    ? `Update available: v${u.latest_version}`
+    : `Command line v${u.cli_version} and app v${u.current_version} are out of sync`;
+  $("#update-banner").hidden = false;
+}
+
+if (IPC) {
+  $("#update-dismiss").onclick = () => { $("#update-banner").hidden = true; };
+  $("#update-run").onclick = async () => {
+    const btn = $("#update-run");
+    btn.disabled = true;
+    $("#update-text").textContent = "Updating… this can take a few minutes.";
+    try {
+      $("#update-text").textContent = (await desktopIpc("run_update")).message;
+      btn.hidden = true;
+    } catch (e) {
+      $("#update-text").textContent = e.message;
+      btn.disabled = false;
+    }
+  };
+  desktopIpc("check_update").then(showUpdateBanner).catch((e) => console.warn("update check failed", e));
 }
 
 $("#live-op-pill").onclick = () => switchSection("live");
@@ -3600,8 +3619,8 @@ function renderTelemetry() {
   const upHrs = v.uptime_secs != null ? (v.uptime_secs / 3600).toFixed(1) + "h" : "—";
   const ramVal = v.footprint_mb != null ? `${v.footprint_mb} MB` : (v.rss_mb != null ? `${v.rss_mb} MB` : "remote");
   const cInfo = getClientVersionInfo();
-  const srvTag = fmtVerTag(v.version || serverVerState.version, v.build || serverVerState.build, true);
-  const cliTag = fmtVerTag(cInfo.version, cInfo.build, true);
+  const srvTag = fmtVerTag(v.version || serverVerState.version);
+  const cliTag = fmtVerTag(cInfo.version);
   const ramSub = `${cInfo.kind} ${cliTag} · Server ${srvTag} · up ${upHrs}`;
 
   $("#tel-cards").innerHTML = `

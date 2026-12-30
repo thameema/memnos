@@ -103,7 +103,16 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
     let menu_bar = Menu::new();
     let app_m = Submenu::new("MEMNOS", true);
     let _ = app_m.append_items(&[
-        &PredefinedMenuItem::about(None, None),
+        // Explicit versions: the bundle's build string would otherwise appear in About.
+        &PredefinedMenuItem::about(
+            None,
+            Some(muda::AboutMetadata {
+                name: Some("MEMNOS".into()),
+                version: Some(VERSION.into()),
+                short_version: Some(String::new()),
+                ..Default::default()
+            }),
+        ),
         &PredefinedMenuItem::separator(),
         &PredefinedMenuItem::services(None),
         &PredefinedMenuItem::separator(),
@@ -134,19 +143,13 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
     #[cfg(target_os = "macos")]
     menu_bar.init_for_nsapp();
 
-    let title_ver = if BUILD_SHA.is_empty() {
-        format!("v{}", VERSION)
-    } else {
-        format!("v{} ({})", VERSION, BUILD_SHA)
-    };
-
     let rgba64 = memnos_core::desktop::render_memnos_brand_rgba(64);
     let win_icon = Icon::from_rgba(rgba64, 64, 64).ok();
 
     let mut wb = WindowBuilder::new()
         .with_title(format!(
-            "MEMNOS {} · {}",
-            title_ver,
+            "MEMNOS v{} · {}",
+            VERSION,
             base_url
                 .trim_start_matches("http://")
                 .trim_start_matches("https://")
@@ -184,7 +187,7 @@ fn launch_studio_window(base_url: &str, token: &str, explicit_url: bool) -> Resu
 
     let webview = WebViewBuilder::new()
         .with_bounds(init_bounds)
-        .with_background_color((20, 14, 24, 255))
+        .with_background_color((248, 250, 252, 255))
         .with_autoplay(false)
         .with_back_forward_navigation_gestures(false)
         .with_initialization_script(&boot_script)
