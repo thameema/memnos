@@ -24,6 +24,7 @@ pub mod repo_init;
 pub mod rerank;
 pub mod server;
 pub mod signing;
+pub mod slack;
 pub mod spawner;
 pub mod store;
 pub mod temporal;

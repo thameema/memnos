@@ -574,6 +574,150 @@
   {
    "commands": [
     {
+     "args": [],
+     "command": "slack manifest",
+     "example": null,
+     "help": "print the Slack app manifest to paste into Slack"
+    },
+    {
+     "args": [
+      {
+       "arg": "--app-token",
+       "help": "app-level token (xapp-...)",
+       "positional": false,
+       "required": false
+      },
+      {
+       "arg": "--bot-token",
+       "help": "bot token (xoxb-...)",
+       "positional": false,
+       "required": false
+      },
+      {
+       "arg": "--allow-user",
+       "help": "Slack user ID allowed to use the bridge (repeatable)",
+       "positional": false,
+       "required": false
+      },
+      {
+       "arg": "--namespace",
+       "help": "default namespace for questions and memories",
+       "positional": false,
+       "required": false
+      },
+      {
+       "arg": "--map",
+       "help": "channel mapping, e.g. C01234567=#api-contract (repeatable)",
+       "positional": false,
+       "required": false
+      },
+      {
+       "arg": "--url",
+       "help": "memnos server URL, when it is not the local one",
+       "positional": false,
+       "required": false
+      }
+     ],
+     "command": "slack setup",
+     "example": "memnos slack setup --app-token xapp-... --bot-token xoxb-... --allow-user U01234567",
+     "help": "store tokens in the encrypted vault and write the bridge config"
+    },
+    {
+     "args": [
+      {
+       "arg": "slack_channel_id",
+       "help": "Slack channel ID",
+       "positional": true,
+       "required": true
+      },
+      {
+       "arg": "memnos_channel",
+       "help": "#topic or namespace/#topic",
+       "positional": true,
+       "required": true
+      }
+     ],
+     "command": "slack map",
+     "example": "memnos slack map C01234567 'proj:payments-sync/#api-contract'",
+     "help": "mirror a Slack channel with a memnos #channel"
+    },
+    {
+     "args": [
+      {
+       "arg": "slack_channel_id",
+       "help": "Slack channel ID",
+       "positional": true,
+       "required": true
+      }
+     ],
+     "command": "slack unmap",
+     "example": null,
+     "help": "stop mirroring a Slack channel"
+    },
+    {
+     "args": [
+      {
+       "arg": "slack_user_id",
+       "help": "Slack user ID",
+       "positional": true,
+       "required": true
+      }
+     ],
+     "command": "slack allow",
+     "example": null,
+     "help": "allow a Slack user"
+    },
+    {
+     "args": [
+      {
+       "arg": "slack_user_id",
+       "help": "Slack user ID",
+       "positional": true,
+       "required": true
+      }
+     ],
+     "command": "slack disallow",
+     "example": null,
+     "help": "remove a Slack user"
+    },
+    {
+     "args": [
+      {
+       "arg": "--probe",
+       "help": "also check the bot token against Slack",
+       "positional": false,
+       "required": false
+      }
+     ],
+     "command": "slack status",
+     "example": null,
+     "help": "show config, token presence, users and mappings"
+    },
+    {
+     "args": [
+      {
+       "arg": "--url",
+       "help": "memnos server URL",
+       "positional": false,
+       "required": false
+      },
+      {
+       "arg": "--token",
+       "help": "memnos bearer token",
+       "positional": false,
+       "required": false
+      }
+     ],
+     "command": "slack start",
+     "example": null,
+     "help": "run the bridge until Ctrl+C"
+    }
+   ],
+   "title": "Slack bridge"
+  },
+  {
+   "commands": [
+    {
      "args": [
       {
        "arg": "name",

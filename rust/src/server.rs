@@ -5890,6 +5890,11 @@ async fn api_post_handler(
                     .filter(|s| !s.is_empty());
                 let peek = req.get("peek").and_then(|v| v.as_bool()).unwrap_or(false);
                 let limit = req.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+                if let Some(upto) = req.get("advance_to").and_then(|v| v.as_i64()) {
+                    if let Err(e) = Control::channel_advance(&st.pool, &ns, &sn, pid, upto).await {
+                        return ctrl_err_resp(e);
+                    }
+                }
                 Control::channel_poll(&st.pool, &ns, &sn, pid, ch, peek, limit)
                     .await
                     .map(|v| (StatusCode::OK, v))

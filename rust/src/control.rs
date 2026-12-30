@@ -5476,6 +5476,26 @@ impl Control {
         .await)
     }
 
+    /// Advance a session's cursors without delivering or claiming anything (observer clients
+    /// that read with `peek`, such as the Slack bridge).
+    pub async fn channel_advance(
+        pool: &Pool,
+        namespace: &str,
+        session_name: &str,
+        principal_id: i64,
+        upto_id: i64,
+    ) -> CResult<()> {
+        let session = slug(session_name, "session name")?;
+        let c = conn(pool).await?;
+        c.execute(
+            "UPDATE memnos_control.channel_subscriptions SET cursor = GREATEST(cursor, $4)
+             WHERE namespace=$1 AND session_name=$2 AND principal_id=$3",
+            params![namespace, session, principal_id, upto_id],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Complete (`done`/`acted`) or release a claimed task message. `note` is stored as the resolution.
     pub async fn channel_ack(
         pool: &Pool,

@@ -1,0 +1,987 @@
+//! Slack mobile bridge over Socket Mode (`memnos slack`): outbound WebSocket only, no open ports.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+
+pub const APP_TOKEN_SECRET: &str = "slack_app_token";
+pub const BOT_TOKEN_SECRET: &str = "slack_bot_token";
+/// Memnos session the bridge publishes and subscribes as.
+const SESSION: &str = "slack-bridge";
+const SLACK_API: &str = "https://slack.com/api";
+const MAX_REPLY_CHARS: usize = 3500;
+
+// ---------------------------------------------------------------- config
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SlackBridgeConfig {
+    pub enabled: bool,
+    pub allowed_user_ids: Vec<String>,
+    pub default_namespace: String,
+    /// Slack channel ID -> `#topic` or `namespace/#topic`.
+    pub channel_map: BTreeMap<String, String>,
+    pub redact_outbound: bool,
+    pub memnos_url: Option<String>,
+}
+
+impl Default for SlackBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_user_ids: vec![],
+            default_namespace: "proj:default".to_string(),
+            channel_map: BTreeMap::new(),
+            redact_outbound: true,
+            memnos_url: None,
+        }
+    }
+}
+
+impl SlackBridgeConfig {
+    pub fn path() -> PathBuf {
+        crate::config::config_dir().join("slack.json")
+    }
+
+    /// A missing file is the default config; an unreadable or corrupt one is an error.
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("invalid {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        let mut f = open.open(path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // `mode` only applies on create; tighten a pre-existing file too.
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        f.write_all(body.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    /// Fail-closed: an empty allowlist admits nobody.
+    pub fn is_allowed(&self, user_id: &str) -> bool {
+        !user_id.is_empty() && self.allowed_user_ids.iter().any(|u| u == user_id)
+    }
+
+    /// `(namespace, #channel)` for a mapped Slack channel.
+    pub fn mapping(&self, slack_channel: &str) -> Option<(String, String)> {
+        let target = self.channel_map.get(slack_channel)?;
+        parse_channel_target(target, &self.default_namespace).ok()
+    }
+}
+
+/// `#topic` (in the default namespace) or `namespace/#topic`.
+pub fn parse_channel_target(target: &str, default_ns: &str) -> Result<(String, String), String> {
+    let t = target.trim();
+    let (ns, ch) = match t.rfind("/#") {
+        Some(i) => (&t[..i], &t[i + 1..]),
+        None => (default_ns, t),
+    };
+    if ns.is_empty() || !ch.starts_with('#') {
+        return Err(format!("invalid channel target {t:?}: use #topic or namespace/#topic"));
+    }
+    let ch = crate::control::validate_channel(ch).map_err(|e| format!("{e:?}"))?;
+    Ok((ns.to_string(), ch))
+}
+
+pub fn setup_hint(user: &str) -> String {
+    format!("Not authorized. On the memnos host run `memnos slack allow {user}`, then retry.")
+}
+
+// ---------------------------------------------------------------- outbound text
+
+/// Redaction first, so truncation can never split a secret into an unmatched prefix.
+pub fn outbound_text(text: &str, redact: bool) -> String {
+    let mut s = if redact {
+        crate::redact::redact(text).0
+    } else {
+        text.to_string()
+    };
+    if s.chars().count() > MAX_REPLY_CHARS {
+        s = s.chars().take(MAX_REPLY_CHARS).collect::<String>() + "…";
+    }
+    // Slack control characters: stops stored text from pinging `<!channel>` and friends.
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+// ---------------------------------------------------------------- Socket Mode protocol
+
+#[derive(Debug, PartialEq)]
+pub enum Envelope {
+    Hello,
+    Disconnect,
+    Events { id: String, event: Value },
+    Slash { id: String, payload: Value },
+    /// Anything else; still ACKed if it carries an envelope id.
+    Other { id: Option<String> },
+}
+
+pub fn parse_envelope(raw: &str) -> Envelope {
+    let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let id = v["envelope_id"].as_str().map(str::to_string);
+    match (v["type"].as_str().unwrap_or(""), id) {
+        ("hello", _) => Envelope::Hello,
+        ("disconnect", _) => Envelope::Disconnect,
+        ("events_api", Some(id)) => Envelope::Events {
+            id,
+            event: v["payload"]["event"].clone(),
+        },
+        ("slash_commands", Some(id)) => Envelope::Slash {
+            id,
+            payload: v["payload"].clone(),
+        },
+        (_, id) => Envelope::Other { id },
+    }
+}
+
+pub fn ack_json(envelope_id: &str) -> String {
+    json!({ "envelope_id": envelope_id }).to_string()
+}
+
+// ---------------------------------------------------------------- routing
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Ignore,
+    Deny { channel: String, thread_ts: String, user: String },
+    Ask { channel: String, thread_ts: String, query: String },
+    Mirror { channel: String, thread_ts: String, user: String, text: String },
+}
+
+pub fn route_event(event: &Value, bot_user_id: &str, cfg: &SlackBridgeConfig) -> Action {
+    let kind = event["type"].as_str().unwrap_or("");
+    let user = event["user"].as_str().unwrap_or("");
+    let subtype = event["subtype"].as_str();
+    // Loop guard: never react to bots, edits, joins, or ourselves.
+    if event.get("bot_id").is_some_and(|b| !b.is_null())
+        || subtype.is_some_and(|s| s != "thread_broadcast" && s != "file_share")
+        || user.is_empty()
+        || user == bot_user_id
+    {
+        return Action::Ignore;
+    }
+    let channel = event["channel"].as_str().unwrap_or("").to_string();
+    let thread_ts = event["thread_ts"]
+        .as_str()
+        .or_else(|| event["ts"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let text = event["text"].as_str().unwrap_or("");
+    let mention = format!("<@{bot_user_id}>");
+    let is_dm = kind == "message" && event["channel_type"] == "im";
+    let is_ask = kind == "app_mention" || is_dm;
+    // A mention in a channel also arrives as `message`; `app_mention` owns it.
+    let is_mirror = !is_ask
+        && kind == "message"
+        && cfg.channel_map.contains_key(&channel)
+        && !text.contains(&mention);
+    if !is_ask && !is_mirror {
+        return Action::Ignore;
+    }
+    if !cfg.is_allowed(user) {
+        // Ordinary chatter from others in a mapped channel is dropped silently.
+        return if is_ask {
+            Action::Deny { channel, thread_ts, user: user.to_string() }
+        } else {
+            Action::Ignore
+        };
+    }
+    let clean = unescape(text.replace(&mention, "").trim());
+    if is_ask {
+        Action::Ask { channel, thread_ts, query: clean }
+    } else if clean.is_empty() {
+        Action::Ignore
+    } else {
+        Action::Mirror { channel, thread_ts, user: user.to_string(), text: clean }
+    }
+}
+
+/// Whether a polled memnos message belongs in Slack.
+pub fn should_mirror(msg: &Value, namespace: &str) -> bool {
+    // `#topics` are global: a same-named channel in another namespace is not this mapping.
+    msg["metadata"]["source"] != "slack"
+        && msg["sender_session"] != SESSION
+        && msg["origin_namespace"].as_str().map_or(true, |n| n == namespace)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SlashCommand {
+    Status,
+    Remember(String),
+    Ask(String),
+    Channels,
+    Help,
+}
+
+pub fn parse_slash(text: &str) -> SlashCommand {
+    let t = unescape(text.trim());
+    let (verb, rest) = t.split_once(char::is_whitespace).unwrap_or((t.as_str(), ""));
+    let rest = rest.trim().to_string();
+    match verb.to_ascii_lowercase().as_str() {
+        "status" => SlashCommand::Status,
+        "channels" => SlashCommand::Channels,
+        "remember" if !rest.is_empty() => SlashCommand::Remember(rest),
+        "ask" if !rest.is_empty() => SlashCommand::Ask(rest),
+        _ => SlashCommand::Help,
+    }
+}
+
+const HELP: &str = "*/memnos* commands\n\
+`status` — server, agents online, channels\n\
+`remember <text>` — save a memory\n\
+`ask <question>` — search memory\n\
+`channels` — Slack ↔ memnos mappings\n\
+`help` — this message";
+
+// ---------------------------------------------------------------- manifest
+
+pub fn render_slack_app_manifest() -> String {
+    r#"display_information:
+  name: memnos
+  description: Your agents' memory and channels, from your phone
+features:
+  app_home:
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: memnos
+    always_online: false
+  slash_commands:
+    - command: /memnos
+      description: Query memnos and your agents
+      usage_hint: "status | ask <question> | remember <text> | channels | help"
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - channels:history
+      - groups:history
+      - im:history
+      - im:read
+      - chat:write
+      - commands
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.channels
+      - message.groups
+      - message.im
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false
+"#
+    .to_string()
+}
+
+// ---------------------------------------------------------------- tokens
+
+/// Vault first (direct for a local server, `/secret/resolve` for a remote one), then env.
+pub async fn resolve_slack_token(
+    memnos_url: &str,
+    memnos_token: &str,
+    cfg: &crate::config::Config,
+    secret: &str,
+    env_var: &str,
+) -> Option<String> {
+    let local = ["://127.0.0.1", "://localhost", "://[::1]"]
+        .iter()
+        .any(|h| memnos_url.contains(h));
+    let from_vault: Result<Option<String>, String> = if local {
+        async {
+            let pool = crate::db::build_pool(&crate::config::dsn(cfg), 1)?;
+            let client = pool.get().await.map_err(|e| e.to_string())?;
+            crate::vault::Vault::get(&client, secret).await.map_err(|e| e.to_string())
+        }
+        .await
+    } else {
+        memnos_post(&http(), memnos_url, memnos_token, "/secret/resolve", json!({ "name": secret }))
+            .await
+            .map(|v| v["value"].as_str().map(str::to_string))
+    };
+    match from_vault {
+        Ok(Some(v)) if !v.trim().is_empty() => return Some(v.trim().to_string()),
+        Ok(_) => {}
+        Err(e) => eprintln!("[slack] vault lookup for {secret} failed ({e}); trying {env_var}"),
+    }
+    std::env::var(env_var)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+// ---------------------------------------------------------------- HTTP
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
+}
+
+async fn memnos_post(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    path: &str,
+    body: Value,
+) -> Result<Value, String> {
+    let resp = client
+        .post(format!("{}{path}", base.trim_end_matches('/')))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("memnos unreachable: {}", e.without_url()))?;
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = v["error"].as_str().unwrap_or("request failed");
+        return Err(format!("memnos {path}: {status} {msg}"));
+    }
+    Ok(v)
+}
+
+/// Slack reports failures as HTTP 200 with `ok: false`.
+pub async fn slack_call(method: &str, token: &str, body: Value) -> Result<Value, String> {
+    let v: Value = http()
+        .post(format!("{SLACK_API}/{method}"))
+        .bearer_auth(token)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("slack {method}: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("slack {method}: {e}"))?;
+    if v["ok"] == true {
+        Ok(v)
+    } else {
+        Err(format!("slack {method}: {}", v["error"].as_str().unwrap_or("unknown error")))
+    }
+}
+
+/// Errors that will not fix themselves: skip the message instead of blocking the mirror on it.
+fn is_permanent_post_error(e: &str) -> bool {
+    ["channel_not_found", "not_in_channel", "is_archived", "msg_too_long", "no_text"]
+        .iter()
+        .any(|k| e.ends_with(k))
+}
+
+// ---------------------------------------------------------------- bridge
+
+#[derive(Clone)]
+pub struct Bridge {
+    pub cfg: SlackBridgeConfig,
+    pub memnos_url: String,
+    pub memnos_token: String,
+    pub app_token: String,
+    pub bot_token: String,
+}
+
+impl Bridge {
+    async fn memnos(&self, path: &str, body: Value) -> Result<Value, String> {
+        memnos_post(&http(), &self.memnos_url, &self.memnos_token, path, body).await
+    }
+
+    async fn post(&self, channel: &str, thread_ts: Option<&str>, text: &str) -> Result<(), String> {
+        let mut body = json!({
+            "channel": channel,
+            "text": outbound_text(text, self.cfg.redact_outbound),
+        });
+        if let Some(ts) = thread_ts.filter(|t| !t.is_empty()) {
+            body["thread_ts"] = json!(ts);
+        }
+        slack_call("chat.postMessage", &self.bot_token, body).await.map(drop)
+    }
+
+    async fn ask(&self, query: &str) -> Result<String, String> {
+        if query.is_empty() {
+            return Ok(HELP.to_string());
+        }
+        let ns = &self.cfg.default_namespace;
+        let body = json!({ "namespace": ns, "query": query });
+        let mut v = self.memnos("/recall", body.clone()).await?;
+        if v["results"].as_array().map_or(true, |r| r.is_empty()) {
+            // Widening is limited by the server to namespaces this token may read.
+            if let Ok(wide) = self.memnos("/recall/wide", body).await {
+                v = wide;
+            }
+        }
+        let mut reply = format_recall(&v);
+        let q = query.to_ascii_lowercase();
+        if ["who", "agent", "handle"].iter().any(|w| q.contains(w)) {
+            if let Ok(d) = self.memnos("/channel/list", json!({ "namespace": ns })).await {
+                reply.push_str(&format!("\n*Agents online:* {}", handles(&d)));
+            }
+        }
+        Ok(reply)
+    }
+
+    async fn status(&self) -> Result<String, String> {
+        let health: Value = http()
+            .get(format!("{}/healthz", self.memnos_url.trim_end_matches('/')))
+            .send()
+            .await
+            .map_err(|e| format!("memnos unreachable: {}", e.without_url()))?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let d = self
+            .memnos("/channel/list", json!({ "namespace": self.cfg.default_namespace }))
+            .await?;
+        let channels: Vec<&str> = d["channels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["message_count"].as_i64().unwrap_or(0) > 0)
+            .filter_map(|c| c["channel"].as_str())
+            .filter(|c| c.starts_with('#'))
+            .collect();
+        Ok(format!(
+            "*memnos {}* — `{}`\n*Agents online:* {}\n*Active channels:* {}",
+            health["version"].as_str().unwrap_or("?"),
+            self.cfg.default_namespace,
+            handles(&d),
+            if channels.is_empty() { "none".to_string() } else { channels.join(" ") },
+        ))
+    }
+
+    async fn slash(&self, cmd: SlashCommand) -> Result<String, String> {
+        match cmd {
+            SlashCommand::Help => Ok(HELP.to_string()),
+            SlashCommand::Status => self.status().await,
+            SlashCommand::Ask(q) => self.ask(&q).await,
+            SlashCommand::Remember(text) => {
+                let ns = &self.cfg.default_namespace;
+                self.memnos("/remember", json!({ "namespace": ns, "text": format!("[slack] {text}") }))
+                    .await?;
+                Ok(format!("Saved to `{ns}`."))
+            }
+            SlashCommand::Channels => Ok(if self.cfg.channel_map.is_empty() {
+                "No channels mapped. Use `memnos slack map <channel-id> <#channel>`.".to_string()
+            } else {
+                self.cfg
+                    .channel_map
+                    .keys()
+                    .filter_map(|id| self.cfg.mapping(id).map(|(ns, ch)| format!("{id} ↔ `{ns}/{ch}`")))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }),
+        }
+    }
+
+    /// The allowlist is re-read per interaction so `disallow` takes effect without a restart.
+    fn refresh_allowlist(&mut self) {
+        self.cfg.allowed_user_ids = SlackBridgeConfig::load_from(&SlackBridgeConfig::path())
+            .map(|c| c.allowed_user_ids)
+            .unwrap_or_default();
+    }
+
+    async fn handle(&mut self, envelope: Envelope, bot_user_id: &str) -> Result<(), String> {
+        self.refresh_allowlist();
+        match envelope {
+            Envelope::Events { event, .. } => match route_event(&event, bot_user_id, &self.cfg) {
+                Action::Ignore => Ok(()),
+                Action::Deny { channel, thread_ts, user } => {
+                    self.post(&channel, Some(&thread_ts), &setup_hint(&user)).await
+                }
+                Action::Ask { channel, thread_ts, query } => {
+                    let reply = self
+                        .ask(&query)
+                        .await
+                        .unwrap_or_else(|e| format!("Recall failed: {e}"));
+                    self.post(&channel, Some(&thread_ts), &reply).await
+                }
+                Action::Mirror { channel, thread_ts, user, text } => {
+                    let Some((ns, target)) = self.cfg.mapping(&channel) else {
+                        return Ok(());
+                    };
+                    let published = self
+                        .memnos(
+                            "/channel/publish",
+                            json!({
+                                "namespace": ns,
+                                "channel": target,
+                                "sender_session": SESSION,
+                                "content": format!("[slack] {text}"),
+                                "intent": "message",
+                                "metadata": {"source": "slack", "slack_user": user, "slack_channel": channel},
+                            }),
+                        )
+                        .await;
+                    match published {
+                        Ok(_) => Ok(()),
+                        Err(e) => {
+                            self.post(&channel, Some(&thread_ts), &format!("Not delivered: {e}"))
+                                .await
+                        }
+                    }
+                }
+            },
+            Envelope::Slash { payload, .. } => {
+                let user = payload["user_id"].as_str().unwrap_or("");
+                let reply = if self.cfg.is_allowed(user) {
+                    self.slash(parse_slash(payload["text"].as_str().unwrap_or("")))
+                        .await
+                        .unwrap_or_else(|e| format!("Failed: {e}"))
+                } else {
+                    setup_hint(user)
+                };
+                let url = payload["response_url"].as_str().unwrap_or("");
+                if !url.starts_with("https://hooks.slack.com/") {
+                    return Err("slash command without a Slack response_url".to_string());
+                }
+                http()
+                    .post(url)
+                    .json(&json!({
+                        "response_type": "ephemeral",
+                        "text": outbound_text(&reply, self.cfg.redact_outbound),
+                    }))
+                    .send()
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.without_url().to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Poll mapped memnos channels and post new messages to Slack.
+    async fn mirror_outbound(self) {
+        let mut namespaces: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        for id in self.cfg.channel_map.keys() {
+            if let Some((ns, ch)) = self.cfg.mapping(id) {
+                namespaces.entry(ns).or_default().entry(ch).or_default().push(id.clone());
+            }
+        }
+        // namespace -> last message id handled; absent until the subscription is set up.
+        let mut seen: BTreeMap<String, i64> = BTreeMap::new();
+        loop {
+            for (ns, channels) in &namespaces {
+                let poll = |after: i64| {
+                    json!({"namespace": ns, "session_name": SESSION, "peek": true, "advance_to": after, "limit": 100})
+                };
+                if !seen.contains_key(ns) {
+                    // Resubscribing moves the cursor to "now"; the drain below swallows old
+                    // still-pending tasks. Nothing from before this start reaches Slack.
+                    let names: Vec<&String> = channels.keys().collect();
+                    let body = json!({"namespace": ns, "session_name": SESSION, "channels": names});
+                    let ready = async {
+                        let _ = self.memnos("/channel/unsubscribe", body.clone()).await;
+                        self.memnos("/channel/subscribe", body).await?;
+                        self.memnos("/channel/poll", poll(0)).await
+                    }
+                    .await;
+                    match ready {
+                        Ok(v) => {
+                            seen.insert(ns.clone(), max_id(&v));
+                        }
+                        Err(e) => eprintln!("[slack] cannot watch {ns}: {e}"),
+                    }
+                    continue;
+                }
+                let mut last = seen[ns];
+                let v = match self.memnos("/channel/poll", poll(last)).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("[slack] poll {ns}: {e}");
+                        continue;
+                    }
+                };
+                'messages: for msg in v["messages"].as_array().into_iter().flatten() {
+                    let id = msg["id"].as_i64().unwrap_or(0);
+                    if id <= last {
+                        continue;
+                    }
+                    let channel = msg["channel"].as_str().unwrap_or("");
+                    if let Some(targets) = channels.get(channel).filter(|_| should_mirror(msg, ns)) {
+                        let text = format!(
+                            "*{channel}* · {}: {}",
+                            msg["sender_session"].as_str().unwrap_or("agent"),
+                            msg["content"].as_str().unwrap_or("")
+                        );
+                        for target in targets {
+                            if let Err(e) = self.post(target, None, &text).await {
+                                eprintln!("[slack] mirror #{id} to {target}: {e}");
+                                if !is_permanent_post_error(&e) {
+                                    break 'messages; // retry next tick
+                                }
+                            }
+                            // Slack allows about one message per second per channel.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                    last = id;
+                }
+                seen.insert(ns.clone(), last);
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+
+    /// One Socket Mode connection; returns when Slack asks for a reconnect or the link drops.
+    async fn connect_once(
+        &self,
+        tx: &tokio::sync::mpsc::UnboundedSender<Envelope>,
+        backoff: &mut u64,
+    ) -> Result<(), String> {
+        let open = slack_call("apps.connections.open", &self.app_token, json!({})).await?;
+        let url = open["url"].as_str().ok_or("slack returned no socket url")?;
+        let (mut ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .map_err(|e| format!("socket connect failed: {e}"))?;
+        loop {
+            // Slack pings every few seconds, so silence means a dead link (e.g. after sleep).
+            let msg = tokio::time::timeout(Duration::from_secs(90), ws.next())
+                .await
+                .map_err(|_| "socket idle".to_string())?;
+            let Some(msg) = msg else { return Ok(()) };
+            match msg.map_err(|e| e.to_string())? {
+                Message::Text(raw) => {
+                    let env = parse_envelope(&raw);
+                    let ack = match &env {
+                        Envelope::Events { id, .. } | Envelope::Slash { id, .. } => Some(id),
+                        Envelope::Other { id } => id.as_ref(),
+                        _ => None,
+                    };
+                    if let Some(id) = ack {
+                        ws.send(Message::Text(ack_json(id))).await.map_err(|e| e.to_string())?;
+                    }
+                    match env {
+                        Envelope::Hello => {
+                            *backoff = 1;
+                            println!("[slack] connected");
+                        }
+                        Envelope::Disconnect => return Ok(()),
+                        Envelope::Other { .. } => {}
+                        work => {
+                            let _ = tx.send(work);
+                        }
+                    }
+                }
+                // The pong itself is queued by the socket library; flush it now.
+                Message::Ping(_) => ws.flush().await.map_err(|e| e.to_string())?,
+                Message::Close(_) => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn max_id(v: &Value) -> i64 {
+    v["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_i64())
+        .max()
+        .unwrap_or(0)
+}
+
+fn handles(directory: &Value) -> String {
+    let h: Vec<String> = directory["active_sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["name"].as_str())
+        .filter(|n| *n != SESSION)
+        .map(|n| format!("@{n}"))
+        .collect();
+    if h.is_empty() {
+        "none".to_string()
+    } else {
+        h.join(" ")
+    }
+}
+
+/// Pinned rules first, then top facts, each short enough to read on a phone.
+pub fn format_recall(v: &Value) -> String {
+    let rows: Vec<&Value> = v["results"].as_array().into_iter().flatten().collect();
+    let line = |r: &&Value| {
+        let c = r["content"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        // Redact before cutting: a shortened secret would slip past the outbound pass.
+        let c = crate::redact::redact(&c).0;
+        let short: String = c.chars().take(280).collect();
+        format!("• {short}{}", if short.len() < c.len() { "…" } else { "" })
+    };
+    let pinned = |r: &&&Value| r["pinned"] == true;
+    let rules: Vec<String> = rows.iter().filter(pinned).take(3).map(line).collect();
+    let facts: Vec<String> = rows.iter().filter(|r| !pinned(r)).take(5).map(line).collect();
+    let mut out = vec![];
+    if !rules.is_empty() {
+        out.push(format!("*Rules*\n{}", rules.join("\n")));
+    }
+    if !facts.is_empty() {
+        out.push(format!("*Memory*\n{}", facts.join("\n")));
+    }
+    if out.is_empty() {
+        "Nothing found.".to_string()
+    } else {
+        out.join("\n")
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Run until Ctrl+C / SIGTERM, reconnecting with exponential backoff.
+pub async fn run_slack_bridge(mut bridge: Bridge) -> Result<(), String> {
+    let auth = slack_call("auth.test", &bridge.bot_token, json!({})).await?;
+    let bot_user_id = auth["user_id"].as_str().ok_or("auth.test returned no user_id")?.to_string();
+    if bridge.cfg.allowed_user_ids.is_empty() {
+        eprintln!("[slack] no allowed users: every request is refused until `memnos slack allow <user-id>`");
+    }
+    println!("[slack] bot {bot_user_id} → {}", bridge.memnos_url);
+
+    let poller = tokio::spawn(bridge.clone().mirror_outbound());
+    // One worker keeps inbound messages in order while the socket loop keeps ACKing.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
+    let socket_side = bridge.clone();
+    let worker = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            if let Err(e) = bridge.handle(env, &bot_user_id).await {
+                eprintln!("[slack] {e}");
+            }
+        }
+    });
+    let socket = async {
+        let mut backoff = 1u64;
+        loop {
+            match socket_side.connect_once(&tx, &mut backoff).await {
+                Ok(()) => println!("[slack] reconnecting"),
+                Err(e) => eprintln!("[slack] {e}; retry in {backoff}s"),
+            }
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(60);
+        }
+    };
+    tokio::select! {
+        _ = socket => {}
+        _ = shutdown_signal() => println!("[slack] shutting down"),
+    }
+    poller.abort();
+    worker.abort();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(users: &[&str]) -> SlackBridgeConfig {
+        SlackBridgeConfig {
+            allowed_user_ids: users.iter().map(|s| s.to_string()).collect(),
+            channel_map: BTreeMap::from([("C01234567".to_string(), "#api-contract".to_string())]),
+            ..Default::default()
+        }
+    }
+
+    fn event(kind: &str, channel_type: &str, channel: &str, text: &str) -> Value {
+        json!({"type": kind, "channel_type": channel_type, "channel": channel,
+               "user": "U01234567", "text": text, "ts": "1.1"})
+    }
+
+    #[test]
+    fn envelopes_parse_and_ack() {
+        assert_eq!(parse_envelope(r#"{"type":"hello"}"#), Envelope::Hello);
+        assert_eq!(
+            parse_envelope(r#"{"type":"disconnect","reason":"refresh_requested"}"#),
+            Envelope::Disconnect
+        );
+        assert_eq!(
+            parse_envelope(r#"{"type":"events_api","envelope_id":"e1","payload":{"event":{"type":"app_mention"}}}"#),
+            Envelope::Events { id: "e1".into(), event: json!({"type": "app_mention"}) }
+        );
+        assert_eq!(
+            parse_envelope(r#"{"type":"slash_commands","envelope_id":"e2","payload":{"text":"help"}}"#),
+            Envelope::Slash { id: "e2".into(), payload: json!({"text": "help"}) }
+        );
+        assert_eq!(
+            parse_envelope(r#"{"type":"interactive","envelope_id":"e3"}"#),
+            Envelope::Other { id: Some("e3".into()) }
+        );
+        assert_eq!(parse_envelope("not json"), Envelope::Other { id: None });
+        assert_eq!(ack_json("e1"), r#"{"envelope_id":"e1"}"#);
+    }
+
+    #[test]
+    fn allowlist_fails_closed() {
+        assert!(!cfg(&[]).is_allowed("U01234567"));
+        assert!(!cfg(&["U01234567"]).is_allowed("U99999999"));
+        assert!(!cfg(&["U01234567"]).is_allowed(""));
+        assert!(cfg(&["U01234567"]).is_allowed("U01234567"));
+
+        let dm = event("message", "im", "D1", "hi");
+        assert!(matches!(route_event(&dm, "UBOT", &cfg(&[])), Action::Deny { .. }));
+        let mention = event("app_mention", "channel", "C9", "<@UBOT> hi");
+        assert!(matches!(route_event(&mention, "UBOT", &cfg(&["U2"])), Action::Deny { .. }));
+        // Mapped-channel chatter from strangers is neither published nor answered.
+        let chat = event("message", "channel", "C01234567", "hello");
+        assert_eq!(route_event(&chat, "UBOT", &cfg(&[])), Action::Ignore);
+    }
+
+    #[test]
+    fn routes_allowed_users() {
+        let c = cfg(&["U01234567"]);
+        let mention = event("app_mention", "channel", "C01234567", "<@UBOT> a &lt; b?");
+        assert_eq!(
+            route_event(&mention, "UBOT", &c),
+            Action::Ask { channel: "C01234567".into(), thread_ts: "1.1".into(), query: "a < b?".into() }
+        );
+        let chat = event("message", "channel", "C01234567", "ship it");
+        assert!(matches!(route_event(&chat, "UBOT", &c), Action::Mirror { text, .. } if text == "ship it"));
+        // The `message` twin of a mention, and unmapped channels, are dropped.
+        let twin = event("message", "channel", "C01234567", "<@UBOT> q");
+        assert_eq!(route_event(&twin, "UBOT", &c), Action::Ignore);
+        let other = event("message", "channel", "C9", "noise");
+        assert_eq!(route_event(&other, "UBOT", &c), Action::Ignore);
+    }
+
+    #[test]
+    fn loops_and_echoes_are_dropped() {
+        let c = cfg(&["U01234567", "UBOT"]);
+        let base = event("message", "im", "D1", "hi");
+        for (k, v) in [("bot_id", "B1"), ("subtype", "bot_message"), ("subtype", "message_changed"), ("user", "UBOT")] {
+            let mut e = base.clone();
+            e[k] = json!(v);
+            assert_eq!(route_event(&e, "UBOT", &c), Action::Ignore, "{k}={v}");
+        }
+        let msg = json!({"sender_session": "agy-webapp", "origin_namespace": "proj:default", "metadata": {}});
+        assert!(should_mirror(&msg, "proj:default"));
+        assert!(!should_mirror(&msg, "proj:other"));
+        let mut echo = msg.clone();
+        echo["metadata"] = json!({"source": "slack"});
+        assert!(!should_mirror(&echo, "proj:default"));
+        let mut own = msg.clone();
+        own["sender_session"] = json!(SESSION);
+        assert!(!should_mirror(&own, "proj:default"));
+    }
+
+    #[test]
+    fn outbound_is_redacted_and_escaped() {
+        for secret in [
+            "sk-FAKEfakeFAKEfakeFAKEfake",
+            "mnk_FAKEfakeFAKEfakeFAKEfake",
+            "xoxb-FAKE-FAKE-FAKE",
+            "xapp-FAKE-FAKE-FAKE",
+        ] {
+            let out = outbound_text(&format!("key {secret} end"), true);
+            assert!(!out.contains(secret), "{out}");
+            assert!(out.contains("[REDACTED:"), "{out}");
+        }
+        assert_eq!(outbound_text("<!channel> a&b", true), "&lt;!channel&gt; a&amp;b");
+        let long = format!("{} sk-FAKEfakeFAKEfakeFAKEfake", "a ".repeat(1745));
+        assert!(!outbound_text(&long, true).contains("sk-FAKE"));
+        let row = json!({"results": [{"content": format!("{} sk-FAKEfakeFAKEfakeFAKEfake", "a ".repeat(134))}]});
+        assert!(!format_recall(&row).contains("sk-FAKE"));
+    }
+
+    #[test]
+    fn slash_commands_parse() {
+        assert_eq!(parse_slash("status"), SlashCommand::Status);
+        assert_eq!(parse_slash(" channels "), SlashCommand::Channels);
+        assert_eq!(parse_slash("remember use UTC"), SlashCommand::Remember("use UTC".into()));
+        assert_eq!(parse_slash("ask why did auth fail?"), SlashCommand::Ask("why did auth fail?".into()));
+        for t in ["", "help", "remember", "ask   ", "bogus"] {
+            assert_eq!(parse_slash(t), SlashCommand::Help, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_is_valid_socket_mode_yaml() {
+        let y: serde_yaml::Value = serde_yaml::from_str(&render_slack_app_manifest()).unwrap();
+        assert_eq!(y["settings"]["socket_mode_enabled"].as_bool(), Some(true));
+        assert_eq!(y["features"]["app_home"]["messages_tab_enabled"].as_bool(), Some(true));
+        assert_eq!(y["features"]["slash_commands"][0]["command"].as_str(), Some("/memnos"));
+        let list = |v: &serde_yaml::Value| -> Vec<String> {
+            v.as_sequence().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(
+            list(&y["oauth_config"]["scopes"]["bot"]),
+            ["app_mentions:read", "channels:history", "groups:history", "im:history", "im:read", "chat:write", "commands"]
+        );
+        assert_eq!(
+            list(&y["settings"]["event_subscriptions"]["bot_events"]),
+            ["app_mention", "message.channels", "message.groups", "message.im"]
+        );
+    }
+
+    #[test]
+    fn config_round_trips_with_private_perms() {
+        let dir = std::env::temp_dir().join(format!("memnos-slack-test-{}", std::process::id()));
+        let path = dir.join("slack.json");
+        assert_eq!(SlackBridgeConfig::load_from(&path).unwrap(), SlackBridgeConfig::default());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        assert!(SlackBridgeConfig::load_from(&path).unwrap().redact_outbound);
+        let c = cfg(&["U01234567"]);
+        c.save_to(&path).unwrap();
+        assert_eq!(SlackBridgeConfig::load_from(&path).unwrap(), c);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(SlackBridgeConfig::load_from(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn channel_targets_parse() {
+        assert_eq!(
+            parse_channel_target("#api-contract", "proj:default").unwrap(),
+            ("proj:default".into(), "#api-contract".into())
+        );
+        assert_eq!(
+            parse_channel_target("proj:payments-sync/#api-contract", "proj:default").unwrap(),
+            ("proj:payments-sync".into(), "#api-contract".into())
+        );
+        for bad in ["api-contract", "/#x", "@someone", ""] {
+            assert!(parse_channel_target(bad, "proj:default").is_err(), "{bad:?}");
+        }
+        assert_eq!(cfg(&[]).mapping("C01234567").unwrap().1, "#api-contract");
+    }
+}

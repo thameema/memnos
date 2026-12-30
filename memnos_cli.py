@@ -3362,6 +3362,10 @@ def cmd_registry(args, cfg):
         print(f"  published claimable task #{pt['id']} to {out['channel']} (delivered to 1 listener, no duplicate work)")
 
 
+def cmd_slack_native(args, cfg):
+    sys.exit("`memnos slack` ships in the native memnos binary, not in this Python CLI.")
+
+
 def cmd_watch(args, cfg):
     """Hands-free wakeup watcher (`memnos watch`): auto-registers/heartbeats this terminal session
     and blocks on Postgres LISTEN/NOTIFY (`/channel/wait`) until a peer message or claimable task
@@ -5844,6 +5848,8 @@ _NOUN_DEFAULT_VERB = {"principal": ("create", {"create", "ls"}),
 
 # one runnable example per command — rendered into docs/cli.md + the console reference
 EXAMPLES = {
+    "slack setup": "memnos slack setup --app-token xapp-... --bot-token xoxb-... --allow-user U01234567",
+    "slack map": "memnos slack map C01234567 'proj:payments-sync/#api-contract'",
     "remember": 'memnos remember "We chose Postgres 16 for staging" --namespace proj:myapp',
     "recall": 'memnos recall "what did we decide about staging?" --scope all',
     "setup": "memnos setup --docker",
@@ -6184,6 +6190,32 @@ def build_parser():
     v.add_argument("--reason", default="")
     v.set_defaults(fn=cmd_inbox)
 
+    p = sub.add_parser("slack", help="Slack mobile bridge, no open ports (native memnos binary)")
+    sv = p.add_subparsers(dest="verb", required=True)
+    def _slack(name, help_):
+        sp = sv.add_parser(name, help=help_)
+        sp.set_defaults(fn=cmd_slack_native)
+        return sp
+    _slack("manifest", "print the Slack app manifest to paste into Slack")
+    sp = _slack("setup", "store tokens in the encrypted vault and write the bridge config")
+    sp.add_argument("--app-token", help="app-level token (xapp-...)")
+    sp.add_argument("--bot-token", help="bot token (xoxb-...)")
+    sp.add_argument("--allow-user", action="append", help="Slack user ID allowed to use the bridge (repeatable)")
+    sp.add_argument("--namespace", help="default namespace for questions and memories")
+    sp.add_argument("--map", action="append", help="channel mapping, e.g. C01234567=#api-contract (repeatable)")
+    sp.add_argument("--url", help="memnos server URL, when it is not the local one")
+    sp = _slack("map", "mirror a Slack channel with a memnos #channel")
+    sp.add_argument("slack_channel_id", help="Slack channel ID")
+    sp.add_argument("memnos_channel", help="#topic or namespace/#topic")
+    sp = _slack("unmap", "stop mirroring a Slack channel")
+    sp.add_argument("slack_channel_id", help="Slack channel ID")
+    for verb, help_ in (("allow", "allow a Slack user"), ("disallow", "remove a Slack user")):
+        _slack(verb, help_).add_argument("slack_user_id", help="Slack user ID")
+    sp = _slack("status", "show config, token presence, users and mappings")
+    sp.add_argument("--probe", action="store_true", help="also check the bot token against Slack")
+    sp = _slack("start", "run the bridge until Ctrl+C")
+    sp.add_argument("--url", help="memnos server URL")
+    sp.add_argument("--token", help="memnos bearer token")
     p = sub.add_parser("registry", help="join or create a global cross-namespace topic channel (or list active terminal sessions)")
     p.add_argument("topic", nargs="*", help="topic channel name or phrase (e.g. '#arch-review' or 'payments sync'); omit to list active sessions & channels")
     p.add_argument("--task", default="", help="optional competing-consumer task to post to the topic channel (claimed by one listener)")
@@ -6524,6 +6556,8 @@ _DOC_GROUPS = [
     ("Server lifecycle", ["setup", "start", "stop", "restart", "status", "serve", "gateway",
                           "autostart", "upgrade", "proxy", "mcp"]),
     ("Multi-agent coordination", ["registry", "watch"]),
+    ("Slack bridge", ["slack manifest", "slack setup", "slack map", "slack unmap", "slack allow",
+                      "slack disallow", "slack status", "slack start"]),
     ("Identity & access", ["principal create", "principal ls", "token mint", "token ls",
                            "token revoke", "grant add", "grant ls", "grant rm", "whoami"]),
     ("Roles", ["role create", "role ls", "role rm", "role grant", "role revoke",
