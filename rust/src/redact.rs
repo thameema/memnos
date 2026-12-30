@@ -34,7 +34,7 @@ static PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
         ),
         (
             "slack_token",
-            Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b").unwrap(),
+            Regex::new(r"\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}\b").unwrap(),
         ),
         (
             "memnos_token",

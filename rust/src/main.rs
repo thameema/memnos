@@ -678,10 +678,71 @@ enum Commands {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Slack mobile bridge (no open ports): manifest | setup | map | allow | status | start
+    Slack {
+        #[command(subcommand)]
+        verb: SlackVerb,
+    },
     #[command(hide = true)]
     DocsGen {
         #[arg(long)]
         check: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SlackVerb {
+    /// print the Slack app manifest to paste into Slack
+    Manifest,
+    /// store tokens in the encrypted vault and write the bridge config
+    Setup {
+        /// app-level token (xapp-...); `-` reads stdin, omit to be prompted
+        #[arg(long, env = "SLACK_APP_TOKEN", hide_env_values = true)]
+        app_token: Option<String>,
+        /// bot token (xoxb-...); `-` reads stdin, omit to be prompted
+        #[arg(long, env = "SLACK_BOT_TOKEN", hide_env_values = true)]
+        bot_token: Option<String>,
+        /// Slack user ID allowed to use the bridge (repeatable)
+        #[arg(long)]
+        allow_user: Vec<String>,
+        /// default namespace for questions and memories
+        #[arg(long)]
+        namespace: Option<String>,
+        /// channel mapping, e.g. C01234567=#api-contract (repeatable)
+        #[arg(long)]
+        map: Vec<String>,
+        /// memnos server URL, when it is not the local one
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// mirror a Slack channel with a memnos #channel
+    Map {
+        slack_channel_id: String,
+        /// #topic or namespace/#topic
+        memnos_channel: String,
+    },
+    /// stop mirroring a Slack channel
+    Unmap { slack_channel_id: String },
+    /// allow a Slack user
+    Allow { slack_user_id: String },
+    /// remove a Slack user
+    Disallow { slack_user_id: String },
+    /// show config, token presence, users and mappings
+    Status {
+        /// also check the bot token against Slack
+        #[arg(long)]
+        probe: bool,
+    },
+    /// run the bridge until Ctrl+C
+    Start {
+        #[arg(long)]
+        url: Option<String>,
+        /// memnos token the bridge reads and writes with
+        #[arg(long)]
+        token: Option<String>,
+        /// use the admin token when no scoped one is configured (reads every namespace)
+        #[arg(long)]
+        allow_admin_token: bool,
     },
 }
 
@@ -6503,6 +6564,7 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::Slack { verb } => run_slack(verb, &cfg).await,
         Commands::DocsGen { check } => {
             if check {
                 println!("CLI docs up to date.");
@@ -6512,6 +6574,210 @@ async fn run_cli(cmd: Commands, mut cfg: Config) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// A token from the flag/env, from stdin (`-`), or from a no-echo prompt on a terminal.
+fn read_secret_arg(value: Option<String>, prompt: &str) -> Result<Option<String>, String> {
+    use std::io::IsTerminal;
+    match value.as_deref() {
+        Some("-") => {}
+        Some(_) => return Ok(value),
+        None if !io::stdin().is_terminal() => return Ok(None),
+        None => {}
+    }
+    eprint!("{prompt}: ");
+    #[cfg(unix)]
+    let saved = unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(0, &mut t) == 0).then(|| {
+            let mut quiet = t;
+            quiet.c_lflag &= !libc::ECHO;
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+            t
+        })
+    };
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line);
+    #[cfg(unix)]
+    if let Some(t) = saved {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+        eprintln!();
+    }
+    read.map_err(|e| e.to_string())?;
+    Ok(Some(line.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+async fn run_slack(verb: SlackVerb, cfg: &Config) -> Result<(), String> {
+    use memnos_core::slack::{self, SlackBridgeConfig};
+    let path = SlackBridgeConfig::path();
+    let mut sc = SlackBridgeConfig::load_from(&path)?;
+    let url_of = |flag: Option<String>, sc: &SlackBridgeConfig| {
+        flag.or_else(|| sc.memnos_url.clone())
+            .unwrap_or_else(|| memnos_core::config::server_url(cfg))
+    };
+    let restart = "Restart a running bridge to apply.";
+    match verb {
+        SlackVerb::Manifest => print!("{}", slack::render_slack_app_manifest()),
+        SlackVerb::Setup {
+            app_token,
+            bot_token,
+            allow_user,
+            namespace,
+            map,
+            url,
+        } => {
+            if let Some(ns) = namespace {
+                sc.default_namespace = ns;
+            }
+            for entry in map {
+                let (id, target) = entry
+                    .split_once('=')
+                    .ok_or_else(|| format!("--map expects <channel-id>=<#channel>, got {entry:?}"))?;
+                slack::parse_channel_target(target, &sc.default_namespace)?;
+                sc.channel_map.insert(id.to_string(), target.to_string());
+            }
+            for u in allow_user {
+                if !sc.allowed_user_ids.contains(&u) {
+                    sc.allowed_user_ids.push(u);
+                }
+            }
+            if url.is_some() {
+                sc.memnos_url = url;
+            }
+            let app_token = read_secret_arg(app_token, "Slack app token (xapp-, Enter to skip)")?;
+            let bot_token = read_secret_arg(bot_token, "Slack bot token (xoxb-, Enter to skip)")?;
+            let tokens: Vec<(&str, &str, String)> = [
+                (slack::APP_TOKEN_SECRET, "xapp-", app_token),
+                (slack::BOT_TOKEN_SECRET, "xoxb-", bot_token),
+            ]
+            .into_iter()
+            .filter_map(|(n, p, t)| t.map(|t| (n, p, t.trim().to_string())))
+            .collect();
+            if let Some((n, p, _)) = tokens.iter().find(|(_, p, t)| !t.starts_with(p)) {
+                return Err(format!("{n} must start with {p}"));
+            }
+            if !tokens.is_empty() {
+                let env_hint = "or skip the token flags and set SLACK_APP_TOKEN / SLACK_BOT_TOKEN";
+                let pool = build_pool(&dsn(cfg), 1)?;
+                Control::init(&pool)
+                    .await
+                    .map_err(|e| format!("vault unavailable ({e}); {env_hint}"))?;
+                let obj = pool.get().await.map_err(|e| e.to_string())?;
+                for (name, _, value) in &tokens {
+                    Vault::set(&obj, name, value, Some("Slack bridge"))
+                        .await
+                        .map_err(|e| format!("{e}; {env_hint}"))?;
+                    println!("stored encrypted secret '{name}'");
+                }
+            }
+            sc.enabled = true;
+            sc.save_to(&path)?;
+            println!("saved {}", path.display());
+            println!("\nNext steps:");
+            println!("  1. memnos slack manifest  -> create the app at api.slack.com/apps (From a manifest)");
+            println!("  2. Basic Information -> App-Level Tokens: create one with connections:write (xapp-)");
+            println!("  3. Install to workspace and copy the Bot User OAuth Token (xoxb-)");
+            println!("  4. memnos slack setup --app-token xapp-... --bot-token xoxb-...");
+            if sc.allowed_user_ids.is_empty() {
+                println!("  5. memnos slack allow <your-user-id>   (nobody can use the bridge until you do)");
+            }
+            println!("  Then: memnos slack start   (invite the bot to each mapped channel)");
+            println!("The bridge reads whatever its memnos token can read; give `start --token` a scoped one.");
+        }
+        SlackVerb::Map {
+            slack_channel_id,
+            memnos_channel,
+        } => {
+            slack::parse_channel_target(&memnos_channel, &sc.default_namespace)?;
+            println!("mapped {slack_channel_id} <-> {memnos_channel}. {restart}");
+            sc.channel_map.insert(slack_channel_id, memnos_channel);
+            sc.save_to(&path)?;
+        }
+        SlackVerb::Unmap { slack_channel_id } => {
+            if sc.channel_map.remove(&slack_channel_id).is_none() {
+                return Err(format!("{slack_channel_id} is not mapped"));
+            }
+            sc.save_to(&path)?;
+            println!("unmapped {slack_channel_id}. {restart}");
+        }
+        SlackVerb::Allow { slack_user_id } => {
+            if !sc.allowed_user_ids.contains(&slack_user_id) {
+                sc.allowed_user_ids.push(slack_user_id.clone());
+            }
+            sc.save_to(&path)?;
+            println!("allowed {slack_user_id}");
+        }
+        SlackVerb::Disallow { slack_user_id } => {
+            sc.allowed_user_ids.retain(|u| u != &slack_user_id);
+            sc.save_to(&path)?;
+            println!("removed {slack_user_id}");
+        }
+        SlackVerb::Status { probe } => {
+            let url = url_of(None, &sc);
+            let tok = memnos_core::config::session_token(cfg);
+            let app = slack::resolve_slack_token(&url, &tok, cfg, slack::APP_TOKEN_SECRET, "SLACK_APP_TOKEN").await;
+            let bot = slack::resolve_slack_token(&url, &tok, cfg, slack::BOT_TOKEN_SECRET, "SLACK_BOT_TOKEN").await;
+            let present = |t: &Option<String>| if t.is_some() { "present" } else { "missing" };
+            println!("enabled:           {}", sc.enabled);
+            println!("memnos url:        {url}");
+            println!("default namespace: {}", sc.default_namespace);
+            println!("app token:         {}", present(&app));
+            println!("bot token:         {}", present(&bot));
+            if sc.allowed_user_ids.is_empty() {
+                println!("allowed users:     none (every request is refused)");
+            } else {
+                println!("allowed users:     {}", sc.allowed_user_ids.join(", "));
+            }
+            println!("channel mappings:  {}", sc.channel_map.len());
+            for (id, target) in &sc.channel_map {
+                println!("  {id} <-> {target}");
+            }
+            if probe {
+                let bot = bot.ok_or("no bot token to probe")?;
+                let v = slack::slack_call("auth.test", &bot, json!({})).await?;
+                println!(
+                    "auth.test:         ok (team={}, bot={})",
+                    v["team"].as_str().unwrap_or("?"),
+                    v["user_id"].as_str().unwrap_or("?")
+                );
+            }
+        }
+        SlackVerb::Start {
+            url,
+            token,
+            allow_admin_token,
+        } => {
+            if !sc.enabled {
+                return Err("slack bridge is not enabled: run `memnos slack setup`".to_string());
+            }
+            let memnos_url = url_of(url, &sc);
+            let (memnos_token, admin) = slack::choose_bridge_token(
+                token,
+                env::var("MEMNOS_TOKEN").ok(),
+                cfg.agent_tokens.get("claude-code").cloned(),
+                cfg.admin_token.clone(),
+                allow_admin_token,
+            )?;
+            if admin {
+                eprintln!("WARNING: using the ADMIN token: allowed Slack users can read every namespace.");
+            }
+            let app_token = slack::resolve_slack_token(&memnos_url, &memnos_token, cfg, slack::APP_TOKEN_SECRET, "SLACK_APP_TOKEN")
+                .await
+                .ok_or("no Slack app token: run `memnos slack setup --app-token xapp-...`")?;
+            let bot_token = slack::resolve_slack_token(&memnos_url, &memnos_token, cfg, slack::BOT_TOKEN_SECRET, "SLACK_BOT_TOKEN")
+                .await
+                .ok_or("no Slack bot token: run `memnos slack setup --bot-token xoxb-...`")?;
+            slack::run_slack_bridge(slack::Bridge {
+                cfg: sc,
+                memnos_url,
+                memnos_token,
+                app_token,
+                bot_token,
+            })
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

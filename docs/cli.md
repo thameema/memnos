@@ -299,6 +299,85 @@ memnos watch --timeout 300
 ```
 
 
+## Slack bridge
+
+### `memnos slack manifest`
+
+print the Slack app manifest to paste into Slack
+
+### `memnos slack setup`
+
+store tokens in the encrypted vault and write the bridge config
+
+| argument | description |
+|---|---|
+| `--app-token` | app-level token (xapp-...); `-` reads stdin, omit to be prompted |
+| `--bot-token` | bot token (xoxb-...); `-` reads stdin, omit to be prompted |
+| `--allow-user` | Slack user ID allowed to use the bridge (repeatable) |
+| `--namespace` | default namespace for questions and memories |
+| `--map` | channel mapping, e.g. C01234567=#api-contract (repeatable) |
+| `--url` | memnos server URL, when it is not the local one |
+
+```bash
+memnos slack setup --app-token xapp-... --bot-token xoxb-... --allow-user U01234567
+```
+
+### `memnos slack map`
+
+mirror a Slack channel with a memnos #channel
+
+| argument | description |
+|---|---|
+| `slack_channel_id` | Slack channel ID |
+| `memnos_channel` | #topic or namespace/#topic |
+
+```bash
+memnos slack map C01234567 'proj:payments-sync/#api-contract'
+```
+
+### `memnos slack unmap`
+
+stop mirroring a Slack channel
+
+| argument | description |
+|---|---|
+| `slack_channel_id` | Slack channel ID |
+
+### `memnos slack allow`
+
+allow a Slack user
+
+| argument | description |
+|---|---|
+| `slack_user_id` | Slack user ID |
+
+### `memnos slack disallow`
+
+remove a Slack user
+
+| argument | description |
+|---|---|
+| `slack_user_id` | Slack user ID |
+
+### `memnos slack status`
+
+show config, token presence, users and mappings
+
+| argument | description |
+|---|---|
+| `--probe` | also check the bot token against Slack |
+
+### `memnos slack start`
+
+run the bridge until Ctrl+C
+
+| argument | description |
+|---|---|
+| `--url` | memnos server URL |
+| `--token` | memnos token the bridge reads and writes with |
+| `--allow-admin-token` | use the admin token when no scoped one is configured (reads every namespace) |
+
+
 ## Identity & access
 
 ### `memnos principal create`
