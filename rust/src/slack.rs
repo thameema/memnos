@@ -803,6 +803,14 @@ pub async fn run_slack_bridge(mut bridge: Bridge) -> Result<(), String> {
     }
     poller.abort();
     worker.abort();
+    // Release the session so a restart with a different token can claim it.
+    let cfg = &socket_side.cfg;
+    let namespaces: std::collections::BTreeSet<String> =
+        cfg.channel_map.keys().filter_map(|id| cfg.mapping(id)).map(|(ns, _)| ns).collect();
+    for ns in namespaces {
+        let body = json!({"namespace": ns, "name": SESSION});
+        let _ = socket_side.memnos("/session/unregister", body).await;
+    }
     Ok(())
 }
 

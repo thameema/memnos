@@ -2355,6 +2355,7 @@ components:
         session_name: { type: string }
         channel: { type: string }
         peek: { type: boolean }
+        advance_to: { type: integer, description: "/channel/poll only; move this session's cursors up to this message id without delivering or claiming (used with peek)" }
         limit: { type: integer }
         timeout_seconds: { type: number, description: "/channel/wait only; clamped 1..120" }
     Session:
