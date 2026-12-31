@@ -158,6 +158,14 @@
         <span id="tour-step" class="muted" role="status"></span>
         <button type="button" id="tour-skip" class="ghost sm">Skip</button>
       </div>
+      <div id="tour-pills" class="tour-pills">
+        <button type="button" data-step="0">1. Why Memnos</button>
+        <button type="button" data-step="1">2. Your Tools</button>
+        <button type="button" data-step="2">3. Live Team</button>
+        <button type="button" data-step="3">4. Smart Memory</button>
+        <button type="button" data-step="4">5. Mobile</button>
+      </div>
+      <div class="tour-progress" aria-hidden="true"><i></i></div>
       <div class="tour-visual">
         <span id="tour-logo"><svg class="m-logo-svg lg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
             <rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandTour)"/>
@@ -168,15 +176,14 @@
               </linearGradient>
             </defs>
           </svg></span>
-        <span id="tour-pill" class="tour-pill" aria-hidden="true"></span>
+        <span id="tour-pill" class="tour-pill"></span>
       </div>
       <h3 id="tour-title"></h3>
       <p id="tour-text"></p>
-      <ul id="tour-points"></ul>
+      <div id="tour-stage" class="tour-stage"></div>
       <p id="tour-note" class="muted" hidden></p>
-      <button type="button" id="tour-jump" class="ghost sm"></button>
       <div class="tour-nav">
-        <div id="tour-dots" class="tour-dots" aria-hidden="true"></div>
+        <button type="button" id="tour-jump" class="ghost sm"></button>
         <button type="button" id="tour-back" class="ghost sm">Back</button>
         <button type="button" id="tour-next" class="btn-primary sm">Next</button>
       </div>

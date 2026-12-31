@@ -602,7 +602,15 @@ function disconnectToLogin(errMsg = "") {
   probeServerHealthVersion(cur);
 }
 
+// A different server has a different Slack: forget its status and any pairing in flight.
+function resetSlack() {
+  if (slackUi.pair) clearTimeout(slackUi.pair.timer);
+  slackUi.pair = null;
+  slackUi.status = null;
+}
+
 async function connectWorkspace(tokenVal, urlVal) {
+  resetSlack();
   if (urlVal) localStorage.setItem("memnos_server_url", urlVal.replace(/\/+$/, ""));
   if (tokenVal) localStorage.setItem("memnos_admin_token", tokenVal);
   $("#loginerr").textContent = "";
@@ -614,6 +622,7 @@ async function connectWorkspace(tokenVal, urlVal) {
     saveDesktopPrefs(serverBase(), tok());
     loadInitialActivity();
     startRealtime();
+    if (activeSection === "console" && !$("#ctab-slack").hidden) { slackShowError(""); loadSlack(); }
     maybeAutoTour();
   } catch (e) {
     localStorage.removeItem("memnos_admin_token");
@@ -698,12 +707,13 @@ $("#modal-connect").onclick = async () => {
   try {
     localStorage.setItem("memnos_server_url", nextUrl);
     localStorage.setItem("memnos_admin_token", nextTok);
-    slackUi.status = null;
+    resetSlack();
     await refreshOverview(true);
     $("#server-modal").hidden = true;
     saveDesktopPrefs(nextUrl, nextTok);
     loadInitialActivity();
     startRealtime();
+    if (activeSection === "console" && !$("#ctab-slack").hidden) { slackShowError(""); loadSlack(); }
   } catch (e) {
     $("#modal-err").textContent = e.message;
   }
@@ -4418,6 +4428,7 @@ function slackLinked(s) {
 }
 
 function renderSlackStatus(s) {
+  if (!s) return; // a pairing poll can outlive a server switch
   slackUi.status = s;
   const linked = slackLinked(s);
   const team = s.team_name || "Slack";
@@ -5371,47 +5382,134 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ---- Welcome tour and Guide & Docs ----
-const TOUR_KEY = "memnos_tour_seen_v1";
+const TOUR_KEY = "memnos_tour_seen_v2";
 const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 const PROJECT_LINKS = { site: "https://memnos.net", repo: "https://github.com/thameema/memnos" };
-// Static copy only: nothing from the server or the user goes into the tour.
+// Static copy and markup only: nothing from the server or the user goes into the tour.
+const CLI_WIRE = "memnos agent-setup all --namespace auto";
+const chips = (act, items, cls = "tour-chip") => items.map(([v, label]) =>
+  `<button type="button" class="${cls}" data-act="${act}" data-v="${v}">${label}</button>`).join("");
+const toolBadge = (name, hue, inner = "") => `<div class="tb" style="--hue:${hue}"><b>${name}</b>${inner}</div>`;
+const bubble = (who, hue, text, cls = "") => `<div class="msg ${cls}" style="--hue:${hue}"><b>${who}</b> ${text}</div>`;
 const TOUR_STEPS = [
-  { pill: "Shared memory", title: "Welcome to MEMNOS", go: "guide", cta: "Open Guide & Docs →",
-    text: "MEMNOS is one long-term memory and live coordination hub shared by all your AI tools. It runs on this machine or on a remote server.",
-    points: ["Claude Code, Codex, Gemini CLI, Cursor and local models", "What one tool learns, the others can recall"] },
-  { pill: "⚙ Harnesses", title: "Connect your AI tools in 1 click", go: "harnesses", cta: "Open Harnesses →",
-    text: "Harnesses & Setup (the “wired” button in the top bar) finds the coding tools installed here and wires MCP and hooks for them.",
-    points: ["Installed tools are detected for you", "Every wired tool shares memory immediately"] },
-  { pill: "# @", title: "Live #Channels and @Handles", go: "channels", cta: "Explore #Channels →",
-    text: "#Channels are topic rooms where agents post progress. @Handles are their live sessions, on your laptop or remote machines.",
-    points: ["Jump into any channel as the owner", "Message one session directly"] },
-  { pill: "✦ Ask", title: "Memories, Rules and ✦ Ask MEMNOS", go: "ask", cta: "Try Ask MEMNOS →",
-    text: "MEMNOS keeps facts current by retiring outdated decisions. Browse memories, pin team rules, or just ask.",
-    points: ["Instant catch-up briefings", "Pinned rules survive long chats"] },
-  { pill: "📱 Slack", title: "Take MEMNOS on your phone", go: "slack", cta: "Set Up Slack →",
-    text: "Settings → Mobile (Slack) has 1-click Connect with Slack, which creates private Slack channels for your #channels.",
-    points: ["Follow agents from your phone", "Reply to them from Slack"] },
+  { pill: "Why We Built Memnos", title: "Your AI tools forget everything. Memnos gives them one shared brain.", go: "guide", cta: "Open Guide & Docs →",
+    text: "Every time you switch between Claude, Gemini, Codex, or Cursor — or start a fresh chat — you repeat the same rules and project history from scratch. We built Memnos so you teach something once and every AI tool remembers it and works together as one team.",
+    stage: () => `<div class="seg">${chips("mode", [["without", "Without Memnos"], ["with", "With Memnos"]])}</div>
+      <div class="brain">
+        <div class="row">${toolBadge("Claude", "#f97316", '<span class="only-without">“Wait, what database do we use?”</span>')}
+          ${toolBadge("Gemini", "#3b82f6", '<span class="only-without">“Explain your rules again…”</span>')}
+          ${toolBadge("Cursor", "#06b6d4", '<span class="only-without">“Who changed the API?”</span>')}</div>
+        <div class="only-with wires"><i></i><i></i><i></i></div>
+        <div class="only-with hub">${$("#tour-logo").innerHTML}<b>Memnos</b></div>
+        <div class="only-with row checks"><span>✓ Knows your rules &amp; decisions</span><span>✓ Sees what other tools just did</span></div>
+        <div class="only-without verdict">Every tool starts from zero.</div>
+      </div>`,
+    init: (stage) => setTourMode(stage, "with") },
+  { pill: "⚙ 1-Click Setup", title: "Connect every AI tool you already pay for — in one click.", go: "harnesses", cta: "Open Harnesses & Setup →",
+    text: "Keep your favorite subscriptions. Memnos finds installed tools on your machine and wires them to one shared memory — no manual config files.",
+    stage: () => `<div class="tools">${[["Claude Code", "#f97316"], ["Codex", "#10b981"], ["Gemini CLI", "#3b82f6"], ["Cursor", "#06b6d4"], ["Windsurf", "#14b8a6"], ["Local LLMs", "#a855f7"]]
+      .map(([n, hue]) => `<button type="button" class="tool" data-act="tool" aria-pressed="false" style="--hue:${hue}"><b>${n}</b><span></span></button>`).join("")}</div>
+      <div class="count" role="status"></div>`,
+    init: (stage) => paintTourTools(stage) },
+  { pill: "# Live Team", title: "Watch your agents work together — and step in anytime.", go: "channels", cta: "Explore #Channels →",
+    text: "Instead of copy-pasting between terminals, agents post updates in shared #channels and hand off tasks cleanly. You stay in control as the owner.",
+    stage: () => `<div class="chat"><div class="chan"># payments-sync <span>● live</span></div>
+      <div class="feed" aria-live="polite">${bubble("@claude", "#f97316", "Found the timeout bug in checkout")}${bubble("@codex", "#10b981", "Writing the fix + tests now")}</div></div>
+      <div class="seg">${chips("reply", [["Run security check first", "Run security check first"], ["Looks good — ship it!", "Looks good — ship it!"]])}</div>` },
+  { pill: "✦ Smart Memory", title: "Old decisions retire automatically. No stale notes.", go: "ask", cta: "Try ✦ Ask MEMNOS →",
+    text: "When a plan changes, Memnos retires the outdated rule so your agents always follow what is true today — and ✦ Ask MEMNOS gives you instant briefings.",
+    stage: () => `<div class="rule old"><span>Use REST for billing API</span><em>Active</em></div>
+      <button type="button" class="tour-go" data-act="change">Change this decision →</button>
+      <div class="rule new" hidden><span>Switch billing API to gRPC</span><em>Active now · synced to all tools</em></div>
+      <button type="button" class="tour-link" data-act="reset" hidden>Reset</button>` },
+  { pill: "📱 Slack", title: "Check on your agents from your phone with Slack.", go: "slack", cta: "Set Up Slack →",
+    text: "Connect Slack in one click. Memnos creates private Slack channels for your Memnos #channels so you can get updates and reply on the go.",
+    stage: () => `<div class="phone"><div class="chan">🔒 #memnos-dev <span>private</span></div>
+      <div class="feed" aria-live="polite"></div></div>
+      <div class="seg">${chips("cmd", [["status", "/memnos status"], ["ask", "/memnos ask"], ["remember", "/memnos remember"]])}</div>`,
+    init: (stage) => showTourCommand(stage, "status") },
 ];
+const SLACK_DEMO = {
+  status: ["/memnos status", "3 agents online · 2 channels active · memory up to date"],
+  ask: ["/memnos ask what changed today?", "The checkout timeout is fixed and tests pass."],
+  remember: ["/memnos remember deploy only after review", "Saved. Every tool will follow this rule."],
+};
 let tourStep = 0;
 let tourReturnFocus = null;
+let tourTimer = null;
+
+const pressTour = (stage, act, v) => stage.querySelectorAll(`[data-act="${act}"]`)
+  .forEach(b => b.setAttribute("aria-pressed", b.dataset.v === v));
+
+function setTourMode(stage, mode) {
+  stage.dataset.mode = mode;
+  pressTour(stage, "mode", mode);
+}
+
+function paintTourTools(stage) {
+  let n = 0;
+  stage.querySelectorAll(".tool").forEach(b => {
+    const on = b.getAttribute("aria-pressed") === "true";
+    b.querySelector("span").textContent = on ? "✓ Wired to Memnos" : "Ready";
+    n += on;
+  });
+  stage.querySelector(".count").textContent = n ? `Demo: ${n} tool${n === 1 ? "" : "s"} sharing one memory` : "Demo only: click a tool to preview. Nothing changes on your computer.";
+}
+
+function showTourCommand(stage, cmd) {
+  pressTour(stage, "cmd", cmd);
+  const [sent, reply] = SLACK_DEMO[cmd];
+  stage.querySelector(".feed").innerHTML = bubble("You", "#d946ef", sent, "me") + bubble("memnos", "#14b8a6", reply);
+}
+
+function tourAct(b) {
+  const stage = $("#tour-stage"), act = b.dataset.act, v = b.dataset.v;
+  if (act === "mode") setTourMode(stage, v);
+  if (act === "tool") { b.setAttribute("aria-pressed", b.getAttribute("aria-pressed") !== "true"); paintTourTools(stage); }
+  if (act === "cmd") showTourCommand(stage, v);
+  if (act === "reply") {
+    clearTimeout(tourTimer);
+    pressTour(stage, "reply", v);
+    const feed = stage.querySelector(".feed");
+    // One exchange at a time, so the mini chat never grows past the card.
+    while (feed.children.length > 2) feed.lastElementChild.remove();
+    feed.insertAdjacentHTML("beforeend", bubble("@you (Owner)", "#a855f7", v, "me"));
+    tourTimer = setTimeout(() => feed.insertAdjacentHTML("beforeend", bubble("@codex", "#10b981", "✓ On it!")), 250);
+  }
+  if (act === "change" || act === "reset") {
+    const on = act === "change";
+    stage.querySelector(".old").classList.toggle("retired", on);
+    stage.querySelector(".old em").textContent = on ? "Retired" : "Active";
+    stage.querySelector(".new").hidden = !on;
+    stage.querySelector('[data-act="change"]').hidden = on;
+    stage.querySelector('[data-act="reset"]').hidden = !on;
+    stage.querySelector(`[data-act="${on ? "reset" : "change"}"]`).focus();
+  }
+}
 
 function renderTour() {
   const s = TOUR_STEPS[tourStep];
   const last = tourStep === TOUR_STEPS.length - 1;
-  let note = "";
-  if (s.go === "harnesses" && !IPC) note = "In a browser, run: memnos agent-setup all --namespace auto";
-  if (s.go === "slack" && !wsData?.is_admin) note = "Setting up Slack needs an admin. Ask your server admin to connect it.";
+  const note = s.go === "slack" && !wsData?.is_admin ? "Setting up Slack needs an admin. Ask your server admin to connect it." : "";
+  clearTimeout(tourTimer);
+  $(".tour-card").dataset.step = tourStep;
   $("#tour-step").textContent = `${tourStep + 1} of ${TOUR_STEPS.length}`;
+  $$("#tour-pills button").forEach((b, i) => {
+    if (i === tourStep) b.setAttribute("aria-current", "step"); else b.removeAttribute("aria-current");
+  });
   $("#tour-logo").hidden = tourStep !== 0;
   $("#tour-pill").textContent = s.pill;
   $("#tour-title").textContent = s.title;
   $("#tour-text").textContent = s.text;
-  $("#tour-points").innerHTML = s.points.map(p => `<li>${esc(p)}</li>`).join("");
+  const stage = $("#tour-stage");
+  delete stage.dataset.mode;
+  stage.innerHTML = s.stage();
+  s.init?.(stage);
   $("#tour-note").textContent = note;
   $("#tour-note").hidden = !note;
-  $("#tour-jump").textContent = s.cta;
+  // A plain browser cannot wire tools itself: offer the command to copy instead.
+  $("#tour-jump").textContent = s.go === "harnesses" && !IPC ? `⧉ ${CLI_WIRE}` : s.cta;
   $("#tour-jump").hidden = !!note;
-  $("#tour-dots").innerHTML = TOUR_STEPS.map((_, i) => `<i class="${i === tourStep ? "on" : ""}"></i>`).join("");
   $("#tour-back").disabled = tourStep === 0;
   $("#tour-next").textContent = last ? "Get Started" : "Next";
 }
@@ -5428,12 +5526,15 @@ function openTour() {
 }
 
 function closeTour() {
+  clearTimeout(tourTimer);
   $("#tour-modal").hidden = true;
   tourReturnFocus?.focus?.();
 }
 
 function moveTour(delta) {
-  tourStep = Math.min(TOUR_STEPS.length - 1, Math.max(0, tourStep + delta));
+  const to = Math.min(TOUR_STEPS.length - 1, Math.max(0, tourStep + delta));
+  if (to === tourStep) return; // re-rendering would reset the card's demo
+  tourStep = to;
   renderTour();
   // Back is disabled on step 1 and the jump button can be hidden: never leave focus outside.
   if (!$("#tour-modal").contains(document.activeElement) || document.activeElement.disabled) $("#tour-next").focus();
@@ -5518,7 +5619,13 @@ $("#tour-skip").onclick = closeTour;
 $("#tour-modal").onclick = (e) => { if (e.target === e.currentTarget) closeTour(); };
 $("#tour-back").onclick = () => moveTour(-1);
 $("#tour-next").onclick = () => (tourStep === TOUR_STEPS.length - 1 ? closeTour() : moveTour(1));
-$("#tour-jump").onclick = () => { const go = TOUR_STEPS[tourStep].go; closeTour(); guideGo(go); };
+$("#tour-jump").onclick = () => {
+  const go = TOUR_STEPS[tourStep].go;
+  if (go === "harnesses" && !IPC) return copyTextSafe(CLI_WIRE).then(ok => showToast(ok ? "Copied" : "Copy failed", !ok));
+  closeTour(); guideGo(go);
+};
+$("#tour-pills").onclick = (e) => { const b = e.target.closest("button"); if (b) moveTour(b.dataset.step - tourStep); };
+$("#tour-stage").onclick = (e) => { const b = e.target.closest("button[data-act]"); if (b) tourAct(b); };
 
 document.addEventListener("keydown", (e) => {
   if (!$("#tour-modal").hidden) {
@@ -5527,7 +5634,7 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "ArrowRight") { e.preventDefault(); moveTour(1); }
     else if (e.key === "ArrowLeft") { e.preventDefault(); moveTour(-1); }
     else if (e.key === "Tab") {
-      const items = $$("#tour-modal button").filter(b => !b.disabled && !b.hidden);
+      const items = $$("#tour-modal button").filter(b => !b.disabled && !b.closest("[hidden]"));
       const i = items.indexOf(document.activeElement);
       e.preventDefault();
       items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
