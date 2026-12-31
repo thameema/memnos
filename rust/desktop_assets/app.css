@@ -1911,7 +1911,14 @@ kbd { border: 1px solid var(--border-strong); border-radius: 5px; padding: 0 5px
 .tour-card[data-step="4"] .tour-progress i { width: 100%; }
 .tour-visual { margin-top: 14px; }
 .tour-visual .m-logo-svg { width: 30px; height: 30px; display: block; }
-.tour-pill { padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight: 750; color: #fff; background: linear-gradient(90deg, color-mix(in srgb, var(--a) 75%, #000), color-mix(in srgb, var(--b) 75%, #000)); }
+.tour-pill { padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight: 750; color: #fff; background: linear-gradient(90deg, var(--pa, color-mix(in srgb, var(--a) 75%, #000)), var(--pb, color-mix(in srgb, var(--b) 75%, #000))); }
+/* Green, amber and teal need darker ends for white labels to reach 4.5:1. */
+.tour-card[data-step="2"] { --pa: #047857; }
+.tour-card[data-step="3"] { --pa: #b45309; }
+.tour-card[data-step="4"] { --pb: #0f766e; }
+@supports not (color: color-mix(in srgb, red, blue)) {
+  .tour-card .tour-pill { background: #6d28d9; }
+}
 .tour-card h3 { margin: 10px 0 6px; font-size: 21px; line-height: 1.25; color: var(--fg); }
 .tour-card p { margin: 0; line-height: 1.5; font-size: 13.5px; color: var(--fg-soft); }
 .tour-card #tour-note { margin-top: 8px; }

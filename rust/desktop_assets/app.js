@@ -602,11 +602,15 @@ function disconnectToLogin(errMsg = "") {
   probeServerHealthVersion(cur);
 }
 
-async function connectWorkspace(tokenVal, urlVal) {
-  // A different server has a different Slack: forget its status and any pairing in flight.
+// A different server has a different Slack: forget its status and any pairing in flight.
+function resetSlack() {
   if (slackUi.pair) clearTimeout(slackUi.pair.timer);
   slackUi.pair = null;
   slackUi.status = null;
+}
+
+async function connectWorkspace(tokenVal, urlVal) {
+  resetSlack();
   if (urlVal) localStorage.setItem("memnos_server_url", urlVal.replace(/\/+$/, ""));
   if (tokenVal) localStorage.setItem("memnos_admin_token", tokenVal);
   $("#loginerr").textContent = "";
@@ -703,12 +707,13 @@ $("#modal-connect").onclick = async () => {
   try {
     localStorage.setItem("memnos_server_url", nextUrl);
     localStorage.setItem("memnos_admin_token", nextTok);
-    slackUi.status = null;
+    resetSlack();
     await refreshOverview(true);
     $("#server-modal").hidden = true;
     saveDesktopPrefs(nextUrl, nextTok);
     loadInitialActivity();
     startRealtime();
+    if (activeSection === "console" && !$("#ctab-slack").hidden) { slackShowError(""); loadSlack(); }
   } catch (e) {
     $("#modal-err").textContent = e.message;
   }
@@ -4423,6 +4428,7 @@ function slackLinked(s) {
 }
 
 function renderSlackStatus(s) {
+  if (!s) return; // a pairing poll can outlive a server switch
   slackUi.status = s;
   const linked = slackLinked(s);
   const team = s.team_name || "Slack";
