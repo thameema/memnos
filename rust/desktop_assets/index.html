@@ -1149,55 +1149,89 @@
           <div id="ctab-slack" class="ctab-pane" hidden>
             <div class="surface-card">
               <div class="row slack-head">
+                <svg class="m-logo-svg sm" viewBox="0 0 32 32" fill="none" role="img" aria-label="memnos">
+                  <rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandSlack)"/>
+                  <path d="M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+                  <defs>
+                    <linearGradient id="mBrandSlack" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+                      <stop stop-color="#7C5CFF"/><stop offset="0.52" stop-color="#B832E5"/><stop offset="1" stop-color="#EC4899"/>
+                    </linearGradient>
+                  </defs>
+                </svg>
+                <span aria-hidden="true" class="muted">↔</span>
+                <svg class="slack-mark" viewBox="0 0 24 24" role="img" aria-label="Slack" fill="none" stroke-width="3.4" stroke-linecap="round">
+                  <path d="M9 3.5V14" stroke="#36C5F0"/><path d="M10 9h10.5" stroke="#2EB67D"/>
+                  <path d="M15 10v10.5" stroke="#ECB22E"/><path d="M14 15H3.5" stroke="#E01E5A"/>
+                </svg>
                 <h3>Mobile (Slack)</h3>
+                <span class="slack-grow"></span>
                 <span id="slack-pill" class="pill warn" role="status">○ Not connected</span>
+              </div>
+              <p class="muted">Talk to your agents from your phone. The bridge runs inside your memnos server, so it stays online while your laptop sleeps.</p>
+              <div id="slack-error" class="errbox" role="alert" hidden></div>
+            </div>
+
+            <div class="surface-card">
+              <div id="slack-signin">
+                <button type="button" id="slack-connect" class="btn-primary slack-cta">Connect with Slack</button>
+                <p class="muted">Sign-in and messages pass through the memnos relay, which never stores messages. To connect directly instead, see Advanced below.</p>
+              </div>
+              <div id="slack-pairing" class="row" role="status" hidden>
+                <span class="spinner"></span> <span>Approve Memnos in your browser…</span>
+                <a id="slack-pair-link" href="#">Open the page again</a>
+                <button type="button" id="slack-cancel" class="ghost sm">Cancel</button>
+              </div>
+              <div id="slack-linked" class="row" hidden>
+                <strong id="slack-team"></strong>
+                <span id="slack-mode" class="pill ok"></span>
                 <span class="slack-grow"></span>
                 <button type="button" id="slack-start" class="sm">Start</button>
                 <button type="button" id="slack-stop" class="ghost sm">Stop</button>
                 <button type="button" id="slack-disconnect" class="danger sm">Disconnect</button>
               </div>
-              <p class="muted">Talk to your agents from your phone. The bridge runs inside this memnos server, so it stays online while your laptop sleeps.</p>
-              <div id="slack-error" class="errbox" role="alert" hidden></div>
             </div>
 
             <div class="surface-card">
-              <h3>1 · Create the Slack app</h3>
-              <p class="muted">Open Slack, pick your workspace and press Create, then Install to Workspace.<br>
-                Under Basic Information → App-Level Tokens, generate a token with the <code>connections:write</code> scope.</p>
+              <h3>Memnos #Channels on Slack</h3>
+              <p class="muted">Pick which Memnos <code>#channels</code> you want on your phone. Memnos creates them in Slack automatically, joins the bot, and invites you.</p>
               <div class="row">
-                <button type="button" id="slack-open" class="btn-primary">Open Slack (Pre-Filled App)</button>
-                <button type="button" id="slack-copy" class="ghost sm">Copy Pre-Filled Link</button>
+                <button type="button" id="slack-all" class="ghost sm">Select All</button>
+                <button type="button" id="slack-none" class="ghost sm">Clear</button>
               </div>
-              <details><summary class="muted">View YAML</summary><pre><code id="slack-yaml"></code></pre></details>
+              <ul id="slack-channels" class="slack-channels"></ul>
+              <button type="button" id="slack-sync" class="btn-primary">Sync Selected Channels to Slack</button>
             </div>
 
-            <form class="surface-card" id="slack-tokens">
-              <h3>2 · Connect tokens</h3>
-              <label class="slack-field">Bot Token (xoxb-…) <span id="slack-has-bot" class="pill ok" hidden>Saved in encrypted vault ✓</span>
-                <input type="password" id="slack-bot-token" autocomplete="off" placeholder="xoxb-…"></label>
-              <label class="slack-field">App-Level Token (xapp-…) <span id="slack-has-app" class="pill ok" hidden>Saved in encrypted vault ✓</span>
-                <input type="password" id="slack-app-token" autocomplete="off" placeholder="xapp-…"></label>
-              <p class="muted">Leave a field blank to keep the saved token.</p>
-              <button type="submit" id="slack-verify">Verify &amp; Load Workspace</button>
-            </form>
-
             <div class="surface-card">
-              <h3>3 · Who can use it, and what to mirror</h3>
+              <h3>Who Can Message Memnos &amp; DM Memory Scope</h3>
               <fieldset class="slack-users"><legend>Allowed Slack users</legend><div id="slack-users"></div></fieldset>
               <label class="slack-field">Other member IDs (comma separated, only if someone is not listed)
                 <input id="slack-manual" placeholder="U0123456789"></label>
-              <label class="slack-field">Default memnos namespace <select id="slack-ns"></select></label>
-              <h4>Channel mirrors</h4>
-              <div class="row">
-                <select id="slack-map-from" aria-label="Slack channel"></select>
-                <span aria-hidden="true">↔</span>
-                <select id="slack-map-to" aria-label="memnos channel"></select>
-                <button type="button" id="slack-map-add" class="sm">+ Mirror</button>
-              </div>
-              <p class="muted">Invite the bot to each mirrored Slack channel (<code>/invite @memnos</code>).</p>
-              <ul id="slack-maps" class="slack-maps"></ul>
-              <button type="button" id="slack-save" class="btn-primary">Save &amp; Start Bridge</button>
+              <label class="slack-field">Default namespace for DMs &amp; /memnos <select id="slack-ns"></select></label>
+              <button type="button" id="slack-save" class="btn-primary">Save Access Settings</button>
             </div>
+
+            <details class="surface-card" id="slack-advanced">
+              <summary>Advanced: Self-Hosted Private App (No Relay)</summary>
+              <ol class="slack-steps">
+                <li>Click <strong>Open Slack (Pre-Filled App)</strong>, pick your workspace, then click <strong>Create</strong>.
+                  <div class="row">
+                    <button type="button" id="slack-open" class="sm">Open Slack (Pre-Filled App)</button>
+                    <button type="button" id="slack-copy" class="ghost sm">Copy Pre-Filled Link</button>
+                  </div></li>
+                <li>Scroll to <strong>App-Level Tokens</strong>, click <strong>Generate Token and Scopes</strong>, name it <code>memnos</code>, add the scope <code>connections:write</code>, click <strong>Generate</strong> and paste the <code>xapp-…</code> token below.</li>
+                <li>Click <strong>OAuth &amp; Permissions</strong> in Slack's left sidebar, then <strong>Install to Workspace</strong> and <strong>Allow</strong>. Copy the <strong>Bot User OAuth Token</strong> (<code>xoxb-…</code>) and paste it below.</li>
+              </ol>
+              <form id="slack-tokens">
+                <label class="slack-field">App-Level Token (xapp-…) <span id="slack-has-app" class="pill ok" hidden>Saved in encrypted vault ✓</span>
+                  <input type="password" id="slack-app-token" autocomplete="off" placeholder="xapp-…"></label>
+                <label class="slack-field">Bot Token (xoxb-…) <span id="slack-has-bot" class="pill ok" hidden>Saved in encrypted vault ✓</span>
+                  <input type="password" id="slack-bot-token" autocomplete="off" placeholder="xoxb-…"></label>
+                <p class="muted">Leave a field blank to keep the saved token.</p>
+                <button type="submit" id="slack-verify">Verify &amp; Save</button>
+              </form>
+              <details><summary class="muted">View app manifest (YAML)</summary><pre><code id="slack-yaml"></code></pre></details>
+            </details>
           </div>
 
           <!-- Admin: Provider -->

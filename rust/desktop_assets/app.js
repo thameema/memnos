@@ -4386,10 +4386,11 @@ async function loadSettings() {
 // ---- Settings → Mobile (Slack) ----
 // `edits`: what the user changed and has not saved, so a late workspace load keeps it.
 // `picks`: explicit ticks/unticks. `shown`: the IDs last written to the manual field.
-const slackNoEdits = () => ({ picks: new Map(), shown: [], ns: false });
-let slackUi = { status: null, workspace: null, map: {}, edits: slackNoEdits() };
+const slackNoEdits = () => ({ picks: new Map(), shown: [], ns: false, channels: new Map() });
+let slackUi = { status: null, workspace: null, edits: slackNoEdits(), names: new Map(), pair: null };
 
 const slackManualIds = () => $("#slack-manual").value.split(",").map(v => v.trim().toUpperCase()).filter(Boolean);
+const slackKey = (c) => `${c.namespace} ${c.channel}`; // neither part may contain spaces
 
 function slackShowError(msg) {
   const box = $("#slack-error");
@@ -4397,28 +4398,65 @@ function slackShowError(msg) {
   box.hidden = !msg;
 }
 
+function slackLinked(s) {
+  return s.mode === "relay" ? s.has_relay_token && s.has_bot_token : s.has_app_token && s.has_bot_token;
+}
+
 function renderSlackStatus(s) {
   slackUi.status = s;
+  const linked = slackLinked(s);
+  const team = s.team_name || "Slack";
   const pill = $("#slack-pill");
-  const who = `${s.team_name || "Slack"}${s.bot_name ? " as @" + s.bot_name : ""}`;
-  pill.textContent = s.connected ? `● Connected to ${who}` : s.running ? "◌ Connecting…" : "○ Not connected";
+  pill.textContent = s.connected ? `● Connected to ${team}` : s.running ? "◌ Connecting…" : "○ Not connected";
   pill.className = "pill " + (s.connected ? "ok" : "warn");
-  $("#slack-start").hidden = s.running;
+  $("#slack-signin").hidden = linked || !!slackUi.pair;
+  $("#slack-pairing").hidden = !slackUi.pair;
+  $("#slack-linked").hidden = !(linked || s.has_bot_token || s.has_app_token) || !!slackUi.pair;
+  $("#slack-team").textContent = s.team_name || "Slack workspace";
+  $("#slack-mode").textContent = s.mode === "relay" ? "1-Click Cloud Relay" : "Self-Hosted Socket Mode";
+  $("#slack-start").hidden = s.running || !linked;
   $("#slack-stop").hidden = !s.running;
-  $("#slack-disconnect").hidden = !(s.has_app_token || s.has_bot_token);
-  $("#slack-has-bot").hidden = !s.has_bot_token;
+  $("#slack-has-bot").hidden = !(s.has_bot_token && s.mode !== "relay");
   $("#slack-has-app").hidden = !s.has_app_token;
   $("#slack-yaml").textContent = s.manifest_yaml;
+  $("#slack-sync").disabled = !s.has_bot_token;
   // A refresh must not wipe the error of the action the user just took.
   if (s.last_error) slackShowError(s.last_error);
   else if (s.connected) slackShowError("");
+}
+
+function slackChannelRows() {
+  const s = slackUi.status;
+  const usable = (c) => String(c.channel).startsWith("#") && c.namespace && !c.namespace.includes("*")
+    && !c.namespace.toLowerCase().startsWith("secret:");
+  const rows = new Map();
+  for (const c of [...(wsData?.channels || []).filter(usable), ...s.synced_channels]) rows.set(slackKey(c), c);
+  // A new server has no channels yet; #general always works.
+  if (!rows.size) {
+    const c = { namespace: s.default_namespace, channel: "#general" };
+    rows.set(slackKey(c), c);
+  }
+  return [...rows.values()].sort((a, b) => a.channel.localeCompare(b.channel) || a.namespace.localeCompare(b.namespace));
+}
+
+function renderSlackChannels() {
+  const synced = new Map(slackUi.status.synced_channels.map(c => [slackKey(c), c.slack_channel_id]));
+  const inSlack = new Map((slackUi.workspace?.channels || []).map(c => [c.id, c.name]));
+  $("#slack-channels").innerHTML = slackChannelRows().map(c => {
+    const key = slackKey(c), id = synced.get(key);
+    const on = slackUi.edits.channels.get(key) ?? !!id;
+    const name = id && (inSlack.get(id) || slackUi.names.get(id) || id);
+    return `<li><label><input type="checkbox" data-ns="${esc(c.namespace)}" data-channel="${esc(c.channel)}" ${on ? "checked" : ""}>
+      <strong>${esc(c.channel)}</strong> <span class="slack-ns-pill">${esc(c.namespace)}</span>
+      ${name ? `<span class="pill ok">→ #${esc(name)}</span>` : ""}</label></li>`;
+  }).join("");
 }
 
 function slackNamespaces() {
   return (wsData?.namespaces || []).map(n => n.name).filter(n => !n.includes("*"));
 }
 
-// Step 3: saved values, overridden by the user's unsaved edits.
+// Saved values, overridden by the user's unsaved edits.
 function renderSlackForm() {
   const s = slackUi.status, w = slackUi.workspace;
   const users = w?.users || [];
@@ -4432,7 +4470,7 @@ function renderSlackForm() {
   picks.forEach((on, id) => on ? allowed.add(id) : allowed.delete(id));
   $("#slack-users").innerHTML = users.map(u =>
     `<label class="chk"><input type="checkbox" value="${esc(u.id)}" ${allowed.has(u.id) ? "checked" : ""}> ${esc(u.real_name)} <span class="muted">@${esc(u.name)}</span></label>`
-  ).join("") || `<span class="muted">Verify your tokens to list workspace members.</span>`;
+  ).join("") || `<span class="muted">Connect Slack to list workspace members.</span>`;
   const unlisted = [...allowed].filter(id => !users.some(u => u.id === id));
   slackUi.edits.shown = unlisted;
   // Rewritten only when the IDs change, so typing is left as typed.
@@ -4441,44 +4479,27 @@ function renderSlackForm() {
   const chosen = ns ? $("#slack-ns").value : s.default_namespace;
   const names = [...new Set([chosen, ...slackNamespaces()])];
   $("#slack-ns").innerHTML = names.map(n => `<option ${n === chosen ? "selected" : ""}>${esc(n)}</option>`).join("");
-  const from = $("#slack-map-from").value, to = $("#slack-map-to").value;
-  $("#slack-map-from").innerHTML = (w?.channels || []).map(c =>
-    `<option value="${esc(c.id)}">${c.is_private ? "🔒 " : "#"}${esc(c.name)}</option>`).join("") || `<option value="">No Slack channels loaded</option>`;
-  const targets = (wsData?.channels || [])
-    .filter(c => String(c.channel).startsWith("#") && c.namespace && !c.namespace.includes("*"))
-    .map(c => `${c.namespace}/${c.channel}`);
-  // A new server has no channels yet; #general always works.
-  targets.push(`${s.default_namespace}/#general`);
-  $("#slack-map-to").innerHTML = [...new Set(targets)].sort().map(t =>
-    `<option value="${esc(t)}">${esc(t.replace("/#", " · #"))}</option>`).join("");
-  for (const [sel, value] of [["#slack-map-from", from], ["#slack-map-to", to]]) {
-    if ([...$(sel).options].some(o => o.value === value)) $(sel).value = value;
-  }
-  renderSlackMaps();
+  renderSlackChannels();
   if (w?.warnings?.length) slackShowError("Some names could not be loaded: " + w.warnings.join("; "));
 }
 
-function renderSlackMaps() {
-  const channels = slackUi.workspace?.channels || [];
-  $("#slack-maps").innerHTML = Object.entries(slackUi.map).map(([id, target]) => {
-    const c = channels.find(x => x.id === id);
-    return `<li><code>${esc(c ? "#" + c.name : id)}</code> ↔ <code>${esc(target)}</code>
-      <button type="button" class="ghost sm" data-slack-unmap="${esc(id)}" aria-label="Remove mirror">✕</button></li>`;
-  }).join("");
+async function loadSlackWorkspace() {
+  if (!slackUi.status.has_bot_token) return;
+  slackUi.workspace = await wapi("GET", "slack/discover", null, 60000);
+  renderSlackForm();
 }
 
 async function loadSlack() {
   try {
     renderSlackStatus(await wapi("GET", "slack/status"));
-    slackUi.map = { ...slackUi.status.channel_map };
+    const s = slackUi.status;
     slackUi.workspace = null;
     slackUi.edits = slackNoEdits();
     $("#slack-manual").value = "";
+    $("#slack-advanced").open = s.mode === "socket_mode" && (s.has_app_token || s.has_bot_token);
     renderSlackForm();
-    if (slackUi.status.has_bot_token) {
-      slackUi.workspace = await wapi("GET", "slack/discover", null, 60000);
-      renderSlackForm();
-    }
+    if (slackUi.pair) pollSlackPair(slackUi.pair);
+    await loadSlackWorkspace();
   } catch (e) { slackShowError(e.message); }
 }
 
@@ -4514,11 +4535,66 @@ async function slackRun(btn, fn) {
   btn.disabled = false;
 }
 
-$("#slack-open").addEventListener("click", (ev) => slackRun(ev.currentTarget, async () => {
-  const url = slackUi.status.manifest_url;
+async function openSlackUrl(url) {
   if (IPC) await desktopIpc("open_external_url", { url });
   else window.open(url, "_blank", "noopener");
+}
+
+function endSlackPair() {
+  if (slackUi.pair) clearTimeout(slackUi.pair.timer);
+  slackUi.pair = null;
+  renderSlackStatus(slackUi.status);
+}
+
+// One poll at a time; stops when the tab is left (loadSlack resumes it).
+function pollSlackPair(pair) {
+  clearTimeout(pair.timer);
+  pair.timer = setTimeout(async () => {
+    if (slackUi.pair !== pair || !$("#ctab-slack").offsetParent) return;
+    if (Date.now() > pair.until) {
+      endSlackPair();
+      return slackShowError("The sign-in link expired. Press Connect with Slack again.");
+    }
+    let res;
+    try { res = await wapi("GET", "slack/oauth/poll", null, 60000); }
+    catch (e) { res = { status: "pending" }; slackShowError(e.message); }
+    if (slackUi.pair !== pair) return;
+    if (res.status === "pending") return pollSlackPair(pair);
+    endSlackPair();
+    if (res.status === "error") return slackShowError(res.error);
+    if (res.status !== "connected") return loadSlack();
+    slackUi.edits = slackNoEdits();
+    $("#slack-manual").value = "";
+    slackUi.workspace = res.workspace;
+    renderSlackStatus(res.slack);
+    renderSlackForm();
+    watchSlackStatus();
+    showToast(`Connected to ${res.slack.team_name || "Slack"}`);
+  }, 1500);
+}
+
+$("#slack-connect").addEventListener("click", (ev) => slackRun(ev.currentTarget, async () => {
+  // Opened during the click, or the browser blocks it as a popup.
+  const popup = IPC ? null : window.open("", "_blank");
+  if (popup) popup.opener = null;
+  let res;
+  try { res = await wapi("POST", "slack/oauth/start", {}, 30000); }
+  catch (e) { popup?.close(); throw e; }
+  slackUi.pair = { url: res.authorize_url, until: Date.now() + 300000, timer: null };
+  renderSlackStatus(slackUi.status);
+  pollSlackPair(slackUi.pair);
+  if (popup) popup.location = res.authorize_url;
+  else await openSlackUrl(res.authorize_url);
 }));
+$("#slack-pair-link").addEventListener("click", (ev) => {
+  ev.preventDefault();
+  if (slackUi.pair) openSlackUrl(slackUi.pair.url).catch(e => slackShowError(e.message));
+});
+$("#slack-cancel").addEventListener("click", (ev) => slackRun(ev.currentTarget, async () => {
+  endSlackPair();
+  await wapi("POST", "slack/oauth/cancel", {});
+}));
+$("#slack-open").addEventListener("click", (ev) => slackRun(ev.currentTarget, () => openSlackUrl(slackUi.status.manifest_url)));
 $("#slack-copy").addEventListener("click", async () => {
   const ok = await copyTextSafe(slackUi.status?.manifest_url || "");
   showToast(ok ? "Link copied" : "Could not copy the link", !ok);
@@ -4538,18 +4614,28 @@ $("#slack-tokens").addEventListener("submit", (ev) => {
 });
 $("#slack-users").addEventListener("change", (ev) => slackUi.edits.picks.set(ev.target.value, ev.target.checked));
 $("#slack-ns").addEventListener("change", () => { slackUi.edits.ns = true; });
-$("#slack-map-add").addEventListener("click", () => {
-  const from = $("#slack-map-from").value, to = $("#slack-map-to").value;
-  if (!from || !to) return;
-  slackUi.map[from] = to;
-  renderSlackMaps();
+$("#slack-channels").addEventListener("change", (ev) => {
+  const { ns, channel } = ev.target.dataset;
+  slackUi.edits.channels.set(slackKey({ namespace: ns, channel }), ev.target.checked);
 });
-$("#slack-maps").addEventListener("click", (ev) => {
-  const id = ev.target.closest("[data-slack-unmap]")?.dataset.slackUnmap;
-  if (!id) return;
-  delete slackUi.map[id];
-  renderSlackMaps();
-});
+for (const [button, on] of [["#slack-all", true], ["#slack-none", false]]) {
+  $(button).addEventListener("click", () => {
+    slackChannelRows().forEach(c => slackUi.edits.channels.set(slackKey(c), on));
+    renderSlackChannels();
+  });
+}
+$("#slack-sync").addEventListener("click", (ev) => slackRun(ev.currentTarget, async () => {
+  const channels = $$("#slack-channels input:checked").map(i => ({ namespace: i.dataset.ns, channel: i.dataset.channel }));
+  const res = await wapi("POST", "slack/sync-channels", { channels }, 180000);
+  res.synced.forEach(c => slackUi.names.set(c.slack_channel_id, c.slack_channel_name));
+  slackUi.edits.channels = new Map();
+  renderSlackStatus(res.status);
+  renderSlackChannels();
+  watchSlackStatus();
+  const created = res.synced.filter(c => c.created).length;
+  showToast(`Synced ${res.synced.length} channel(s), ${created} created`);
+  if (res.warnings.length) slackShowError(res.warnings.join("; "));
+}));
 $("#slack-save").addEventListener("click", (ev) => slackRun(ev.currentTarget, async () => {
   const checked = $$("#slack-users input:checked").map(i => i.value);
   const manual = slackManualIds();
@@ -4557,21 +4643,26 @@ $("#slack-save").addEventListener("click", (ev) => slackRun(ev.currentTarget, as
     ...slackTokens(),
     allowed_user_ids: [...new Set([...checked, ...manual])],
     default_namespace: $("#slack-ns").value,
-    channel_map: slackUi.map,
     enabled: true,
   });
-  slackUi.edits = slackNoEdits();
+  slackUi.edits.picks = new Map();
+  slackUi.edits.ns = false;
   $("#slack-bot-token").value = "";
   $("#slack-app-token").value = "";
-  showToast("Slack bridge starting");
+  showToast("Access settings saved");
 }));
 $("#slack-start").addEventListener("click", (ev) => slackRun(ev.currentTarget, () => slackPost("start")));
 $("#slack-stop").addEventListener("click", (ev) => slackRun(ev.currentTarget, () => slackPost("stop")));
 $("#slack-disconnect").addEventListener("click", async (ev) => {
   const btn = ev.currentTarget;
-  const { ok } = await askConfirm({ title: "Disconnect Slack", message: "Stops the bridge and deletes both Slack tokens from the vault.", confirmLabel: "Disconnect" });
+  const { ok } = await askConfirm({ title: "Disconnect Slack", message: "Stops the bridge and deletes the saved Slack tokens from the vault. Slack channels are kept.", confirmLabel: "Disconnect" });
   if (!ok) return;
-  slackRun(btn, () => slackPost("disconnect"));
+  slackRun(btn, async () => {
+    await slackPost("disconnect");
+    slackUi.workspace = null;
+    slackUi.edits = slackNoEdits();
+    renderSlackForm();
+  });
 });
 
 let cliLoaded = false;
