@@ -12,8 +12,8 @@
 
 <p align="center">
   <strong>Download MEMNOS Desktop App</strong><br />
-  <a href="https://github.com/thameema/memnos/releases/download/v0.3.2/MEMNOS-0.3.2-darwin-arm64.dmg"><img src="https://img.shields.io/badge/Download_for_macOS-.dmg_(Apple_Silicon)-7c5cff?style=for-the-badge&logo=apple&logoColor=white" alt="Download MEMNOS for macOS (.dmg)" /></a>
-  <a href="https://github.com/thameema/memnos/releases/download/v0.3.2/memnos-0.3.2-linux-amd64.deb"><img src="https://img.shields.io/badge/Download_for_Linux-.deb_(amd64)-14141a?style=for-the-badge&logo=linux&logoColor=white" alt="Download MEMNOS for Linux (.deb)" /></a>
+  <a href="https://github.com/thameema/memnos/releases/download/v0.3.3/MEMNOS-0.3.3-darwin-arm64.dmg"><img src="https://img.shields.io/badge/Download_for_macOS-.dmg_(Apple_Silicon)-7c5cff?style=for-the-badge&logo=apple&logoColor=white" alt="Download MEMNOS for macOS (.dmg)" /></a>
+  <a href="https://github.com/thameema/memnos/releases/download/v0.3.3/memnos-0.3.3-linux-amd64.deb"><img src="https://img.shields.io/badge/Download_for_Linux-.deb_(amd64)-14141a?style=for-the-badge&logo=linux&logoColor=white" alt="Download MEMNOS for Linux (.deb)" /></a>
   <a href="https://github.com/thameema/memnos/releases/latest/download/memnos-windows-amd64.zip"><img src="https://img.shields.io/badge/Download_for_Windows-.zip_(amd64)-0078d4?style=for-the-badge&logo=windows&logoColor=white" alt="Download MEMNOS for Windows (.zip)" /></a>
   <br />
   <sub>Or install via Homebrew: <code>brew install thameema/tap/memnos</code> · Auto-wires Claude Code, Codex, Gemini CLI &amp; Cursor in 1 click · 1-click Slack mobile sync · <a href="https://github.com/thameema/memnos/releases/latest">All Releases</a></sub>
@@ -453,7 +453,7 @@ namespace, and provenance links trace facts back to the turns they came from.
 
 ## Status & limitations
 
-memnos is **`v0.3.2`** and actively evolving. Honest scope, so you don't find out the hard way:
+memnos is **`v0.3.3`** and actively evolving. Honest scope, so you don't find out the hard way:
 
 - **Single-org in OSS.** Namespaces and ACLs within one deployment — multi-tenant workspaces and managed hosting are coming in [Memnos Cloud](https://memnos.net/pricing.html#cloud-access).
 - **Local-first.** Binds `127.0.0.1` by default; use Tailscale, WireGuard, or a TLS reverse proxy for remote access.
