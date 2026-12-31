@@ -31,3 +31,18 @@ To bind your remote server to a private LAN/Tailscale address so MEMNOS Desktop 
 ```bash
 MEMNOS_BIND=100.64.0.2 memnos start
 ```
+
+---
+
+## Mobile (Slack)
+
+Admins connect Slack from **Settings → Mobile (Slack)**, with no commands or config files:
+
+1. **Open Slack (Pre-Filled App)**, create the app, install it, and generate an App-Level Token with `connections:write`.
+2. Paste the Bot Token and App-Level Token, then **Verify & Load Workspace**. Tokens go to the encrypted secret vault.
+3. Pick the allowed users, the default namespace and any channel mirrors, then **Save & Start Bridge**.
+
+The bridge runs inside the memnos server (local or remote) and resumes when the server restarts. It reads memory with its own token, limited to the default namespace and the mirrored namespaces.
+
+- Only one bridge runs per database. Stop an existing `memnos slack start` service before using this tab.
+- A Slack app created from an older manifest needs `users:read`, `channels:read` and `groups:read` added (then reinstall) to show names.

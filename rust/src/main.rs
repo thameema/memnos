@@ -6767,14 +6767,24 @@ async fn run_slack(verb: SlackVerb, cfg: &Config) -> Result<(), String> {
             let bot_token = slack::resolve_slack_token(&memnos_url, &memnos_token, cfg, slack::BOT_TOKEN_SECRET, "SLACK_BOT_TOKEN")
                 .await
                 .ok_or("no Slack bot token: run `memnos slack setup --bot-token xoxb-...`")?;
-            slack::run_slack_bridge(slack::Bridge {
+            // A server on this database may already be running the bridge itself.
+            let _lock = match build_pool(&dsn(cfg), 1) {
+                Ok(pool) => match slack::try_bridge_lock(&pool).await {
+                    Ok(None) => return Err("a Slack bridge is already running (in `memnos serve` or another `slack start`)".to_string()),
+                    Ok(lock) => lock,
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+            let bridge = slack::Bridge {
                 cfg: sc,
                 memnos_url,
                 memnos_token,
                 app_token,
                 bot_token,
-            })
-            .await?;
+                state: Default::default(),
+            };
+            slack::run_slack_bridge(bridge, slack::shutdown_signal()).await?;
         }
     }
     Ok(())

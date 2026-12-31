@@ -1856,3 +1856,14 @@ input.masked-secret {
 .update-banner[hidden] { display: none; }
 .harness-note { padding: 8px 10px; border: 1px solid var(--warn); border-radius: 8px; background: var(--warn-bg); font-size: 13px; }
 .harness-note[hidden] { display: none; }
+
+/* Settings → Mobile (Slack) */
+.slack-head h3 { margin: 0; }
+.slack-grow { flex: 1; }
+.slack-field { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-bottom: 10px; font-size: 12.5px; font-weight: 600; }
+.slack-field input, .slack-field select { align-self: stretch; flex: none; }
+.slack-users { border: 1px solid var(--border); border-radius: 9px; margin: 0 0 10px; max-height: 220px; overflow: auto; }
+.slack-users > div { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.slack-maps { list-style: none; padding: 0; }
+.slack-maps li { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+#ctab-slack pre { white-space: pre-wrap; }

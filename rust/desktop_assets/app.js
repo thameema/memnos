@@ -3846,6 +3846,7 @@ function switchConsoleTab(ctab) {
   if (ctab === "secrets") loadSecrets();
   if (ctab === "dashboard") loadDashboard();
   if (ctab === "settings") loadSettings();
+  if (ctab === "slack") loadSlack();
 }
 $$("#console-tabs button").forEach(b => {
   b.onclick = () => switchConsoleTab(b.dataset.ctab);
@@ -4381,6 +4382,172 @@ async function loadSettings() {
       extract model <code>${esc(p.extract_model)}</code> · OpenAI key ${p.key_present ? '<span class="pill ok">present</span>' : '<span class="pill no">missing</span>'}`;
   } catch (e) { box.innerHTML = `<span class="errbox">${esc(e.message)}</span>`; }
 }
+
+// ---- Settings → Mobile (Slack) ----
+let slackUi = { status: null, workspace: null, map: {} };
+
+function slackShowError(msg) {
+  const box = $("#slack-error");
+  box.textContent = msg || "";
+  box.hidden = !msg;
+}
+
+function renderSlackStatus(s) {
+  slackUi.status = s;
+  const pill = $("#slack-pill");
+  const who = `${s.team_name || "Slack"}${s.bot_name ? " as @" + s.bot_name : ""}`;
+  pill.textContent = s.connected ? `● Connected to ${who}` : s.running ? "◌ Connecting…" : "○ Not connected";
+  pill.className = "pill " + (s.connected ? "ok" : "warn");
+  $("#slack-start").hidden = s.running;
+  $("#slack-stop").hidden = !s.running;
+  $("#slack-disconnect").hidden = !(s.has_app_token || s.has_bot_token);
+  $("#slack-has-bot").hidden = !s.has_bot_token;
+  $("#slack-has-app").hidden = !s.has_app_token;
+  $("#slack-yaml").textContent = s.manifest_yaml;
+  // A refresh must not wipe the error of the action the user just took.
+  if (s.last_error) slackShowError(s.last_error);
+  else if (s.connected) slackShowError("");
+}
+
+function slackNamespaces() {
+  return (wsData?.namespaces || []).map(n => n.name).filter(n => !n.includes("*"));
+}
+
+// Everything the user can edit in step 3; only refilled from saved state on tab open.
+function renderSlackForm() {
+  const s = slackUi.status, w = slackUi.workspace;
+  const users = w?.users || [];
+  const allowed = new Set(s.allowed_user_ids);
+  if (!allowed.size) users.filter(u => u.is_owner).forEach(u => allowed.add(u.id));
+  $("#slack-users").innerHTML = users.map(u =>
+    `<label class="chk"><input type="checkbox" value="${esc(u.id)}" ${allowed.has(u.id) ? "checked" : ""}> ${esc(u.real_name)} <span class="muted">@${esc(u.name)}</span></label>`
+  ).join("") || `<span class="muted">Verify your tokens to list workspace members.</span>`;
+  $("#slack-manual").value = [...allowed].filter(id => !users.some(u => u.id === id)).join(", ");
+
+  const names = [...new Set([s.default_namespace, ...slackNamespaces()])];
+  $("#slack-ns").innerHTML = names.map(n => `<option ${n === s.default_namespace ? "selected" : ""}>${esc(n)}</option>`).join("");
+  $("#slack-map-from").innerHTML = (w?.channels || []).map(c =>
+    `<option value="${esc(c.id)}">${c.is_private ? "🔒 " : "#"}${esc(c.name)}</option>`).join("") || `<option value="">No Slack channels loaded</option>`;
+  const targets = (wsData?.channels || [])
+    .filter(c => String(c.channel).startsWith("#") && c.namespace && !c.namespace.includes("*"))
+    .map(c => `${c.namespace}/${c.channel}`);
+  // A new server has no channels yet; #general always works.
+  targets.push(`${s.default_namespace}/#general`);
+  $("#slack-map-to").innerHTML = [...new Set(targets)].sort().map(t =>
+    `<option value="${esc(t)}">${esc(t.replace("/#", " · #"))}</option>`).join("");
+  renderSlackMaps();
+  if (w?.warnings?.length) slackShowError("Some names could not be loaded: " + w.warnings.join("; "));
+}
+
+function renderSlackMaps() {
+  const channels = slackUi.workspace?.channels || [];
+  $("#slack-maps").innerHTML = Object.entries(slackUi.map).map(([id, target]) => {
+    const c = channels.find(x => x.id === id);
+    return `<li><code>${esc(c ? "#" + c.name : id)}</code> ↔ <code>${esc(target)}</code>
+      <button type="button" class="ghost sm" data-slack-unmap="${esc(id)}" aria-label="Remove mirror">✕</button></li>`;
+  }).join("");
+}
+
+async function loadSlack() {
+  try {
+    renderSlackStatus(await wapi("GET", "slack/status"));
+    slackUi.map = { ...slackUi.status.channel_map };
+    slackUi.workspace = null;
+    renderSlackForm();
+    if (slackUi.status.has_bot_token) {
+      slackUi.workspace = await wapi("GET", "slack/discover", null, 60000);
+      renderSlackForm();
+    }
+  } catch (e) { slackShowError(e.message); }
+}
+
+async function refreshSlackStatus() {
+  if ($("#ctab-slack").hidden) return;
+  try { renderSlackStatus(await wapi("GET", "slack/status")); } catch (e) { slackShowError(e.message); }
+}
+
+// The socket connects a moment after the server answers.
+function watchSlackStatus() {
+  [2000, 5000, 10000].forEach(ms => setTimeout(refreshSlackStatus, ms));
+}
+
+async function slackPost(path, body) {
+  const res = await wapi("POST", "slack/" + path, body, 60000);
+  renderSlackStatus(res);
+  watchSlackStatus();
+  return res;
+}
+
+function slackTokens() {
+  const out = {};
+  const bot = $("#slack-bot-token").value.trim(), app = $("#slack-app-token").value.trim();
+  if (bot) out.bot_token = bot;
+  if (app) out.app_token = app;
+  return out;
+}
+
+async function slackRun(btn, fn) {
+  btn.disabled = true;
+  slackShowError("");
+  try { await fn(); } catch (e) { slackShowError(e.message); }
+  btn.disabled = false;
+}
+
+$("#slack-open").addEventListener("click", (ev) => slackRun(ev.currentTarget, async () => {
+  const url = slackUi.status.manifest_url;
+  if (IPC) await desktopIpc("open_external_url", { url });
+  else window.open(url, "_blank", "noopener");
+}));
+$("#slack-copy").addEventListener("click", async () => {
+  const ok = await copyTextSafe(slackUi.status?.manifest_url || "");
+  showToast(ok ? "Link copied" : "Could not copy the link", !ok);
+});
+$("#slack-tokens").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  slackRun($("#slack-verify"), async () => {
+    const res = await slackPost("configure", slackTokens());
+    if (res.discover_error) throw new Error(res.discover_error);
+    if (!res.workspace) throw new Error("Add the Bot Token first.");
+    $("#slack-bot-token").value = "";
+    $("#slack-app-token").value = "";
+    slackUi.workspace = res.workspace;
+    renderSlackForm();
+    showToast(`Loaded ${res.workspace.team_name}`);
+  });
+});
+$("#slack-map-add").addEventListener("click", () => {
+  const from = $("#slack-map-from").value, to = $("#slack-map-to").value;
+  if (!from || !to) return;
+  slackUi.map[from] = to;
+  renderSlackMaps();
+});
+$("#slack-maps").addEventListener("click", (ev) => {
+  const id = ev.target.closest("[data-slack-unmap]")?.dataset.slackUnmap;
+  if (!id) return;
+  delete slackUi.map[id];
+  renderSlackMaps();
+});
+$("#slack-save").addEventListener("click", (ev) => slackRun(ev.currentTarget, async () => {
+  const checked = $$("#slack-users input:checked").map(i => i.value);
+  const manual = $("#slack-manual").value.split(",").map(v => v.trim().toUpperCase()).filter(Boolean);
+  await slackPost("configure", {
+    ...slackTokens(),
+    allowed_user_ids: [...new Set([...checked, ...manual])],
+    default_namespace: $("#slack-ns").value,
+    channel_map: slackUi.map,
+    enabled: true,
+  });
+  $("#slack-bot-token").value = "";
+  $("#slack-app-token").value = "";
+  showToast("Slack bridge starting");
+}));
+$("#slack-start").addEventListener("click", (ev) => slackRun(ev.currentTarget, () => slackPost("start")));
+$("#slack-stop").addEventListener("click", (ev) => slackRun(ev.currentTarget, () => slackPost("stop")));
+$("#slack-disconnect").addEventListener("click", async (ev) => {
+  const btn = ev.currentTarget;
+  if (!await askConfirm({ title: "Disconnect Slack", message: "Stops the bridge and deletes both Slack tokens from the vault.", confirmLabel: "Disconnect" })) return;
+  slackRun(btn, () => slackPost("disconnect"));
+});
 
 let cliLoaded = false;
 async function loadCliRef() {

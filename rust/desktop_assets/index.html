@@ -959,6 +959,7 @@
             <button data-ctab="usage">Cost &amp; Budgets</button>
             <button data-ctab="secrets">Secret Vault</button>
             <button data-ctab="dashboard">Audit &amp; Health</button>
+            <button data-ctab="slack">Mobile (Slack)</button>
             <button data-ctab="settings">LLM Provider</button>
             <button data-ctab="cli">CLI Reference</button>
           </div>
@@ -1141,6 +1142,61 @@
                 <span id="audit-info" class="muted"></span>
                 <button id="audit-next" class="ghost sm">older &#8250;</button>
               </div>
+            </div>
+          </div>
+
+          <!-- Admin: Mobile (Slack) -->
+          <div id="ctab-slack" class="ctab-pane" hidden>
+            <div class="surface-card">
+              <div class="row slack-head">
+                <h3>Mobile (Slack)</h3>
+                <span id="slack-pill" class="pill warn" role="status">○ Not connected</span>
+                <span class="slack-grow"></span>
+                <button type="button" id="slack-start" class="sm">Start</button>
+                <button type="button" id="slack-stop" class="ghost sm">Stop</button>
+                <button type="button" id="slack-disconnect" class="danger sm">Disconnect</button>
+              </div>
+              <p class="muted">Talk to your agents from your phone. The bridge runs inside this memnos server, so it stays online while your laptop sleeps.</p>
+              <div id="slack-error" class="errbox" role="alert" hidden></div>
+            </div>
+
+            <div class="surface-card">
+              <h3>1 · Create the Slack app</h3>
+              <p class="muted">Open Slack, pick your workspace and press Create, then Install to Workspace.<br>
+                Under Basic Information → App-Level Tokens, generate a token with the <code>connections:write</code> scope.</p>
+              <div class="row">
+                <button type="button" id="slack-open" class="btn-primary">Open Slack (Pre-Filled App)</button>
+                <button type="button" id="slack-copy" class="ghost sm">Copy Pre-Filled Link</button>
+              </div>
+              <details><summary class="muted">View YAML</summary><pre><code id="slack-yaml"></code></pre></details>
+            </div>
+
+            <form class="surface-card" id="slack-tokens">
+              <h3>2 · Connect tokens</h3>
+              <label class="slack-field">Bot Token (xoxb-…) <span id="slack-has-bot" class="pill ok" hidden>Saved in encrypted vault ✓</span>
+                <input type="password" id="slack-bot-token" autocomplete="off" placeholder="xoxb-…"></label>
+              <label class="slack-field">App-Level Token (xapp-…) <span id="slack-has-app" class="pill ok" hidden>Saved in encrypted vault ✓</span>
+                <input type="password" id="slack-app-token" autocomplete="off" placeholder="xapp-…"></label>
+              <p class="muted">Leave a field blank to keep the saved token.</p>
+              <button type="submit" id="slack-verify">Verify &amp; Load Workspace</button>
+            </form>
+
+            <div class="surface-card">
+              <h3>3 · Who can use it, and what to mirror</h3>
+              <fieldset class="slack-users"><legend>Allowed Slack users</legend><div id="slack-users"></div></fieldset>
+              <label class="slack-field">Other member IDs (comma separated, only if someone is not listed)
+                <input id="slack-manual" placeholder="U0123456789"></label>
+              <label class="slack-field">Default memnos namespace <select id="slack-ns"></select></label>
+              <h4>Channel mirrors</h4>
+              <div class="row">
+                <select id="slack-map-from" aria-label="Slack channel"></select>
+                <span aria-hidden="true">↔</span>
+                <select id="slack-map-to" aria-label="memnos channel"></select>
+                <button type="button" id="slack-map-add" class="sm">+ Mirror</button>
+              </div>
+              <p class="muted">Invite the bot to each mirrored Slack channel (<code>/invite @memnos</code>).</p>
+              <ul id="slack-maps" class="slack-maps"></ul>
+              <button type="button" id="slack-save" class="btn-primary">Save &amp; Start Bridge</button>
             </div>
           </div>
 
