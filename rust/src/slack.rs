@@ -57,6 +57,9 @@ pub struct SlackBridgeConfig {
     pub relay_url: Option<String>,
     pub team_id: Option<String>,
     pub team_name: Option<String>,
+    /// Private channels memnos created: team ID -> `namespace/#channel` -> Slack channel ID.
+    /// Outlives unsync and disconnect, so they are reused instead of duplicated.
+    pub managed_channels: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for SlackBridgeConfig {
@@ -71,11 +74,23 @@ impl Default for SlackBridgeConfig {
             relay_url: None,
             team_id: None,
             team_name: None,
+            managed_channels: BTreeMap::new(),
         }
     }
 }
 
 impl SlackBridgeConfig {
+    /// What the next connection, maybe to another workspace, must not inherit.
+    fn forget_workspace(&mut self) {
+        self.enabled = false;
+        self.mode = SlackTransportMode::SocketMode;
+        self.relay_url = None;
+        self.team_id = None;
+        self.team_name = None;
+        self.allowed_user_ids.clear();
+        self.channel_map.clear();
+    }
+
     pub fn path() -> PathBuf {
         crate::config::config_dir().join("slack.json")
     }
@@ -707,8 +722,10 @@ struct SyncOutcome {
 const NEEDS_SCOPES: &str = "your Slack app is missing permissions to manage channels. Press Disconnect, then \
     Connect with Slack again (self-hosted app: update its manifest and reinstall it)";
 
-/// Make Slack match `desired`. A target keeps the channels it is already mapped to; anything
-/// else gets a new private channel, never an existing one, whose members did not ask for this.
+/// Make Slack match `desired`. A target keeps the channels it is already mapped to, or else
+/// gets back the private one memnos created for it in this workspace; otherwise a new private
+/// channel, never some other existing one, whose members did not ask for this.
+/// `managed` collects changes to that record (`None` drops an entry), filled even on failure.
 /// `listed` is the workspace's non-archived channels; when `complete` is false an unlisted
 /// mapped channel is assumed to still exist.
 async fn sync_with_slack(
@@ -718,6 +735,8 @@ async fn sync_with_slack(
     desired: &[(String, String)],
     listed: &[Value],
     complete: bool,
+    team: &str,
+    managed: &mut BTreeMap<String, Option<String>>,
 ) -> Result<SyncOutcome, String> {
     let mut out = SyncOutcome::default();
     let find = |id: &str| listed.iter().find(|c| c["id"] == id && c["is_archived"] != true);
@@ -733,6 +752,17 @@ async fn sync_with_slack(
         let mut created = false;
         let mut ids: Vec<String> =
             previous.iter().filter(|id| !complete || find(id).is_some()).cloned().collect();
+        let target = format!("{ns}/{ch}");
+        if ids.is_empty() {
+            if let Some(own) = cfg.managed_channels.get(team).and_then(|m| m.get(&target)) {
+                // Still there and still private; an incomplete listing proves nothing.
+                if find(own).map_or(!complete, |c| c["is_private"] == true) {
+                    ids.push(own.clone());
+                } else {
+                    managed.insert(target.clone(), None);
+                }
+            }
+        }
         if ids.is_empty() {
             let base = name.strip_prefix("memnos-").unwrap_or(&name).to_string();
             let short = slug(ns.rsplit(':').next().unwrap_or(ns));
@@ -745,6 +775,7 @@ async fn sync_with_slack(
                 match slack_patient(api, "conversations.create", bot, body).await {
                     Ok(v) => {
                         ids.extend(v["channel"]["id"].as_str().map(str::to_string));
+                        managed.extend(ids.first().map(|id| (target.clone(), Some(id.clone()))));
                         name = candidate;
                         created = true;
                         break;
@@ -761,7 +792,6 @@ async fn sync_with_slack(
                 out.warnings.push(format!("{ch}: not synced: {problem}"));
             }
         }
-        let target = format!("{ns}/{ch}");
         if ids.is_empty() {
             out.channel_map.extend(previous.iter().map(|id| (id.clone(), target.clone())));
             continue;
@@ -806,6 +836,16 @@ async fn sync_with_slack(
     Ok(out)
 }
 
+fn record_managed(cfg: &mut SlackBridgeConfig, team: &str, changes: BTreeMap<String, Option<String>>) {
+    for (target, id) in changes {
+        let own = cfg.managed_channels.entry(team.to_string()).or_default();
+        match id {
+            Some(id) => own.insert(target, id),
+            None => own.remove(&target),
+        };
+    }
+}
+
 /// Slack is called outside the admin lock, like `configure`.
 async fn sync_channels(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiError> {
     let desired = parse_sync_targets(body).map_err(|e| (400, e))?;
@@ -832,13 +872,27 @@ async fn sync_channels(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiEr
         }
     }
     let cfg = load()?;
-    let out = sync_with_slack(SLACK_API, &bot, &cfg, &desired, &listed, complete).await.map_err(|e| (502, e))?;
+    let team = match &cfg.team_id {
+        Some(team) => team.clone(),
+        None => {
+            let auth = slack_call("auth.test", &bot, json!({})).await.map_err(|e| (502, red(e)))?;
+            auth["team_id"].as_str().ok_or((502, "Slack named no workspace".to_string()))?.to_string()
+        }
+    };
+    let mut managed = BTreeMap::new();
+    let result =
+        sync_with_slack(SLACK_API, &bot, &cfg, &desired, &listed, complete, &team, &mut managed).await;
+    let out;
     {
         let _admin = ctx.handle.admin.lock().await;
+        let mut cfg = load()?;
+        // Saved first: a channel Slack already created must be remembered even if the sync failed.
+        record_managed(&mut cfg, &team, managed);
+        cfg.save_to(&path).map_err(internal)?;
+        out = result.map_err(|e| (502, e))?;
         if ctx.handle.cancels.load(Ordering::SeqCst) != cancels {
             return Err((409, "cancelled: Slack was stopped or disconnected meanwhile".into()));
         }
-        let mut cfg = load()?;
         let mut channel_map = out.channel_map;
         if body["keep_unlisted"] == true {
             for (id, target) in &cfg.channel_map {
@@ -1508,13 +1562,7 @@ pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Valu
             let mut cfg = set_enabled(false)?;
             ctx.handle.stop().await;
             let relay = relay_credential(ctx.pool, &cfg).await?;
-            // The next connection may be another workspace: nothing carries over.
-            cfg.allowed_user_ids.clear();
-            cfg.channel_map.clear();
-            cfg.mode = SlackTransportMode::SocketMode;
-            cfg.relay_url = None;
-            cfg.team_id = None;
-            cfg.team_name = None;
+            cfg.forget_workspace();
             cfg.save_to(&SlackBridgeConfig::path()).map_err(internal)?;
             update(&ctx.handle.state, |s| *s = SlackBridgeRuntimeState::default());
             if let Some(t) = vault_get(ctx.pool, BRIDGE_TOKEN_SECRET).await.ok().flatten() {
@@ -2601,7 +2649,8 @@ mod tests {
             json!({"id": "C0DEV", "name": "dev"}),
         ];
         let desired = pairs(&[("proj:a", "#kept"), ("proj:a", "#dev"), ("proj:a", "#new"), ("proj:a", "#full")]);
-        let out = sync_with_slack(&api, "xoxb-FAKE", &c, &desired, &listed, true).await.unwrap();
+        let mut managed = BTreeMap::new();
+        let out = sync_with_slack(&api, "xoxb-FAKE", &c, &desired, &listed, true, "T1", &mut managed).await.unwrap();
         assert_eq!(
             out.channel_map,
             BTreeMap::from([
@@ -2619,8 +2668,62 @@ mod tests {
         assert_eq!(of("conversations.join"), [json!({"channel": "C0KEEP"})]);
         assert_eq!(of("conversations.invite").len(), 4);
         assert!(!sent.iter().any(|(_, b)| b["channel"] == "C0DEV"));
-        let err = sync_with_slack(&api, "xoxb-FAKE", &c, &pairs(&[("proj:a", "#locked")]), &[], true).await;
+        let locked = pairs(&[("proj:a", "#locked")]);
+        let err = sync_with_slack(&api, "xoxb-FAKE", &c, &locked, &[], true, "T1", &mut managed).await;
         assert!(err.unwrap_err().contains("Connect with Slack"));
+    }
+
+    #[tokio::test]
+    async fn memnos_channels_are_reused_after_unsync_and_reconnect() {
+        use axum::routing::post;
+        let creates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = creates.clone();
+        let app = axum::Router::new()
+            .route("/conversations.create", post(move || async move {
+                let id = format!("C{}", n.fetch_add(1, Ordering::SeqCst));
+                axum::Json(json!({"ok": true, "channel": {"id": id}}))
+            }))
+            .route("/conversations.invite", post(|| async { axum::Json(json!({"ok": true})) }));
+        let api = serve(app).await;
+        let desired = pairs(&[("proj:a", "#memnos-dev")]);
+        async fn sync(api: &str, c: &mut SlackBridgeConfig, team: &str, listed: &[Value], desired: &[(String, String)]) -> Value {
+            let mut managed = BTreeMap::new();
+            let out = sync_with_slack(api, "xoxb-FAKE", c, desired, listed, true, team, &mut managed).await.unwrap();
+            record_managed(c, team, managed);
+            c.channel_map = out.channel_map;
+            out.synced.into_iter().next().unwrap_or(Value::Null)
+        }
+        let mut c = cfg(&["U01234567"]);
+        c.channel_map.clear();
+        assert_eq!(sync(&api, &mut c, "T1", &[], &desired).await["slack_channel_id"], "C0");
+        let listed = [json!({"id": "C0", "name": "memnos-dev", "is_private": true})];
+
+        // Unticked, then ticked again.
+        sync(&api, &mut c, "T1", &listed, &[]).await;
+        assert!(c.channel_map.is_empty());
+        let again = sync(&api, &mut c, "T1", &listed, &desired).await;
+        assert_eq!((again["slack_channel_id"].as_str(), again["created"].as_bool()), (Some("C0"), Some(false)));
+        assert_eq!(again["invited"], 1);
+
+        // Disconnected, then the same workspace again; the record survives a reload.
+        c.forget_workspace();
+        assert!(c.channel_map.is_empty() && c.allowed_user_ids.is_empty() && !c.enabled);
+        c = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(sync(&api, &mut c, "T1", &listed, &desired).await["slack_channel_id"], "C0");
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+
+        // Another workspace never gets it.
+        c.forget_workspace();
+        assert_eq!(sync(&api, &mut c, "T2", &listed, &desired).await["slack_channel_id"], "C1");
+
+        // Archived (unlisted) or made public: replaced by a fresh private one.
+        c.channel_map.clear();
+        assert_eq!(sync(&api, &mut c, "T1", &[], &desired).await["slack_channel_id"], "C2");
+        c.channel_map.clear();
+        let public = [json!({"id": "C2", "name": "memnos-dev", "is_private": false})];
+        assert_eq!(sync(&api, &mut c, "T1", &public, &desired).await["slack_channel_id"], "C3");
+        assert_eq!(c.managed_channels["T1"]["proj:a/#memnos-dev"], "C3");
+        assert_eq!(c.managed_channels["T2"]["proj:a/#memnos-dev"], "C1");
     }
 
     #[tokio::test]

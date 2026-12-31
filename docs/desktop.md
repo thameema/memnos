@@ -45,7 +45,7 @@ Admins with write access connect Slack from **Settings → Mobile (Slack)**, wit
 3. Under **Memnos #Channels on Slack**, tick channels and press **Sync Selected Channels to Slack**. Memnos creates **private** Slack channels and invites only the allowed users. It never takes over an existing Slack channel: if the name is taken, the new one is prefixed `memnos-`. `#general` and `#random` become `memnos-general` and `memnos-random`. Unticking a channel stops mirroring; nothing is deleted in Slack.
 4. Optionally adjust who may message memnos and the default namespace, then **Save Access Settings**.
 
-Events are forwarded to your server by the relay at `relay.memnos.net`, which never stores messages ([source and self-hosting](https://github.com/thameema/memnos/tree/master/relay/slack-worker)). **Disconnect** forgets the allowed users and channel links.
+Events are forwarded to your server by the relay at `relay.memnos.net`, which never stores messages ([source and self-hosting](https://github.com/thameema/memnos/tree/master/relay/slack-worker)). **Disconnect** forgets the allowed users and channel links. memnos remembers which private channels it created in each workspace, so syncing again reuses them.
 
 To use your own relay, set `MEMNOS_SLACK_RELAY_URL` for both the memnos server and the desktop app. It must be `https`; plain `http` is accepted only on `127.0.0.1`, `localhost` or `[::1]`.
 
