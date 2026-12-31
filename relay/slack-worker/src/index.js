@@ -88,7 +88,8 @@ export default {
       case "POST /disconnect": {
         const team = request.headers.get("x-slack-team-id") || "";
         if (!TEAM_ID.test(team)) return json({ error: "unauthorized" }, 401);
-        return stubFor(env.WORKSPACE_RELAY, team).fetch(request.url, { method: request.method, headers: request.headers });
+        // The original request, so a WebSocket upgrade reaches the object intact.
+        return stubFor(env.WORKSPACE_RELAY, team).fetch(request);
       }
       case "POST /slack/events":
       case "POST /slack/commands": {

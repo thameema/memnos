@@ -36,7 +36,7 @@ function namespace(Class, env) {
         const state = fakeState();
         objects.set(n, { state, object: new Class(state, env) });
       }
-      return { fetch: (url, init) => objects.get(n).object.fetch(new Request(url, init)) };
+      return { fetch: (input, init) => objects.get(n).object.fetch(new Request(input, init)) };
     },
   };
 }

@@ -718,16 +718,18 @@ async fn sync_with_slack(
                 }
             }
         }
+        // An app without the newer scopes must still be able to keep, or drop, what it already mirrors.
+        let abort = |e: &str| fatal(e) && previous.is_none();
         let target = format!("{ns}/{ch}");
         let Some(id) = found else {
             out.warnings.push(format!("{ch}: not synced, could not create a Slack channel for it"));
-            if let Some(old) = previous {
+            if let Some(old) = previous.clone() {
                 out.channel_map.insert(old, target);
             }
             continue;
         };
         if let Err(e) = slack_patient(api, "conversations.join", bot, json!({ "channel": id })).await {
-            if fatal(&e) {
+            if abort(&e) {
                 return Err(NEEDS_SCOPES.to_string());
             }
             // Private channels cannot be joined; the bot is already in the ones it can see.
@@ -743,7 +745,7 @@ async fn sync_with_slack(
             let body = json!({ "channel": id, "users": user });
             match slack_patient(api, "conversations.invite", bot, body).await {
                 Ok(_) => invited += 1,
-                Err(e) if fatal(&e) => return Err(NEEDS_SCOPES.to_string()),
+                Err(e) if abort(&e) => return Err(NEEDS_SCOPES.to_string()),
                 Err(e) if ["already_in_channel", "cant_invite_self", "user_not_found"].iter().any(|ok| e.ends_with(ok)) => {}
                 Err(e) => out.warnings.push(format!("{ch}: could not invite {user}: {}", red(e))),
             }
@@ -1277,6 +1279,7 @@ pub fn apply_configure(
     // Pasting your own app's tokens means leaving the relay.
     if !tokens.is_empty() {
         cfg.mode = SlackTransportMode::SocketMode;
+        cfg.relay_url = None;
         cfg.team_id = None;
         cfg.team_name = None;
     }
@@ -1457,6 +1460,7 @@ pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Valu
             ctx.handle.stop().await;
             release_relay(ctx.pool, &cfg).await?;
             cfg.mode = SlackTransportMode::SocketMode;
+            cfg.relay_url = None;
             cfg.team_id = None;
             cfg.team_name = None;
             cfg.save_to(&SlackBridgeConfig::path()).map_err(internal)?;

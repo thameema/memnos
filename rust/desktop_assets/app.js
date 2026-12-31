@@ -4546,15 +4546,17 @@ function endSlackPair() {
   renderSlackStatus(slackUi.status);
 }
 
-// One poll at a time; stops when the tab is left (loadSlack resumes it).
+// One poll at a time; idle while the tab is hidden.
 function pollSlackPair(pair) {
   clearTimeout(pair.timer);
   pair.timer = setTimeout(async () => {
-    if (slackUi.pair !== pair || !$("#ctab-slack").offsetParent) return;
+    if (slackUi.pair !== pair) return;
     if (Date.now() > pair.until) {
       endSlackPair();
       return slackShowError("The sign-in link expired. Press Connect with Slack again.");
     }
+    // Hidden: wait without calling the server.
+    if (!$("#ctab-slack").offsetParent) return pollSlackPair(pair);
     let res;
     try { res = await wapi("GET", "slack/oauth/poll", null, 60000); }
     catch (e) { res = { status: "pending" }; slackShowError(e.message); }

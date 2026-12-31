@@ -44,7 +44,7 @@ Admins with write access connect Slack from **Settings → Mobile (Slack)**, wit
 2. Under **Memnos #Channels on Slack**, tick channels and press **Sync Selected Channels to Slack**. Memnos creates the Slack channels (or reuses ones with the same name), joins the bot and invites the allowed users. `#general` and `#random` become `memnos-general` and `memnos-random`. Unticking a channel stops mirroring; nothing is deleted in Slack.
 3. Optionally adjust who may message memnos and the default namespace, then **Save Access Settings**.
 
-Events are forwarded to your server by the relay at `relay.memnos.net`, which never stores messages ([source and self-hosting](../relay/slack-worker/README.md)). Set `MEMNOS_SLACK_RELAY_URL` to use your own. Approve in Slack only right after you pressed the button yourself.
+Events are forwarded to your server by the relay at `relay.memnos.net`, which never stores messages ([source and self-hosting](https://github.com/thameema/memnos/tree/master/relay/slack-worker)). Set `MEMNOS_SLACK_RELAY_URL` to use your own. Approve in Slack only right after you pressed the button yourself.
 
 A reused Slack channel may already have other members: they can read what is mirrored there.
 
