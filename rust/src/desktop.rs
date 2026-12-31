@@ -469,11 +469,14 @@ pub fn desktop_ipc(action: &str, payload: &Value) -> Value {
 /// (`..`, `%2e%2e`) cannot climb out of the repository.
 fn project_url(url: &str) -> bool {
     let under = |base: &str| url.strip_prefix(base).is_some_and(|r| r.is_empty() || r.starts_with('/'));
-    under("https://memnos.net")
-        || (under("https://github.com/thameema/memnos")
-            && url::Url::parse(url).is_ok_and(|u| {
-                u.path() == "/thameema/memnos" || u.path().starts_with("/thameema/memnos/")
-            }))
+    let lower = url.to_ascii_lowercase();
+    // Encoded dots and separators could be decoded further down the line.
+    !["%2e", "%2f", "%5c"].iter().any(|e| lower.contains(e))
+        && (under("https://memnos.net")
+            || (under("https://github.com/thameema/memnos")
+                && url::Url::parse(url).is_ok_and(|u| {
+                    u.path() == "/thameema/memnos" || u.path().starts_with("/thameema/memnos/")
+                })))
 }
 
 /// Only Slack's own site, the Slack relay's sign-in page and the project's pages, and only URL
@@ -1560,6 +1563,8 @@ mod tests {
             "https://github.com/thameema/memnos/../../other/repo",
             "https://github.com/thameema/memnos/%2e%2e/%2E%2E/other/repo",
             "https://github.com.evil.com/thameema/memnos",
+            "https://github.com/thameema/memnos/..%2f..%2fother/repo",
+            "https://github.com/thameema/memnos/..%5C..%5Cother/repo",
         ] {
             assert!(!allowed_external_url(bad, None), "{bad}");
         }

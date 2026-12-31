@@ -592,6 +592,7 @@ function disconnectToLogin(errMsg = "") {
   $("#app").hidden = true;
   $("#server-modal").hidden = true;
   $("#tour-modal").hidden = true;
+  slackUi.status = null;
   $("#login").hidden = false;
   const cur = serverBase();
   $("#server-url").value = cur;
@@ -697,6 +698,7 @@ $("#modal-connect").onclick = async () => {
   try {
     localStorage.setItem("memnos_server_url", nextUrl);
     localStorage.setItem("memnos_admin_token", nextTok);
+    slackUi.status = null;
     await refreshOverview(true);
     $("#server-modal").hidden = true;
     saveDesktopPrefs(nextUrl, nextTok);
@@ -722,7 +724,11 @@ if (IPC) {
     if (!targets.length) { $("#harness-err").textContent = "Select at least one harness."; return; }
     runHarnessAction("harnesses_wire", { targets, url: serverBase(), token: tok() });
   };
-  desktopIpc("harnesses_scan").then(renderHarnesses).catch((e) => console.warn("harness scan failed", e));
+  desktopIpc("harnesses_scan").then(renderHarnesses).catch((e) => {
+    console.warn("harness scan failed", e);
+    lastHarnessScan = false;
+    renderGuideChecklist();
+  });
 }
 
 function showUpdateBanner(u) {
@@ -5357,6 +5363,7 @@ document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     if ($("#app") && !$("#app").hidden) {
       e.preventDefault();
+      if ($(".modal-backdrop:not([hidden])")) return;
       switchSection("ask");
       setTimeout(() => $("#ask-input")?.focus(), 40);
     }
@@ -5365,6 +5372,7 @@ document.addEventListener("keydown", (e) => {
 
 // ---- Welcome tour and Guide & Docs ----
 const TOUR_KEY = "memnos_tour_seen_v1";
+const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 const PROJECT_LINKS = { site: "https://memnos.net", repo: "https://github.com/thameema/memnos" };
 // Static copy only: nothing from the server or the user goes into the tour.
 const TOUR_STEPS = [
@@ -5462,12 +5470,13 @@ function guideChecklistItems() {
       detail: `${where} server ${serverBase()}${serverVerState.version ? " · " + fmtVerTag(serverVerState.version) : ""}` },
     { done: wired > 0, title: "AI tools wired", go: IPC ? "harnesses" : "", cta: "Harnesses",
       detail: !IPC ? "Run: memnos agent-setup all --namespace auto"
-        : lastHarnessScan ? `${wired} of ${found.length} installed tools wired` : "Checking installed tools…" },
+        : lastHarnessScan ? `${wired} of ${found.length} installed tools wired`
+        : lastHarnessScan === false ? "Open Harnesses & Setup" : "Checking installed tools…" },
     { done: (v.total_facts || 0) + (v.total_turns || 0) > 0, title: "First memories stored", go: "memories", cta: "Memories",
       detail: `${(v.total_facts || 0).toLocaleString()} facts in the current scope`, go2: "ask", cta2: "✦ Ask" },
     { done: channels + online > 0, title: "Active #Channels or @Handles", go: "channels", cta: "#Channels",
       detail: `${channels} active channels · ${online} handles online` },
-    { done: !!slack?.connected, title: "Mobile (Slack) bridge", go: wsData?.is_admin ? "slack" : "", cta: "Set up",
+    { done: slack ? !!slack.connected : null, title: "Mobile (Slack) bridge", go: wsData?.is_admin ? "slack" : "", cta: "Set up",
       detail: !wsData?.is_admin ? "Ask your server admin to connect Slack."
         : slack ? (slack.connected ? `Connected to ${slack.team_name || "Slack"}` : "Not connected") : "Open Settings to check or connect." },
   ];
@@ -5477,7 +5486,7 @@ function renderGuideChecklist() {
   if (activeSection !== "guide") return;
   const btn = (go, cta) => go ? `<button type="button" class="ghost sm" data-go="${esc(go)}">${esc(cta)}</button>` : "";
   const html = guideChecklistItems().map(i =>
-    `<li><span class="pill ${i.done ? "ok" : "warn"}">${i.done ? "✓ Done" : "To do"}</span>` +
+    `<li><span class="pill ${i.done === null ? "" : i.done ? "ok" : "warn"}">${i.done === null ? "Optional" : i.done ? "✓ Done" : "To do"}</span>` +
     `<span class="guide-step"><b>${esc(i.title)}</b><br><span class="muted">${esc(i.detail)}</span></span>` +
     btn(i.go, i.cta) + btn(i.go2, i.cta2) + `</li>`).join("");
   setHtmlBySig($("#guide-checklist"), html, html);
@@ -5506,6 +5515,7 @@ $("#sec-guide").addEventListener("click", (e) => {
   if (b.dataset.ext) openExternalUrl(PROJECT_LINKS[b.dataset.ext]).catch(err => showToast(err.message, true));
 });
 $("#tour-skip").onclick = closeTour;
+$("#tour-modal").onclick = (e) => { if (e.target === e.currentTarget) closeTour(); };
 $("#tour-back").onclick = () => moveTour(-1);
 $("#tour-next").onclick = () => (tourStep === TOUR_STEPS.length - 1 ? closeTour() : moveTour(1));
 $("#tour-jump").onclick = () => { const go = TOUR_STEPS[tourStep].go; closeTour(); guideGo(go); };
@@ -5513,6 +5523,7 @@ $("#tour-jump").onclick = () => { const go = TOUR_STEPS[tourStep].go; closeTour(
 document.addEventListener("keydown", (e) => {
   if (!$("#tour-modal").hidden) {
     if (e.key === "Escape") { e.preventDefault(); closeTour(); }
+    else if (e.target.closest?.(EDITABLE)) return;
     else if (e.key === "ArrowRight") { e.preventDefault(); moveTour(1); }
     else if (e.key === "ArrowLeft") { e.preventDefault(); moveTour(-1); }
     else if (e.key === "Tab") {
@@ -5524,7 +5535,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key !== "?" || e.metaKey || e.ctrlKey || e.altKey || $("#app").hidden) return;
-  if (e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+  if (e.target.closest?.(EDITABLE)) return;
   if ($(".modal-backdrop:not([hidden])")) return;
   e.preventDefault();
   switchSection("guide");
