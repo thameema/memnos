@@ -459,9 +459,38 @@ pub fn desktop_ipc(action: &str, payload: &Value) -> Value {
         "save_desktop_prefs" => save_desktop_prefs(payload),
         "check_update" => Ok(check_update()),
         "run_update" => run_update(),
+        "open_external_url" => open_external_url(payload),
         _ => Err("unknown desktop action".to_string()),
     };
     out.unwrap_or_else(|e| json!({ "error": e }))
+}
+
+/// Only Slack's own site, and only URL characters: the value comes from the web view.
+fn allowed_external_url(url: &str) -> bool {
+    url.len() <= 8000
+        && url.starts_with("https://api.slack.com/")
+        && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#=&%+".contains(&b))
+}
+
+fn open_external_url(payload: &Value) -> Result<Value, String> {
+    let url = payload["url"].as_str().unwrap_or("");
+    if !allowed_external_url(url) {
+        return Err("that link is not allowed".to_string());
+    }
+    // One argument, never a shell.
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = Command::new("xdg-open");
+    let mut child = cmd.arg(url).spawn().map_err(|e| format!("could not open the browser: {e}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(json!({ "ok": true }))
 }
 
 // ---- Loopback studio (Linux): same UI and IPC over 127.0.0.1 ----
@@ -1455,6 +1484,25 @@ mod tests {
         assert_eq!(call("POST", "/desktop-ipc/nope", &[host, cookie]).await.status(), 403);
         let auth = ("authorization", "Bearer n1");
         assert_eq!(call("POST", "/desktop-ipc/nope", &[host, auth]).await.status(), 200);
+    }
+
+    #[test]
+    fn external_urls_are_slack_only() {
+        use super::allowed_external_url;
+        assert!(allowed_external_url(&crate::slack::render_slack_manifest_url()));
+        for bad in [
+            "https://evil.com",
+            "https://api.slack.com.evil.com/apps",
+            "https://api.slack.com@evil.com/",
+            "http://api.slack.com/apps",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://api.slack.com/a b",
+            "https://api.slack.com/$(id)",
+            "https://api.slack.com/\"|calc",
+        ] {
+            assert!(!allowed_external_url(bad), "{bad}");
+        }
     }
 
     #[test]

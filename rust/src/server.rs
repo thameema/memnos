@@ -74,6 +74,7 @@ pub struct AppState {
     pub mcp_semaphore: Arc<Semaphore>,
     pub spawner: Arc<crate::spawner::HeadlessSpawner>,
     pub copilot: Arc<crate::copilot::CopilotEngine>,
+    pub slack: Arc<crate::slack::SlackBridgeHandle>,
     pub started_at: Instant,
     pub last_activity_epoch_secs: Arc<AtomicU64>,
 }
@@ -2566,6 +2567,21 @@ async fn wake_ack_handler(
     }
 }
 
+/// How the in-process Slack bridge reaches this server.
+fn slack_ctx(st: &AppState) -> crate::slack::ServerCtx<'_> {
+    let host = match env::var("MEMNOS_BIND").unwrap_or_default().trim() {
+        "" | "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    crate::slack::ServerCtx {
+        pool: &st.pool,
+        url: format!("http://{host}:{}", st.port),
+        handle: &st.slack,
+    }
+}
+
 async fn workspace_api_handler(
     State(st): State<AppState>,
     AxumPath(sub): AxumPath<String>,
@@ -2592,6 +2608,25 @@ async fn workspace_api_handler(
             Err(_) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid json" })),
         }
     };
+
+    // One gate for every Slack route: tokens and allowlist are admin-only.
+    if let Some(action) = sub.strip_prefix("slack/") {
+        // Write-admin: a read-only `*` grant must not allowlist itself into write access.
+        if !Control::is_write_admin(&st.pool, pid).await.unwrap_or(false) {
+            return json_resp(StatusCode::FORBIDDEN, json!({ "error": "write-admin role required for Slack setup" }));
+        }
+        let post = method == Method::POST;
+        if !post && method != Method::GET {
+            return json_resp(StatusCode::METHOD_NOT_ALLOWED, json!({ "error": "method not allowed" }));
+        }
+        return match crate::slack::admin_api(slack_ctx(&st), action, post, &b).await {
+            Ok(v) => json_resp(StatusCode::OK, v),
+            Err((code, e)) => json_resp(
+                StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                json!({ "error": crate::redact::redact(&e).0 }),
+            ),
+        };
+    }
 
     match (sub.as_str(), method.clone()) {
         ("overview", Method::GET) => {
@@ -6606,6 +6641,7 @@ pub async fn run_server_opts(
         mcp_semaphore: Arc::new(Semaphore::new(24)),
         spawner: crate::spawner::HeadlessSpawner::new(),
         copilot: crate::copilot::CopilotEngine::new(),
+        slack: Default::default(),
         started_at: Instant::now(),
         last_activity_epoch_secs,
     };
@@ -6643,6 +6679,7 @@ pub async fn run_server_opts(
         .fallback(any(api_post_handler))
         .layer(CorsLayer::permissive());
 
+    let slack_state = state.clone();
     let app = Router::new()
         .route("/mcp", any(mcp_http_handler))
         .merge(cors_routes)
@@ -6661,6 +6698,9 @@ pub async fn run_server_opts(
         db_target,
         cfg_file.display()
     );
+
+    let boot = slack_state.clone();
+    tokio::spawn(async move { crate::slack::autostart(slack_ctx(&boot)).await });
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -6685,6 +6725,8 @@ pub async fn run_server_opts(
                     println!("[memnos] parent gateway exited — shutting down internal backend.");
                 }
             }
+            // Stopped while requests are still served, so it can unregister its session.
+            slack_state.slack.shutdown().await;
             // Notify all active `/wake/stream` SSE subscribers to reconnect cleanly
             let _ = shutdown_tx.send(true);
         })
@@ -6754,6 +6796,7 @@ mod tests {
             mcp_semaphore: Arc::new(Semaphore::new(8)),
             spawner: crate::spawner::HeadlessSpawner::new(),
             copilot: crate::copilot::CopilotEngine::new(),
+            slack: Default::default(),
             started_at: Instant::now(),
             last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
         };
@@ -6966,6 +7009,7 @@ mod tests {
                 mcp_semaphore: Arc::new(Semaphore::new(16)),
                 spawner: crate::spawner::HeadlessSpawner::new(),
                 copilot: crate::copilot::CopilotEngine::new(),
+                slack: Default::default(),
                 started_at: Instant::now(),
                 last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
             };
@@ -7643,6 +7687,7 @@ mod tests {
                 mcp_semaphore: Arc::new(Semaphore::new(16)),
                 spawner: crate::spawner::HeadlessSpawner::new(),
                 copilot: crate::copilot::CopilotEngine::new(),
+                slack: Default::default(),
                 started_at: Instant::now(),
                 last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
             };
@@ -8110,6 +8155,100 @@ mod tests {
         conn.batch_execute(&format!("DROP SCHEMA {} CASCADE", schema)).await.unwrap();
     }
 
+    /// Slack setup is admin-only, and even the admin never gets a token back.
+    #[tokio::test]
+    async fn slack_workspace_api_is_admin_only() {
+        let Ok(pg_dsn) = env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = crate::db::build_pool(&pg_dsn, 4).unwrap();
+        Control::init(&pool).await.unwrap();
+        let id = std::process::id();
+        let (mut tokens, mut pids) = (vec![], vec![]);
+        for (name, kind) in [("slack-test-admin", "admin"), ("slack-test-agent", "agent")] {
+            let pid = Control::create_principal(&pool, &format!("{name}-{id}"), kind).await.unwrap();
+            tokens.push(Control::mint_token(&pool, pid, None, Some(1)).await.unwrap());
+            pids.push(pid);
+        }
+        let reader = Control::create_principal(&pool, &format!("slack-test-reader-{id}"), "agent").await.unwrap();
+        Control::grant(&pool, reader, "*", true, false).await.unwrap();
+        tokens.push(Control::mint_token(&pool, reader, None, Some(1)).await.unwrap());
+        pids.push(reader);
+        // A stored token must never come back out of `status`.
+        env::set_var("MEMNOS_SECRET_KEY", crate::vault::Vault::keygen());
+        let c = pool.get().await.unwrap();
+        crate::vault::Vault::set(&c, crate::slack::BOT_TOKEN_SECRET, "xoxb-FAKE-stored", None).await.unwrap();
+        let db = pool.clone();
+        let emb = Arc::new(Embedder::synthetic_for_test(384, "test"));
+        let ext = Arc::new(Extractor::from_env(None));
+        let store = Arc::new(BrainStore::new(pool.clone(), None, emb.clone(), ext.clone()).unwrap());
+        let (event_tx, _) = tokio::sync::broadcast::channel::<Value>(8);
+        let (wake_tx, _) = tokio::sync::broadcast::channel::<crate::control::WakeStreamEvent>(8);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            port: 0,
+            pg_dsn: String::new(),
+            pool,
+            store,
+            embedder: emb,
+            extractor: ext,
+            channel_notify: Arc::new(Notify::new()),
+            event_tx,
+            wake_tx,
+            wake_streams_by_principal: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_rx,
+            warm_proven: Arc::new(AtomicBool::new(true)),
+            embed_configured: Arc::new(AtomicBool::new(true)),
+            setup_reason: Arc::new(Mutex::new(String::new())),
+            ns_cache: Arc::new(Mutex::new(None)),
+            mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_semaphore: Arc::new(Semaphore::new(4)),
+            spawner: crate::spawner::HeadlessSpawner::new(),
+            copilot: crate::copilot::CopilotEngine::new(),
+            slack: Default::default(),
+            started_at: Instant::now(),
+            last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
+        };
+        let app = Router::new()
+            .route("/workspace/api/*sub", any(workspace_api_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/workspace/api/slack", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        for (method, path) in [
+            (reqwest::Method::GET, "status"),
+            (reqwest::Method::GET, "discover"),
+            (reqwest::Method::POST, "configure"),
+            (reqwest::Method::POST, "start"),
+            (reqwest::Method::POST, "stop"),
+            (reqwest::Method::POST, "disconnect"),
+        ] {
+            let r = client
+                .request(method, format!("{base}/{path}"))
+                .bearer_auth(&tokens[1])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN, "{path}");
+        }
+        for (method, path) in [(reqwest::Method::GET, "status"), (reqwest::Method::POST, "configure")] {
+            let r = client.request(method, format!("{base}/{path}")).bearer_auth(&tokens[2]).send().await.unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN, "read-only admin: {path}");
+        }
+        let r = client.get(format!("{base}/status")).bearer_auth(&tokens[0]).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let body = r.text().await.unwrap();
+        assert!(body.contains("\"has_bot_token\":true") && !body.contains("xoxb-FAKE"), "{body}");
+        crate::vault::Vault::delete(&c, crate::slack::BOT_TOKEN_SECRET).await.unwrap();
+        for pid in pids {
+            Control::delete_principal(&db, pid, 0).await.unwrap();
+        }
+        srv.abort();
+    }
+
     #[tokio::test]
     async fn mcp_http_query_profile_resolution_and_validation() {
         let prev_profile = env::var_os("MEMNOS_MCP_PROFILE");
@@ -8143,6 +8282,7 @@ mod tests {
             mcp_semaphore: Arc::new(Semaphore::new(4)),
             spawner: crate::spawner::HeadlessSpawner::new(),
             copilot: crate::copilot::CopilotEngine::new(),
+            slack: Default::default(),
             started_at: Instant::now(),
             last_activity_epoch_secs: Arc::new(AtomicU64::new(unix_epoch_secs())),
         };
