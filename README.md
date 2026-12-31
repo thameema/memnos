@@ -5,6 +5,21 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/thameema/memnos/releases/latest" title="Download MEMNOS Desktop App">
+    <img src="docs/media/memnos-logo.svg" alt="Download MEMNOS Desktop App" width="56" height="56" />
+  </a>
+</p>
+
+<p align="center">
+  <strong>Download MEMNOS Desktop App</strong><br />
+  <a href="https://github.com/thameema/memnos/releases/download/v0.3.2/MEMNOS-0.3.2-darwin-arm64.dmg"><img src="https://img.shields.io/badge/Download_for_macOS-.dmg_(Apple_Silicon)-7c5cff?style=for-the-badge&logo=apple&logoColor=white" alt="Download MEMNOS for macOS (.dmg)" /></a>
+  <a href="https://github.com/thameema/memnos/releases/download/v0.3.2/memnos-0.3.2-linux-amd64.deb"><img src="https://img.shields.io/badge/Download_for_Linux-.deb_(amd64)-14141a?style=for-the-badge&logo=linux&logoColor=white" alt="Download MEMNOS for Linux (.deb)" /></a>
+  <a href="https://github.com/thameema/memnos/releases/latest/download/memnos-windows-amd64.zip"><img src="https://img.shields.io/badge/Download_for_Windows-.zip_(amd64)-0078d4?style=for-the-badge&logo=windows&logoColor=white" alt="Download MEMNOS for Windows (.zip)" /></a>
+  <br />
+  <sub>Or install via Homebrew: <code>brew install thameema/tap/memnos</code> · Auto-wires Claude Code, Codex, Gemini CLI &amp; Cursor in 1 click · 1-click Slack mobile sync · <a href="https://github.com/thameema/memnos/releases/latest">All Releases</a></sub>
+</p>
+
+<p align="center">
   <a href="https://github.com/thameema/memnos/actions/workflows/ci.yml"><img src="https://github.com/thameema/memnos/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
   <a href="https://github.com/thameema/memnos/releases/latest"><img src="https://img.shields.io/github/v/release/thameema/memnos?color=7c5cff" alt="Latest Release" /></a>
