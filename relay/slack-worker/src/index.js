@@ -14,62 +14,105 @@ const MAX_CODE_ATTEMPTS = 5;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const HEX64 = /^[0-9a-f]{64}$/;
 const TEAM_ID = /^[A-Z0-9]{2,32}$/;
+const DL_LATEST_PAGE = "https://github.com/thameema/memnos/releases/latest";
 const DL_RELEASES_API = "https://api.github.com/repos/thameema/memnos/releases?per_page=8";
 const DL_FALLBACK_URL = "https://github.com/thameema/memnos/releases/latest";
-const DL_CACHE_TTL_SEC = 180;
+const DL_CACHE_TTL_MS = 180_000;
 const DL_PATTERNS = {
   macos: /\.dmg$/i,
   linux: /\.deb$/i,
   windows: /windows.*\.zip$/i,
+};
+const assetCandidates = (tag, platform) => {
+  const ver = tag.replace(/^v/, "");
+  const base = `https://github.com/thameema/memnos/releases/download/${tag}`;
+  if (platform === "macos") return { url: `${base}/MEMNOS-${ver}-darwin-arm64.dmg`, file: `MEMNOS-${ver}-darwin-arm64.dmg` };
+  if (platform === "linux") return { url: `${base}/memnos-${ver}-linux-amd64.deb`, file: `memnos-${ver}-linux-amd64.deb` };
+  if (platform === "windows") return { url: `${base}/memnos-windows-amd64.zip`, file: "memnos-windows-amd64.zip" };
+  return null;
 };
 const sanitizeSrc = (v) => {
   const clean = String(v || "direct").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24);
   return clean || "direct";
 };
 
-async function resolveLatestAsset(platform) {
+/**
+ * Resolves the newest verified download URL for `platform` without ever returning a 404
+ * or relying solely on rate-limited unauthenticated api.github.com calls:
+ * 1) Uses cached verified URLs stored in DownloadStats DO (3-min fresh TTL).
+ * 2) Discovers latest tag via `github.com/.../releases/latest` redirect (no API quota)
+ *    and verifies the exact asset exists with a HEAD request (`200`/`302`).
+ * 3) Falls back to `api.github.com/releases` if needed, or last-known-good DO cache.
+ */
+async function resolveLatestAsset(platform, env, origin) {
   const re = DL_PATTERNS[platform];
   if (!re) return null;
-  const cacheKey = new Request("https://relay.memnos.net/__internal/releases-cache");
-  const cache = typeof caches !== "undefined" ? caches.default : null;
-  let releases = null;
-  if (cache) {
-    const cached = await cache.match(cacheKey);
-    if (cached) releases = await cached.json().catch(() => null);
+  const statsStub = env.DOWNLOAD_STATS ? stubFor(env.DOWNLOAD_STATS, "global") : null;
+  let cached = null;
+  if (statsStub) {
+    const r = await statsStub.fetch(`${origin}/cache`).catch(() => null);
+    if (r?.ok) cached = await r.json().catch(() => null);
+    const entry = cached?.[platform];
+    if (entry?.url && entry.checked_at && Date.now() - entry.checked_at < DL_CACHE_TTL_MS) {
+      return entry;
+    }
   }
-  if (!Array.isArray(releases)) {
-    const res = await fetch(DL_RELEASES_API, {
-      headers: { Accept: "application/vnd.github+json", "User-Agent": "memnos-download-relay/1.0" },
-    }).catch(() => null);
+
+  let resolved = null;
+  // Primary path: github.com/releases/latest redirect (zero API rate limit) + HEAD existence check.
+  const latestRes = await fetch(DL_LATEST_PAGE, {
+    method: "HEAD",
+    redirect: "manual",
+    headers: { "User-Agent": "memnos-download-relay/1.0" },
+  }).catch(() => null);
+  const loc = latestRes?.headers?.get("location") || "";
+  const tagMatch = /\/releases\/tag\/(v[0-9]+\.[0-9]+\.[0-9]+[^\s/?#]*)/.exec(loc);
+  if (tagMatch) {
+    const tag = tagMatch[1];
+    const cand = assetCandidates(tag, platform);
+    if (cand) {
+      const head = await fetch(cand.url, {
+        method: "HEAD",
+        redirect: "manual",
+        headers: { "User-Agent": "memnos-download-relay/1.0" },
+      }).catch(() => null);
+      if (head && (head.status === 200 || head.status === 302 || head.status === 301)) {
+        resolved = { url: cand.url, version: tag, file: cand.file, checked_at: Date.now() };
+      }
+    }
+  }
+
+  // Secondary path: api.github.com/releases (handles older release fallback when latest is still uploading).
+  if (!resolved) {
+    const headers = { Accept: "application/vnd.github+json", "User-Agent": "memnos-download-relay/1.0" };
+    if (env.GITHUB_TOKEN) headers.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
+    const res = await fetch(DL_RELEASES_API, { headers }).catch(() => null);
     if (res?.ok) {
       const data = await res.json().catch(() => null);
       if (Array.isArray(data)) {
-        releases = data
-          .filter((r) => !r.draft && !r.prerelease)
-          .map((r) => ({
-            tag: String(r.tag_name || ""),
-            assets: (Array.isArray(r.assets) ? r.assets : []).map((a) => ({
-              name: String(a.name || ""),
-              url: String(a.browser_download_url || ""),
-            })),
-          }));
-        if (cache) {
-          await cache.put(
-            cacheKey,
-            new Response(JSON.stringify(releases), {
-              headers: { "content-type": "application/json", "cache-control": `public, max-age=${DL_CACHE_TTL_SEC}` },
-            }),
-          );
+        for (const rel of data.filter((r) => !r.draft && !r.prerelease)) {
+          const assets = Array.isArray(rel.assets) ? rel.assets : [];
+          const hit = assets.find((a) => re.test(String(a.name || "")) && String(a.browser_download_url || "").startsWith("https://github.com/thameema/memnos/releases/download/"));
+          if (hit) {
+            resolved = { url: String(hit.browser_download_url), version: String(rel.tag_name || ""), file: String(hit.name), checked_at: Date.now() };
+            break;
+          }
         }
       }
     }
   }
-  if (Array.isArray(releases)) {
-    for (const rel of releases) {
-      const hit = rel.assets.find((a) => re.test(a.name) && a.url.startsWith("https://github.com/thameema/memnos/releases/download/"));
-      if (hit) return { url: hit.url, version: rel.tag, file: hit.name };
-    }
+
+  // Persist verified resolution in DO so even a future GitHub hiccup or mid-release upload serves last-known-good.
+  if (resolved && statsStub) {
+    await statsStub.fetch(`${origin}/cache`, {
+      method: "PUT",
+      body: JSON.stringify({ platform, entry: resolved }),
+    }).catch(() => {});
+    return resolved;
   }
+
+  // Fallback to last-known-good verified asset from DO storage before ever falling back to /releases/latest.
+  if (cached?.[platform]?.url) return cached[platform];
   return { url: DL_FALLBACK_URL, version: "latest", file: "releases" };
 }
 
@@ -132,7 +175,7 @@ export default {
       case "HEAD /download/linux":
       case "HEAD /download/windows": {
         const platform = url.pathname.slice("/download/".length);
-        const resolved = await resolveLatestAsset(platform);
+        const resolved = await resolveLatestAsset(platform, env, url.origin);
         if (!resolved) return json({ error: "not found" }, 404);
         if (request.method === "GET" && env.DOWNLOAD_STATS) {
           const cf = request.cf || {};
@@ -470,6 +513,19 @@ export class DownloadStats {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/cache") {
+      if (request.method === "GET") {
+        return json((await this.ctx.storage.get("asset_cache")) || {});
+      }
+      if (request.method === "PUT") {
+        const body = await request.json().catch(() => null);
+        if (!body?.platform || !body?.entry?.url) return json({ error: "bad request" }, 400);
+        const cache = (await this.ctx.storage.get("asset_cache")) || {};
+        cache[body.platform] = body.entry;
+        await this.ctx.storage.put("asset_cache", cache);
+        return json({ ok: true });
+      }
+    }
     if (request.method === "POST" && url.pathname === "/record") {
       const ev = await request.json().catch(() => null);
       if (!ev || typeof ev.platform !== "string") return json({ error: "bad request" }, 400);

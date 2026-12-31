@@ -281,8 +281,16 @@ test("healthz and unknown routes", async () => {
 });
 
 test("download redirector skips incomplete release, records country/os stats, and protects /stats/downloads", async (t) => {
-  t.mock.method(globalThis, "fetch", async () =>
-    Response.json([
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const s = String(url);
+    if (s.endsWith("/releases/latest")) {
+      return new Response(null, { status: 302, headers: { location: "https://github.com/thameema/memnos/releases/tag/v0.3.4" } });
+    }
+    if (s.includes("/v0.3.4/")) {
+      // Simulate v0.3.4 still uploading
+      return new Response(null, { status: 404 });
+    }
+    return Response.json([
       { tag_name: "v0.3.4", draft: false, prerelease: false, assets: [] },
       {
         tag_name: "v0.3.3",
@@ -293,8 +301,8 @@ test("download redirector skips incomplete release, records country/os stats, an
           { name: "memnos-0.3.3-linux-amd64.deb", browser_download_url: "https://github.com/thameema/memnos/releases/download/v0.3.3/memnos-0.3.3-linux-amd64.deb" },
         ],
       },
-    ]),
-  );
+    ]);
+  });
   const { call } = setup();
   const res = await call("/download/macos?src=hero");
   assert.equal(res.status, 302);
