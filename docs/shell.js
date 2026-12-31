@@ -36,7 +36,13 @@
           ${navLinksHtml}
         </nav>
         <div class="site-actions">
-          <a href="pricing.html#self-hosted" class="site-signin">Open source</a>
+          <a href="https://github.com/thameema/memnos/releases/latest" class="site-dl-pill" data-memnos-dl="auto" title="Download MEMNOS Desktop App">
+            <img src="media/memnos-logo.svg" alt="" width="20" height="20" aria-hidden="true" />
+            <span>Download App</span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 2.5v8M4.5 7.5 8 11l3.5-3.5M2.5 13.5h11"/>
+            </svg>
+          </a>
           <a href="pricing.html#cloud-access" class="site-nav-cta">Request early access</a>
         </div>
         <button class="mobile-menu-btn" type="button" aria-label="Toggle menu" aria-expanded="false" id="mobileMenuToggle">
@@ -50,7 +56,7 @@
     <div class="mobile-drawer" id="mobileDrawer" aria-hidden="true">
       <a href="index.html">Home</a>
       ${navLinksHtml}
-      <a href="pricing.html#self-hosted">Install open source</a>
+      <a href="https://github.com/thameema/memnos/releases/latest" data-memnos-dl="auto">Download MEMNOS App</a>
       <a href="pricing.html#cloud-access" style="color: var(--accent);">Request early access</a>
     </div>
   `;
@@ -135,4 +141,64 @@
       });
     });
   }
+
+  // Auto-detect OS & resolve latest MEMNOS.app release installers across all download CTAs.
+  const FALLBACK_VER = "0.3.2";
+  const RELEASE_BASE = "https://github.com/thameema/memnos/releases";
+  const ua = (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || "").toLowerCase();
+  const detectedOs = ua.includes("win") ? "windows" : (ua.includes("linux") && !ua.includes("android")) ? "linux" : "macos";
+
+  function applyDownloadUrls(ver, assetsByOs) {
+    const cleanVer = String(ver || FALLBACK_VER).replace(/^v/, "");
+    const urls = {
+      macos: assetsByOs?.macos || `${RELEASE_BASE}/download/v${cleanVer}/MEMNOS-${cleanVer}-darwin-arm64.dmg`,
+      linux: assetsByOs?.linux || `${RELEASE_BASE}/download/v${cleanVer}/memnos-${cleanVer}-linux-amd64.deb`,
+      windows: assetsByOs?.windows || `${RELEASE_BASE}/latest/download/memnos-windows-amd64.zip`,
+    };
+    const labels = {
+      macos: "macOS (.dmg)",
+      linux: "Linux (.deb)",
+      windows: "Windows (.zip)",
+    };
+    document.querySelectorAll("[data-memnos-ver]").forEach((el) => {
+      el.textContent = `v${cleanVer}`;
+    });
+    document.querySelectorAll("[data-memnos-dl]").forEach((el) => {
+      const target = el.getAttribute("data-memnos-dl");
+      const os = target === "auto" ? detectedOs : target;
+      if (urls[os]) el.setAttribute("href", urls[os]);
+      const prefix = el.getAttribute("data-memnos-dl-label");
+      const textEl = el.querySelector("[data-memnos-dl-text]");
+      if (target === "auto" && textEl && prefix) {
+        textEl.textContent = prefix === "Download for" ? `Download for ${labels[os]}` : `${prefix} (${labels[os]})`;
+      }
+    });
+  }
+
+  applyDownloadUrls(FALLBACK_VER, null);
+
+  fetch("https://api.github.com/repos/thameema/memnos/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((rel) => {
+      if (!rel || !rel.tag_name || !Array.isArray(rel.assets)) return;
+      const find = (re) => rel.assets.find((a) => re.test(a.name || ""))?.browser_download_url;
+      applyDownloadUrls(rel.tag_name, {
+        macos: find(/\.dmg$/i),
+        linux: find(/\.deb$/i),
+        windows: find(/windows.*\.zip$/i),
+      });
+    })
+    .catch(() => {});
+
+  document.querySelectorAll("[data-copy-brew]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cmd = btn.getAttribute("data-copy-brew") || "";
+      if (!cmd || !navigator.clipboard) return;
+      const orig = btn.textContent;
+      navigator.clipboard.writeText(cmd).then(() => {
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = orig; }, 1600);
+      }).catch(() => {});
+    });
+  });
 })();
