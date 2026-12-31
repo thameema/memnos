@@ -36,13 +36,25 @@ MEMNOS_BIND=100.64.0.2 memnos start
 
 ## Mobile (Slack)
 
-Admins with write access connect Slack from **Settings → Mobile (Slack)**, with no commands or config files:
+Admins with write access connect Slack from **Settings → Mobile (Slack)**, with no commands or config files.
 
-1. **Open Slack (Pre-Filled App)**, create the app, install it, and generate an App-Level Token with `connections:write`.
-2. Paste the Bot Token and App-Level Token, then **Verify & Load Workspace**. Tokens go to the encrypted secret vault.
-3. Pick the allowed users, the default namespace and any channel mirrors, then **Save & Start Bridge**.
+### 1-Click Connect with Slack
 
-The bridge runs inside the memnos server (local or remote) and resumes when the server restarts. It reads memory with its own token, limited to the default namespace and the mirrored namespaces.
+1. Press **Connect with Slack** and click **Allow** in your browser. Only a Slack workspace admin or owner can connect.
+2. Copy the 6-character code from the page that follows, paste it into memnos and press **Complete Connection**. Never send that code to anyone. You are added to the allowed users automatically.
+3. Under **Memnos #Channels on Slack**, tick channels and press **Sync Selected Channels to Slack**. Memnos creates **private** Slack channels and invites only the allowed users. It never takes over an existing Slack channel: if the name is taken, the new one is prefixed `memnos-`. `#general` and `#random` become `memnos-general` and `memnos-random`. Unticking a channel stops mirroring; nothing is deleted in Slack.
+4. Optionally adjust who may message memnos and the default namespace, then **Save Access Settings**.
 
+Events are forwarded to your server by the relay at `relay.memnos.net`, which never stores messages ([source and self-hosting](https://github.com/thameema/memnos/tree/master/relay/slack-worker)). **Disconnect** forgets the allowed users and channel links. memnos remembers which private channels it created in each workspace, so syncing again reuses them.
+
+To use your own relay, set `MEMNOS_SLACK_RELAY_URL` for both the memnos server and the desktop app. It must be `https`; plain `http` is accepted only on `127.0.0.1`, `localhost` or `[::1]`.
+
+### Self-hosted private app (no relay)
+
+Open **Advanced** and follow the three steps to create your own Slack app and paste its App-Level (`xapp-`) and Bot (`xoxb-`) tokens. Then press **Save Access Settings** and **Start**: memnos connects to Slack directly over Socket Mode.
+
+### Notes
+
+- Tokens are kept in the encrypted secret vault. The bridge runs inside the memnos server and resumes when the server restarts. It reads memory with its own token, limited to the default namespace and the synced namespaces.
 - Only one bridge runs per database. Stop an existing `memnos slack start` service before using this tab.
-- A Slack app created from an older manifest needs `users:read`, `channels:read` and `groups:read` added (then reinstall) to show names.
+- A Slack app created from an older manifest needs `users:read`, `channels:read`, `groups:read`, `channels:manage`, `channels:join` and `groups:write` added (then reinstall).

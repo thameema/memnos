@@ -6670,6 +6670,9 @@ async fn run_slack(verb: SlackVerb, cfg: &Config) -> Result<(), String> {
                     println!("stored encrypted secret '{name}'");
                 }
             }
+            if !tokens.is_empty() {
+                sc.mode = slack::SlackTransportMode::SocketMode;
+            }
             sc.enabled = true;
             sc.save_to(&path)?;
             println!("saved {}", path.display());
@@ -6761,9 +6764,21 @@ async fn run_slack(verb: SlackVerb, cfg: &Config) -> Result<(), String> {
             if admin {
                 eprintln!("WARNING: using the ADMIN token: allowed Slack users can read every namespace.");
             }
-            let app_token = slack::resolve_slack_token(&memnos_url, &memnos_token, cfg, slack::APP_TOKEN_SECRET, "SLACK_APP_TOKEN")
+            let (secret, env_var, missing) = match sc.mode {
+                slack::SlackTransportMode::SocketMode => (
+                    slack::APP_TOKEN_SECRET,
+                    "SLACK_APP_TOKEN",
+                    "no Slack app token: run `memnos slack setup --app-token xapp-...`",
+                ),
+                slack::SlackTransportMode::Relay => (
+                    slack::RELAY_TOKEN_SECRET,
+                    "SLACK_RELAY_TOKEN",
+                    "no Slack relay token: use Connect with Slack in MEMNOS.app",
+                ),
+            };
+            let app_token = slack::resolve_slack_token(&memnos_url, &memnos_token, cfg, secret, env_var)
                 .await
-                .ok_or("no Slack app token: run `memnos slack setup --app-token xapp-...`")?;
+                .ok_or(missing)?;
             let bot_token = slack::resolve_slack_token(&memnos_url, &memnos_token, cfg, slack::BOT_TOKEN_SECRET, "SLACK_BOT_TOKEN")
                 .await
                 .ok_or("no Slack bot token: run `memnos slack setup --bot-token xoxb-...`")?;
