@@ -143,7 +143,7 @@
   }
 
   // Auto-detect OS & resolve latest MEMNOS.app release installers across all download CTAs.
-  const FALLBACK_VER = "0.3.2";
+  const FALLBACK_VER = "0.3.3";
   const RELEASE_BASE = "https://github.com/thameema/memnos/releases";
   const ua = (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || "").toLowerCase();
   const detectedOs = ua.includes("win") ? "windows" : (ua.includes("linux") && !ua.includes("android")) ? "linux" : "macos";
