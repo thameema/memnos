@@ -1903,3 +1903,4 @@ kbd { border: 1px solid var(--border-strong); border-radius: 5px; padding: 0 5px
 .tour-dots i { width: 8px; height: 8px; border-radius: 50%; background: var(--border-strong); }
 .tour-dots i.on { background: var(--accent); }
 .tour-nav button:disabled { opacity: .4; cursor: default; }
+.guide-table code { white-space: nowrap; }

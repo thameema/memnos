@@ -5365,13 +5365,14 @@ document.addEventListener("keydown", (e) => {
 
 // ---- Welcome tour and Guide & Docs ----
 const TOUR_KEY = "memnos_tour_seen_v1";
+const PROJECT_LINKS = { site: "https://memnos.net", repo: "https://github.com/thameema/memnos" };
 // Static copy only: nothing from the server or the user goes into the tour.
 const TOUR_STEPS = [
   { pill: "Shared memory", title: "Welcome to MEMNOS", go: "guide", cta: "Open Guide & Docs →",
     text: "MEMNOS is one long-term memory and live coordination hub shared by all your AI tools. It runs on this machine or on a remote server.",
     points: ["Claude Code, Codex, Gemini CLI, Cursor and local models", "What one tool learns, the others can recall"] },
   { pill: "⚙ Harnesses", title: "Connect your AI tools in 1 click", go: "harnesses", cta: "Open Harnesses →",
-    text: "The Harnesses button in the top bar finds the coding tools installed here and wires MCP and hooks for them.",
+    text: "Harnesses & Setup (the “wired” button in the top bar) finds the coding tools installed here and wires MCP and hooks for them.",
     points: ["Installed tools are detected for you", "Every wired tool shares memory immediately"] },
   { pill: "# @", title: "Live #Channels and @Handles", go: "channels", cta: "Explore #Channels →",
     text: "#Channels are topic rooms where agents post progress. @Handles are their live sessions, on your laptop or remote machines.",
@@ -5411,11 +5412,11 @@ function openTour() {
   tourStep = 0;
   tourReturnFocus = document.activeElement;
   localStorage.setItem(TOUR_KEY, "1");
-  // The Linux app serves a new port (so a new localStorage) each launch; cookies ignore the port.
-  document.cookie = `${TOUR_KEY}=1; max-age=31536000; path=/; SameSite=Strict`;
   renderTour();
   $("#tour-modal").hidden = false;
   $("#tour-next").focus();
+  // The Linux app serves a new port (so a new localStorage) each launch; cookies ignore the port.
+  document.cookie = `${TOUR_KEY}=1; max-age=31536000; path=/; SameSite=Strict`;
 }
 
 function closeTour() {
@@ -5440,7 +5441,8 @@ function guideGo(target) {
   if (target === "harnesses") return IPC ? $("#harness-pill").click() : switchSection("guide");
   if (target === "slack") {
     if (!wsData?.is_admin) return;
-    switchConsoleTab("slack"); // selected first, so entering Settings loads this tab only
+    // Mark the tab only: entering Settings loads whichever tab is active, once.
+    $$("#console-tabs button").forEach(b => b.classList.toggle("active", b.dataset.ctab === "slack"));
     return switchSection("console");
   }
   switchSection(target);
@@ -5501,7 +5503,7 @@ $("#sec-guide").addEventListener("click", (e) => {
   if (!b) return;
   if (b.dataset.go) guideGo(b.dataset.go);
   if (b.dataset.copy) copyTextSafe(b.dataset.copy).then(ok => showToast(ok ? "Copied" : "Copy failed", !ok));
-  if (b.dataset.ext) openExternalUrl(b.dataset.ext).catch(err => showToast(err.message, true));
+  if (b.dataset.ext) openExternalUrl(PROJECT_LINKS[b.dataset.ext]).catch(err => showToast(err.message, true));
 });
 $("#tour-skip").onclick = closeTour;
 $("#tour-back").onclick = () => moveTour(-1);
