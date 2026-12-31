@@ -465,16 +465,23 @@ pub fn desktop_ipc(action: &str, payload: &Value) -> Value {
     out.unwrap_or_else(|e| json!({ "error": e }))
 }
 
-/// Only Slack's own site, and only URL characters: the value comes from the web view.
-fn allowed_external_url(url: &str) -> bool {
+/// Only Slack's own site and the Slack relay's sign-in page, and only URL characters: the
+/// value comes from the web view. `relay` is an explicitly configured self-hosted relay.
+fn allowed_external_url(url: &str, relay: Option<&str>) -> bool {
+    let own = relay.and_then(|r| url::Url::parse(r).ok()).filter(|r| {
+        r.scheme() == "https" || (r.scheme() == "http" && matches!(r.host_str(), Some("127.0.0.1" | "localhost")))
+    });
+    let own = own.map(|r| format!("{}/oauth/start?", r.origin().ascii_serialization()));
     url.len() <= 8000
-        && url.starts_with("https://api.slack.com/")
+        && (url.starts_with("https://api.slack.com/")
+            || url.starts_with(&format!("{}/oauth/start?", crate::slack::DEFAULT_RELAY_URL))
+            || own.is_some_and(|p| url.starts_with(&p)))
         && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#=&%+".contains(&b))
 }
 
 fn open_external_url(payload: &Value) -> Result<Value, String> {
     let url = payload["url"].as_str().unwrap_or("");
-    if !allowed_external_url(url) {
+    if !allowed_external_url(url, std::env::var(crate::slack::RELAY_URL_ENV).ok().as_deref()) {
         return Err("that link is not allowed".to_string());
     }
     // One argument, never a shell.
@@ -1489,7 +1496,12 @@ mod tests {
     #[test]
     fn external_urls_are_slack_only() {
         use super::allowed_external_url;
-        assert!(allowed_external_url(&crate::slack::render_slack_manifest_url()));
+        assert!(allowed_external_url(&crate::slack::render_slack_manifest_url(), None));
+        assert!(allowed_external_url("https://relay.memnos.net/oauth/start?state=ab12", None));
+        let own = Some("https://relay.example.test/");
+        assert!(allowed_external_url("https://relay.example.test/oauth/start?state=ab", own));
+        assert!(!allowed_external_url("https://relay.example.test/oauth/start?state=ab", None));
+        assert!(!allowed_external_url("http://evil.example/oauth/start?state=ab", Some("http://evil.example")));
         for bad in [
             "https://evil.com",
             "https://api.slack.com.evil.com/apps",
@@ -1500,8 +1512,12 @@ mod tests {
             "https://api.slack.com/a b",
             "https://api.slack.com/$(id)",
             "https://api.slack.com/\"|calc",
+            "https://relay.memnos.net/other",
+            "https://relay.memnos.net.evil.example/oauth/start?state=ab",
+            "https://relay.memnos.net/oauth/start?state=$(id)",
+            "https://evil.example/oauth/start?state=ab",
         ] {
-            assert!(!allowed_external_url(bad), "{bad}");
+            assert!(!allowed_external_url(bad, None), "{bad}");
         }
     }
 

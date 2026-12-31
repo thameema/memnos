@@ -1,4 +1,4 @@
-//! Slack mobile bridge over Socket Mode (`memnos slack`): outbound WebSocket only, no open ports.
+//! Slack mobile bridge (`memnos slack`), over Socket Mode or the one-click relay: outbound only, no open ports.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -13,10 +13,17 @@ use tokio::sync::watch;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self, Message};
 
 pub const APP_TOKEN_SECRET: &str = "slack_app_token";
 pub const BOT_TOKEN_SECRET: &str = "slack_bot_token";
+pub const RELAY_TOKEN_SECRET: &str = "slack_relay_token";
+pub const DEFAULT_RELAY_URL: &str = "https://relay.memnos.net";
+pub const RELAY_URL_ENV: &str = "MEMNOS_SLACK_RELAY_URL";
+const PAIR_TTL: Duration = Duration::from_secs(300);
+/// Most `#channels` one sync handles.
+const MAX_SYNC_CHANNELS: usize = 100;
 /// Memnos session the bridge publishes and subscribes as.
 const SESSION: &str = "slack-bridge";
 const SLACK_API: &str = "https://slack.com/api";
@@ -27,6 +34,16 @@ const DENY_COOLDOWN: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------- config
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SlackTransportMode {
+    /// The user's own Slack app, connected directly to Slack.
+    #[default]
+    SocketMode,
+    /// The shared app, with events forwarded by the relay.
+    Relay,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SlackBridgeConfig {
@@ -36,6 +53,10 @@ pub struct SlackBridgeConfig {
     /// Slack channel ID -> `#topic` or `namespace/#topic`.
     pub channel_map: BTreeMap<String, String>,
     pub memnos_url: Option<String>,
+    pub mode: SlackTransportMode,
+    pub relay_url: Option<String>,
+    pub team_id: Option<String>,
+    pub team_name: Option<String>,
 }
 
 impl Default for SlackBridgeConfig {
@@ -46,6 +67,10 @@ impl Default for SlackBridgeConfig {
             default_namespace: "proj:default".to_string(),
             channel_map: BTreeMap::new(),
             memnos_url: None,
+            mode: SlackTransportMode::SocketMode,
+            relay_url: None,
+            team_id: None,
+            team_name: None,
         }
     }
 }
@@ -308,6 +333,9 @@ oauth_config:
       - users:read
       - channels:read
       - groups:read
+      - channels:manage
+      - channels:join
+      - groups:write
 settings:
   event_subscriptions:
     bot_events:
@@ -333,6 +361,456 @@ pub fn render_slack_manifest_url() -> String {
         }
     }
     url
+}
+
+// ---------------------------------------------------------------- channel names
+
+/// Slack's channel-name alphabet: lowercase, digits, `_` and single `-`, 80 characters at most.
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '_' {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    clip(&out)
+}
+
+fn clip(name: &str) -> String {
+    name.chars().take(80).collect::<String>().trim_matches('-').to_string()
+}
+
+/// The Slack name for a memnos channel, given every `(namespace, #channel)` being synced.
+pub fn slack_channel_name_for(namespace: &str, channel: &str, all_targets: &[(String, String)]) -> String {
+    let base = Some(slug(channel)).filter(|b| !b.is_empty()).unwrap_or_else(|| "channel".into());
+    let others: Vec<&str> = all_targets
+        .iter()
+        .filter(|(ns, ch)| ns != namespace && slug(ch) == base)
+        .map(|(ns, _)| ns.as_str())
+        .collect();
+    let short = |ns: &str| slug(ns.rsplit(':').next().unwrap_or(ns));
+    let mut name = base.clone();
+    if !others.is_empty() {
+        let mine = short(namespace);
+        let mine = if others.iter().any(|o| short(o) == mine) { slug(namespace) } else { mine };
+        name = format!("{mine}-{base}");
+    }
+    // Never take over the workspace's own #general or #random.
+    if base == "general" || base == "random" {
+        name = format!("memnos-{name}");
+    }
+    clip(&name)
+}
+
+// ---------------------------------------------------------------- relay
+
+/// An `https` base URL, or plain `http` on this machine only.
+fn check_relay_url(raw: &str) -> Result<String, String> {
+    let bad = || format!("invalid Slack relay URL {raw:?}: use https://host");
+    let u = url::Url::parse(raw.trim()).map_err(|_| bad())?;
+    let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && local);
+    if !scheme_ok || !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some() {
+        return Err(bad());
+    }
+    Ok(u.as_str().trim_end_matches('/').to_string())
+}
+
+fn env_relay_url() -> Option<String> {
+    std::env::var(RELAY_URL_ENV).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// The relay a new pairing goes to.
+fn pairing_relay_url(cfg: &SlackBridgeConfig) -> Result<String, String> {
+    let url = env_relay_url().or_else(|| cfg.relay_url.clone());
+    check_relay_url(url.as_deref().unwrap_or(DEFAULT_RELAY_URL))
+}
+
+/// The relay an established connection belongs to.
+fn saved_relay_url(cfg: &SlackBridgeConfig) -> Result<String, String> {
+    let url = cfg.relay_url.clone().or_else(env_relay_url);
+    check_relay_url(url.as_deref().unwrap_or(DEFAULT_RELAY_URL))
+}
+
+fn relay_request(
+    cfg: &SlackBridgeConfig,
+    relay_token: &str,
+) -> Result<tungstenite::handshake::client::Request, String> {
+    let base = saved_relay_url(cfg)?;
+    let team = cfg.team_id.as_deref().ok_or("no Slack workspace saved: connect Slack again")?;
+    // https -> wss, http -> ws.
+    let mut req = format!("ws{}/connect", base.trim_start_matches("http"))
+        .into_client_request()
+        .map_err(|e| e.to_string())?;
+    let header = |v: String| v.parse().map_err(|_| "invalid relay credentials".to_string());
+    req.headers_mut().insert("Authorization", header(format!("Bearer {relay_token}"))?);
+    req.headers_mut().insert("X-Slack-Team-Id", header(team.to_string())?);
+    Ok(req)
+}
+
+/// Best effort: the relay forgets this workspace's token.
+async fn relay_forget(relay_url: &str, relay_token: &str, team_id: &str) {
+    let sent = http()
+        .post(format!("{relay_url}/disconnect"))
+        .timeout(Duration::from_secs(10))
+        .bearer_auth(relay_token)
+        .header("X-Slack-Team-Id", team_id)
+        .send()
+        .await;
+    if let Err(e) = sent {
+        eprintln!("[slack] relay disconnect: {}", red(e.without_url()));
+    }
+}
+
+async fn release_relay(pool: &Pool, cfg: &SlackBridgeConfig) -> Result<(), ApiError> {
+    if cfg.mode != SlackTransportMode::Relay {
+        return Ok(());
+    }
+    if let (Some(token), Some(team), Ok(url)) =
+        (vault_get(pool, RELAY_TOKEN_SECRET).await?, &cfg.team_id, saved_relay_url(cfg))
+    {
+        relay_forget(&url, &token, team).await;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- one-click pairing
+
+#[derive(Debug, Clone)]
+struct PendingPair {
+    state: String,
+    claim_secret: String,
+    relay_url: String,
+    started_at: Instant,
+}
+
+impl SlackBridgeHandle {
+    fn pending(&self) -> std::sync::MutexGuard<'_, Option<PendingPair>> {
+        self.pending_pair.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+async fn oauth_start(handle: &SlackBridgeHandle, relay_url: String) -> Result<Value, ApiError> {
+    let unreachable = |e: reqwest::Error| (502, format!("cannot reach the Slack relay: {}", e.without_url()));
+    let v: Value = http()
+        .post(format!("{relay_url}/pair/start"))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(unreachable)?
+        .json()
+        .await
+        .map_err(unreachable)?;
+    let field = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let (state, claim_secret, authorize_url) = (field("state"), field("claim_secret"), field("authorize_url"));
+    // The link is opened in a browser, so it must stay on the relay that was asked.
+    if state.is_empty() || claim_secret.is_empty() || !authorize_url.starts_with(&format!("{relay_url}/oauth/start?")) {
+        return Err((502, "the Slack relay sent an unexpected answer".into()));
+    }
+    *handle.pending() = Some(PendingPair { state: state.clone(), claim_secret, relay_url, started_at: Instant::now() });
+    Ok(json!({ "authorize_url": authorize_url, "state": state, "expires_in": v["expires_in"] }))
+}
+
+/// Ask the relay for the pairing result. `Err` holds the answer for the UI when there is
+/// nothing to save yet.
+async fn claim_pair(handle: &SlackBridgeHandle) -> Result<(PendingPair, Value), Value> {
+    let Some(p) = handle.pending().clone() else {
+        return Err(json!({ "status": "idle" }));
+    };
+    let fail = |error: &str| {
+        let mut pending = handle.pending();
+        if pending.as_ref().is_some_and(|q| q.state == p.state) {
+            *pending = None;
+        }
+        json!({ "status": "error", "error": error })
+    };
+    if p.started_at.elapsed() > PAIR_TTL {
+        return Err(fail("the sign-in link expired, try again"));
+    }
+    let wait = || json!({ "status": "pending" });
+    let sent = http()
+        .post(format!("{}/pair/claim", p.relay_url))
+        .timeout(Duration::from_secs(15))
+        .json(&json!({ "state": p.state, "claim_secret": p.claim_secret }))
+        .send()
+        .await;
+    let Ok(resp) = sent else { return Err(wait()) };
+    if matches!(resp.status().as_u16(), 400 | 403 | 404) {
+        return Err(fail("the sign-in link expired, try again"));
+    }
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    match v["status"].as_str() {
+        Some("ready") => Ok((p, v)),
+        Some("error") => Err(fail(&red(v["error"].as_str().unwrap_or("Slack sign-in failed")))),
+        _ => Err(wait()),
+    }
+}
+
+/// Fold a finished pairing into the config.
+fn apply_pairing(mut cfg: SlackBridgeConfig, relay_url: &str, v: &Value) -> Result<SlackBridgeConfig, String> {
+    let team = v["team_id"].as_str().filter(|t| valid_id(t, &['T', 'E'])).ok_or("the relay sent no Slack workspace")?;
+    // Member and channel IDs mean nothing in another workspace.
+    if cfg.team_id.as_deref().is_some_and(|old| old != team) {
+        cfg.allowed_user_ids.clear();
+        cfg.channel_map.clear();
+    }
+    if let Some(user) = v["authed_user_id"].as_str().filter(|u| valid_id(u, &['U', 'W'])) {
+        if !cfg.is_allowed(user) {
+            cfg.allowed_user_ids.push(user.to_string());
+        }
+    }
+    cfg.mode = SlackTransportMode::Relay;
+    cfg.relay_url = Some(relay_url.to_string());
+    cfg.team_id = Some(team.to_string());
+    cfg.team_name = v["team_name"].as_str().map(str::to_string);
+    cfg.enabled = true;
+    cfg.memnos_url = None;
+    Ok(cfg)
+}
+
+async fn oauth_poll(ctx: &ServerCtx<'_>) -> Result<Value, ApiError> {
+    // The claim works once: overlapping polls must not race for it.
+    let Ok(_one) = ctx.handle.poll_lock.try_lock() else {
+        return Ok(json!({ "status": "pending" }));
+    };
+    let (pair, v) = match claim_pair(ctx.handle).await {
+        Ok(ready) => ready,
+        Err(answer) => return Ok(answer),
+    };
+    let (bot, relay) = (v["bot_token"].as_str().unwrap_or(""), v["relay_token"].as_str().unwrap_or(""));
+    {
+        let _admin = ctx.handle.admin.lock().await;
+        if ctx.handle.pending().as_ref().map_or(true, |p| p.state != pair.state) {
+            relay_forget(&pair.relay_url, relay, v["team_id"].as_str().unwrap_or("")).await;
+            return Ok(json!({ "status": "idle" }));
+        }
+        *ctx.handle.pending() = None;
+        if !bot.starts_with("xoxb-") || relay.is_empty() {
+            return Ok(json!({ "status": "error", "error": "the relay sent no Slack token" }));
+        }
+        let path = SlackBridgeConfig::path();
+        let cfg = SlackBridgeConfig::load_from(&path).map_err(internal)?;
+        let cfg = apply_pairing(cfg, &pair.relay_url, &v).map_err(|e| (502, e))?;
+        vault_set(ctx.pool, BOT_TOKEN_SECRET, bot).await?;
+        vault_set(ctx.pool, RELAY_TOKEN_SECRET, relay).await?;
+        // An older app-level token belongs to a different Slack app.
+        let c = ctx.pool.get().await.map_err(internal)?;
+        crate::vault::Vault::delete(&c, APP_TOKEN_SECRET).await.map_err(internal)?;
+        cfg.save_to(&path).map_err(internal)?;
+        if let Err((_, e)) = start_in_server(ctx, cfg).await {
+            ctx.handle.stop().await;
+            record_error(&ctx.handle.state, &e);
+        }
+    }
+    let workspace = discover_slack_workspace(bot).await.unwrap_or(Value::Null);
+    Ok(json!({
+        "status": "connected", "slack": status(ctx).await?,
+        "workspace": workspace, "authed_user_id": v["authed_user_id"],
+    }))
+}
+
+// ---------------------------------------------------------------- channel sync
+
+/// Validated, de-duplicated `(namespace, #channel)` pairs from a sync request.
+pub fn parse_sync_targets(body: &Value) -> Result<Vec<(String, String)>, String> {
+    let list = body["channels"].as_array().ok_or("channels must be a list")?;
+    if list.len() > MAX_SYNC_CHANNELS {
+        return Err(format!("sync at most {MAX_SYNC_CHANNELS} channels"));
+    }
+    let mut out: Vec<(String, String)> = vec![];
+    for item in list {
+        let ns = item["namespace"].as_str().unwrap_or("");
+        let ch = item["channel"].as_str().unwrap_or("");
+        if !valid_namespace(ns) {
+            return Err(format!("invalid namespace {ns:?}"));
+        }
+        if !ch.starts_with('#') || ch.contains("/#") {
+            return Err(format!("invalid channel {ch:?}: use #name"));
+        }
+        let ch = crate::control::validate_channel(ch).map_err(|e| format!("{e:?}"))?;
+        let pair = (ns.to_string(), ch);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    Ok(out)
+}
+
+/// A Slack call that waits out a short rate limit.
+async fn slack_patient(api: &str, method: &str, token: &str, body: Value) -> Result<Value, String> {
+    for wait in [3, 10, 30] {
+        match slack_call_at(api, method, token, body.clone()).await {
+            Err(e) if e.ends_with(": ratelimited") => tokio::time::sleep(Duration::from_secs(wait)).await,
+            other => return other,
+        }
+    }
+    slack_call_at(api, method, token, body).await
+}
+
+#[derive(Debug, Default)]
+struct SyncOutcome {
+    channel_map: BTreeMap<String, String>,
+    synced: Vec<Value>,
+    warnings: Vec<String>,
+}
+
+const NEEDS_SCOPES: &str = "your Slack app is missing permissions to manage channels. Press Disconnect, then \
+    Connect with Slack again (self-hosted app: update its manifest and reinstall it)";
+
+/// Make Slack match `desired`. `listed` is the workspace's non-archived channels; when
+/// `complete` is false an unlisted mapped channel is assumed to still exist.
+async fn sync_with_slack(
+    api: &str,
+    bot: &str,
+    cfg: &SlackBridgeConfig,
+    desired: &[(String, String)],
+    listed: &[Value],
+    complete: bool,
+) -> Result<SyncOutcome, String> {
+    let mut out = SyncOutcome::default();
+    let by_name = |name: &str| {
+        listed
+            .iter()
+            .find(|c| c["name"] == name && c["is_archived"] != true && c["is_general"] != true)
+            .and_then(|c| c["id"].as_str())
+    };
+    let mapped = |ns: &str, ch: &str| {
+        cfg.channel_map.keys().find(|id| cfg.mapping(id).is_some_and(|(n, c)| n == ns && c == ch)).cloned()
+    };
+    // Channels kept from earlier syncs are off limits to the others.
+    let mut used: HashSet<String> = desired.iter().filter_map(|(ns, ch)| mapped(ns, ch)).collect();
+    let fatal = |e: &str| e.ends_with(": missing_scope");
+    for (ns, ch) in desired {
+        let previous = mapped(ns, ch);
+        let exists = |id: &String| !complete || listed.iter().any(|c| c["id"] == id.as_str() && c["is_archived"] != true);
+        let mut name = slack_channel_name_for(ns, ch, desired);
+        let mut created = false;
+        let mut found = previous.clone().filter(exists);
+        if found.is_none() {
+            for attempt in [name.clone(), clip(&format!("memnos-{name}"))] {
+                name = attempt;
+                if let Some(id) = by_name(&name) {
+                    if used.insert(id.to_string()) {
+                        out.warnings.push(format!(
+                            "reused the existing Slack channel #{name}: its members can read what is mirrored there"
+                        ));
+                        found = Some(id.to_string());
+                        break;
+                    }
+                }
+                let body = json!({ "name": name, "is_private": false });
+                match slack_patient(api, "conversations.create", bot, body).await {
+                    Ok(v) => {
+                        found = v["channel"]["id"].as_str().map(str::to_string);
+                        used.extend(found.clone());
+                        created = true;
+                        break;
+                    }
+                    Err(e) if e.ends_with(": name_taken") => continue,
+                    Err(e) if fatal(&e) => return Err(NEEDS_SCOPES.to_string()),
+                    Err(e) => {
+                        out.warnings.push(format!("{ch}: {}", red(e)));
+                        break;
+                    }
+                }
+            }
+        }
+        let target = format!("{ns}/{ch}");
+        let Some(id) = found else {
+            out.warnings.push(format!("{ch}: not synced, could not create a Slack channel for it"));
+            if let Some(old) = previous {
+                out.channel_map.insert(old, target);
+            }
+            continue;
+        };
+        if let Err(e) = slack_patient(api, "conversations.join", bot, json!({ "channel": id })).await {
+            if fatal(&e) {
+                return Err(NEEDS_SCOPES.to_string());
+            }
+            // Private channels cannot be joined; the bot is already in the ones it can see.
+            if !["already_in_channel", "is_archived", "method_not_supported_for_channel_type"]
+                .iter()
+                .any(|ok| e.ends_with(ok))
+            {
+                out.warnings.push(format!("{ch}: the bot could not join: {}", red(e)));
+            }
+        }
+        let mut invited = 0;
+        for user in &cfg.allowed_user_ids {
+            let body = json!({ "channel": id, "users": user });
+            match slack_patient(api, "conversations.invite", bot, body).await {
+                Ok(_) => invited += 1,
+                Err(e) if fatal(&e) => return Err(NEEDS_SCOPES.to_string()),
+                Err(e) if ["already_in_channel", "cant_invite_self", "user_not_found"].iter().any(|ok| e.ends_with(ok)) => {}
+                Err(e) => out.warnings.push(format!("{ch}: could not invite {user}: {}", red(e))),
+            }
+        }
+        // A kept channel may have been renamed in Slack since.
+        if let Some(n) = listed.iter().find(|c| c["id"] == id.as_str()).and_then(|c| c["name"].as_str()) {
+            name = n.to_string();
+        }
+        out.synced.push(json!({
+            "namespace": ns, "channel": ch, "slack_channel_id": id,
+            "slack_channel_name": name, "created": created, "invited": invited,
+        }));
+        out.channel_map.insert(id, target);
+    }
+    Ok(out)
+}
+
+/// Slack is called outside the admin lock, like `configure`.
+async fn sync_channels(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiError> {
+    let desired = parse_sync_targets(body).map_err(|e| (400, e))?;
+    let cancels = ctx.handle.cancels.load(Ordering::SeqCst);
+    let path = SlackBridgeConfig::path();
+    let load = || SlackBridgeConfig::load_from(&path).map_err(internal);
+    let bot = vault_get(ctx.pool, BOT_TOKEN_SECRET).await?.ok_or((400, "connect Slack first".to_string()))?;
+    let deadline = tokio::time::Instant::now() + DISCOVER_DEADLINE;
+    let list = |types| {
+        let bot = bot.clone();
+        async move {
+            let q = [("types", types), ("exclude_archived", "true")];
+            slack_pages("conversations.list", &bot, "channels", &q, deadline).await
+        }
+    };
+    let (mut listed, mut error) = list("public_channel,private_channel").await;
+    let complete = error.is_none();
+    if listed.is_empty() && error.is_some() {
+        (listed, error) = list("public_channel").await;
+        if listed.is_empty() {
+            if let Some(e) = error {
+                return Err((502, format!("cannot list Slack channels: {e}")));
+            }
+        }
+    }
+    let cfg = load()?;
+    let out = sync_with_slack(SLACK_API, &bot, &cfg, &desired, &listed, complete).await.map_err(|e| (502, e))?;
+    {
+        let _admin = ctx.handle.admin.lock().await;
+        if ctx.handle.cancels.load(Ordering::SeqCst) != cancels {
+            return Err((409, "cancelled: Slack was stopped or disconnected meanwhile".into()));
+        }
+        let mut cfg = load()?;
+        let mut channel_map = out.channel_map;
+        if body["keep_unlisted"] == true {
+            for (id, target) in &cfg.channel_map {
+                channel_map.entry(id.clone()).or_insert_with(|| target.clone());
+            }
+        }
+        cfg.channel_map = channel_map;
+        cfg.save_to(&path).map_err(internal)?;
+        // A restart re-grants the bridge's namespaces and resubscribes every channel.
+        if cfg.enabled {
+            if let Err((_, e)) = start_in_server(ctx, cfg).await {
+                ctx.handle.stop().await;
+                record_error(&ctx.handle.state, &e);
+            }
+        }
+    }
+    Ok(json!({ "status": status(ctx).await?, "synced": out.synced, "warnings": out.warnings }))
 }
 
 // ---------------------------------------------------------------- workspace discovery
@@ -503,6 +981,8 @@ pub struct SlackBridgeHandle {
     admin: tokio::sync::Mutex<()>,
     /// Counts stop/disconnect, so a `configure` overtaken by one is dropped.
     cancels: std::sync::atomic::AtomicU64,
+    pending_pair: Mutex<Option<PendingPair>>,
+    poll_lock: tokio::sync::Mutex<()>,
     task: tokio::sync::Mutex<Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
 }
 
@@ -687,10 +1167,14 @@ async fn bridge_token(pool: &Pool, cfg: &SlackBridgeConfig) -> Result<String, Ap
 }
 
 async fn start_in_server(ctx: &ServerCtx<'_>, cfg: SlackBridgeConfig) -> Result<(), ApiError> {
-    let app_token = vault_get(ctx.pool, APP_TOKEN_SECRET).await?;
+    let (secret, missing) = match cfg.mode {
+        SlackTransportMode::SocketMode => (APP_TOKEN_SECRET, "add both Slack tokens (Bot and App-Level) first"),
+        SlackTransportMode::Relay => (RELAY_TOKEN_SECRET, "connect with Slack first"),
+    };
+    let app_token = vault_get(ctx.pool, secret).await?;
     let bot_token = vault_get(ctx.pool, BOT_TOKEN_SECRET).await?;
     let (Some(app_token), Some(bot_token)) = (app_token, bot_token) else {
-        return Err((400, "add both Slack tokens (Bot and App-Level) first".into()));
+        return Err((400, missing.into()));
     };
     if cfg.allowed_user_ids.is_empty() {
         return Err((400, "choose at least one allowed Slack user first".into()));
@@ -790,6 +1274,12 @@ pub fn apply_configure(
     if let Some(on) = body["enabled"].as_bool() {
         cfg.enabled = on;
     }
+    // Pasting your own app's tokens means leaving the relay.
+    if !tokens.is_empty() {
+        cfg.mode = SlackTransportMode::SocketMode;
+        cfg.team_id = None;
+        cfg.team_name = None;
+    }
     // This server runs the bridge against itself.
     cfg.memnos_url = None;
     Ok((cfg, tokens))
@@ -801,6 +1291,7 @@ pub fn status_json(
     state: &SlackBridgeRuntimeState,
     has_app_token: bool,
     has_bot_token: bool,
+    has_relay_token: bool,
 ) -> Value {
     let mut v = json!(state);
     if let Some(e) = &state.last_error {
@@ -813,10 +1304,21 @@ pub fn status_json(
         ("channel_map", json!(cfg.channel_map)),
         ("has_app_token", json!(has_app_token)),
         ("has_bot_token", json!(has_bot_token)),
+        ("has_relay_token", json!(has_relay_token)),
+        ("mode", json!(cfg.mode)),
+        ("relay_url", json!(saved_relay_url(cfg).ok())),
+        ("team_id", json!(cfg.team_id)),
+        ("synced_channels", json!(cfg.channel_map.keys().filter_map(|id| cfg.mapping(id)
+            .map(|(namespace, channel)| json!({"slack_channel_id": id, "namespace": namespace, "channel": channel})))
+            .collect::<Vec<_>>())),
         ("manifest_url", json!(render_slack_manifest_url())),
         ("manifest_yaml", json!(render_slack_app_manifest())),
     ] {
         v[k] = x;
+    }
+    // The running bridge reports the name too; the saved one covers a stopped bridge.
+    if v["team_name"].is_null() {
+        v["team_name"] = json!(cfg.team_name);
     }
     v
 }
@@ -826,7 +1328,8 @@ async fn status(ctx: &ServerCtx<'_>) -> Result<Value, ApiError> {
     let c = ctx.pool.get().await.map_err(internal)?;
     let names = crate::vault::Vault::list(&c).await.map_err(internal)?;
     let has = |n: &str| names.iter().any(|s| s.name == n);
-    Ok(status_json(&cfg, &ctx.handle.snapshot(), has(APP_TOKEN_SECRET), has(BOT_TOKEN_SECRET)))
+    let state = ctx.handle.snapshot();
+    Ok(status_json(&cfg, &state, has(APP_TOKEN_SECRET), has(BOT_TOKEN_SECRET), has(RELAY_TOKEN_SECRET)))
 }
 
 fn set_enabled(on: bool) -> Result<SlackBridgeConfig, ApiError> {
@@ -869,9 +1372,15 @@ async fn configure(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiError>
         if ctx.handle.cancels.load(Ordering::SeqCst) != cancels {
             return Err((409, "cancelled: Slack was stopped or disconnected meanwhile".into()));
         }
-        let (cfg, _) = apply_configure(load()?, body).map_err(|e| (400, e))?;
+        let old = load()?;
+        let (cfg, _) = apply_configure(old.clone(), body).map_err(|e| (400, e))?;
         for (name, value) in &tokens {
             vault_set(ctx.pool, name, value).await?;
+        }
+        if old.mode != cfg.mode {
+            release_relay(ctx.pool, &old).await?;
+            let c = ctx.pool.get().await.map_err(internal)?;
+            crate::vault::Vault::delete(&c, RELAY_TOKEN_SECRET).await.map_err(internal)?;
         }
         // Written before (re)starting: the bridge re-reads the allowlist from disk.
         cfg.save_to(&path).map_err(internal)?;
@@ -914,6 +1423,18 @@ pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Valu
             discover_slack_workspace(&bot).await.map_err(|e| (502, e))
         }
         ("configure", true) => configure(&ctx, body).await,
+        ("oauth/start", true) => {
+            let _admin = ctx.handle.admin.lock().await;
+            let cfg = SlackBridgeConfig::load_from(&SlackBridgeConfig::path()).map_err(internal)?;
+            oauth_start(ctx.handle, pairing_relay_url(&cfg).map_err(|e| (400, e))?).await
+        }
+        ("oauth/poll", false) => oauth_poll(&ctx).await,
+        ("oauth/cancel", true) => {
+            let _admin = ctx.handle.admin.lock().await;
+            *ctx.handle.pending() = None;
+            Ok(json!({ "status": "idle" }))
+        }
+        ("sync-channels", true) => sync_channels(&ctx, body).await,
         ("start", true) => {
             let _admin = ctx.handle.admin.lock().await;
             let cfg = SlackBridgeConfig::load_from(&SlackBridgeConfig::path()).map_err(internal)?;
@@ -931,14 +1452,20 @@ pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Valu
         ("disconnect", true) => {
             ctx.handle.cancels.fetch_add(1, Ordering::SeqCst);
             let _admin = ctx.handle.admin.lock().await;
-            set_enabled(false)?;
+            *ctx.handle.pending() = None;
+            let mut cfg = set_enabled(false)?;
             ctx.handle.stop().await;
+            release_relay(ctx.pool, &cfg).await?;
+            cfg.mode = SlackTransportMode::SocketMode;
+            cfg.team_id = None;
+            cfg.team_name = None;
+            cfg.save_to(&SlackBridgeConfig::path()).map_err(internal)?;
             update(&ctx.handle.state, |s| *s = SlackBridgeRuntimeState::default());
             if let Some(t) = vault_get(ctx.pool, BRIDGE_TOKEN_SECRET).await.ok().flatten() {
                 let _ = crate::control::Control::revoke_token(ctx.pool, &t).await;
             }
             let c = ctx.pool.get().await.map_err(internal)?;
-            for name in [APP_TOKEN_SECRET, BOT_TOKEN_SECRET, BRIDGE_TOKEN_SECRET] {
+            for name in [APP_TOKEN_SECRET, BOT_TOKEN_SECRET, RELAY_TOKEN_SECRET, BRIDGE_TOKEN_SECRET] {
                 crate::vault::Vault::delete(&c, name).await.map_err(internal)?;
             }
             status(&ctx).await
@@ -1041,8 +1568,12 @@ async fn memnos_post(
 
 /// Slack reports failures as HTTP 200 with `ok: false`.
 pub async fn slack_call(method: &str, token: &str, body: Value) -> Result<Value, String> {
+    slack_call_at(SLACK_API, method, token, body).await
+}
+
+async fn slack_call_at(api: &str, method: &str, token: &str, body: Value) -> Result<Value, String> {
     let v: Value = http()
-        .post(format!("{SLACK_API}/{method}"))
+        .post(format!("{api}/{method}"))
         .bearer_auth(token)
         .header("Content-Type", "application/json; charset=utf-8")
         .body(body.to_string())
@@ -1104,6 +1635,7 @@ pub struct Bridge {
     pub cfg: SlackBridgeConfig,
     pub memnos_url: String,
     pub memnos_token: String,
+    /// The connection credential: the app-level token, or the relay token in relay mode.
     pub app_token: String,
     pub bot_token: String,
     pub state: SharedState,
@@ -1411,23 +1943,44 @@ impl Bridge {
         self.memnos("/session/register", body).await.map(drop)
     }
 
-    /// One Socket Mode connection; returns when Slack asks for a reconnect or the link drops.
+    /// One connection (to Slack, or to the relay); returns when a reconnect is due or the link drops.
     async fn connect_once(
         &self,
         tx: &tokio::sync::mpsc::Sender<Envelope>,
         backoff: &mut u64,
     ) -> Result<(), String> {
-        let open = slack_call("apps.connections.open", &self.app_token, json!({})).await?;
-        let url = open["url"].as_str().ok_or("slack returned no socket url")?;
-        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(url))
+        let relay = self.cfg.mode == SlackTransportMode::Relay;
+        let request = if relay {
+            relay_request(&self.cfg, &self.app_token)?
+        } else {
+            let open = slack_call("apps.connections.open", &self.app_token, json!({})).await?;
+            let url = open["url"].as_str().ok_or("slack returned no socket url")?;
+            url.into_client_request().map_err(|e| e.to_string())?
+        };
+        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(request))
             .await
             .map_err(|_| "socket connect timed out".to_string())?
-            .map_err(|e| format!("socket connect failed: {e}"))?;
+            .map_err(|e| match e {
+                tungstenite::Error::Http(r) if relay && r.status() == 401 => {
+                    "the Slack relay rejected this connection: connect with Slack again".to_string()
+                }
+                e => format!("socket connect failed: {e}"),
+            })?;
+        // Slack pings every few seconds; the relay only answers, so it is pinged.
+        let mut ping = tokio::time::interval(Duration::from_secs(30));
+        let idle = tokio::time::sleep(Duration::from_secs(90));
+        tokio::pin!(idle);
         loop {
-            // Slack pings every few seconds, so silence means a dead link (e.g. after sleep).
-            let msg = tokio::time::timeout(Duration::from_secs(90), ws.next())
-                .await
-                .map_err(|_| "socket idle".to_string())?;
+            let msg = tokio::select! {
+                msg = ws.next() => msg,
+                // Silence means a dead link (e.g. after sleep).
+                _ = &mut idle => return Err("socket idle".to_string()),
+                _ = ping.tick(), if relay => {
+                    ws.send(Message::Ping(vec![])).await.map_err(|e| e.to_string())?;
+                    continue;
+                }
+            };
+            idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(90));
             let Some(msg) = msg else { return Ok(()) };
             match msg.map_err(|e| e.to_string())? {
                 Message::Text(raw) => {
@@ -1437,7 +1990,8 @@ impl Bridge {
                         Envelope::Other { id } => id.as_ref(),
                         _ => None,
                     };
-                    if let Some(id) = ack {
+                    // The relay already answered Slack's webhook.
+                    if let Some(id) = ack.filter(|_| !relay) {
                         ws.send(Message::Text(ack_json(id))).await.map_err(|e| e.to_string())?;
                     }
                     match env {
@@ -1459,6 +2013,11 @@ impl Bridge {
                 }
                 // The pong itself is queued by the socket library; flush it now.
                 Message::Ping(_) => ws.flush().await.map_err(|e| e.to_string())?,
+                Message::Close(Some(f)) if relay && u16::from(f.code) == 4000 => {
+                    // Reconnecting at once would just take turns with the other side.
+                    *backoff = 60;
+                    return Err("another memnos server connected to this Slack workspace".to_string());
+                }
                 Message::Close(_) => return Ok(()),
                 _ => {}
             }
@@ -1744,7 +2303,7 @@ mod tests {
         };
         assert_eq!(
             list(&y["oauth_config"]["scopes"]["bot"]),
-            ["app_mentions:read", "channels:history", "groups:history", "im:history", "im:read", "chat:write", "commands", "users:read", "channels:read", "groups:read"]
+            ["app_mentions:read", "channels:history", "groups:history", "im:history", "im:read", "chat:write", "commands", "users:read", "channels:read", "groups:read", "channels:manage", "channels:join", "groups:write"]
         );
         assert_eq!(
             list(&y["settings"]["event_subscriptions"]["bot_events"]),
@@ -1820,8 +2379,210 @@ mod tests {
             last_error: Some("bad xoxb-FAKE-FAKE-FAKE".into()),
             ..Default::default()
         };
-        let out = status_json(&c, &state, true, true).to_string();
+        let out = status_json(&c, &state, true, true, true).to_string();
         assert!(!out.contains("xoxb-FAKE"), "{out}");
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn slack_channel_names() {
+        let name = |ns, ch, all: &[(&str, &str)]| slack_channel_name_for(ns, ch, &pairs(all));
+        assert_eq!(name("proj:memnos", "#memnos-dev", &[]), "memnos-dev");
+        assert_eq!(name("proj:a", "#API  Contract!!.v2--", &[]), "api-contract-v2");
+        assert_eq!(name("proj:a", "#general", &[("proj:a", "#general")]), "memnos-general");
+        assert_eq!(name("proj:a", "#random", &[]), "memnos-random");
+        let both = [("proj:payments", "#dev"), ("proj:auth", "#dev")];
+        assert_eq!(name("proj:payments", "#dev", &both), "payments-dev");
+        assert_eq!(name("proj:auth", "#dev", &both), "auth-dev");
+        let general = [("proj:payments", "#general"), ("proj:auth", "#general")];
+        assert_eq!(name("proj:auth", "#general", &general), "memnos-auth-general");
+        let same_tail = [("proj:api", "#dev"), ("team:api", "#dev")];
+        assert_eq!(name("team:api", "#dev", &same_tail), "team-api-dev");
+        let long = format!("#{}", "x".repeat(120));
+        assert_eq!(slack_channel_name_for("proj:a", &long, &[]).len(), 80);
+        assert_eq!(name("proj:a", "#!!!", &[]), "channel");
+    }
+
+    #[test]
+    fn sync_targets_are_validated() {
+        let one = |ns: &str, ch: &str| json!({"channels": [{"namespace": ns, "channel": ch}]});
+        assert_eq!(parse_sync_targets(&one("proj:payments-sync", "#dev")).unwrap(), pairs(&[("proj:payments-sync", "#dev")]));
+        assert!(parse_sync_targets(&json!({"channels": []})).unwrap().is_empty());
+        for bad in [
+            one("secret:slack_bot_token", "#dev"),
+            one("proj:*", "#dev"),
+            one("proj:a", "dev"),
+            one("proj:a", "#has space"),
+            one("", "#dev"),
+            one("proj:a", "secret:x/#dev"),
+            json!({"channels": "#dev"}),
+        ] {
+            assert!(parse_sync_targets(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn relay_urls_and_pairing_config() {
+        assert_eq!(check_relay_url("https://relay.example.test/").unwrap(), "https://relay.example.test");
+        assert!(check_relay_url("http://127.0.0.1:1").is_ok());
+        for bad in ["http://relay.example.test", "ftp://x", "https://u:p@relay.example.test", "nope"] {
+            assert!(check_relay_url(bad).is_err(), "{bad}");
+        }
+        let ready = json!({"team_id": "T0000002", "team_name": "AcmeApp", "authed_user_id": "U0000009"});
+        let mut before = cfg(&["U01234567"]);
+        let after = apply_pairing(before.clone(), DEFAULT_RELAY_URL, &ready).unwrap();
+        assert_eq!(after.mode, SlackTransportMode::Relay);
+        assert_eq!(after.allowed_user_ids, ["U01234567", "U0000009"]);
+        assert!(after.enabled && !after.channel_map.is_empty());
+        before.team_id = Some("T0000001".into());
+        let other = apply_pairing(before, DEFAULT_RELAY_URL, &ready).unwrap();
+        assert_eq!(other.allowed_user_ids, ["U0000009"]);
+        assert!(other.channel_map.is_empty());
+        assert!(apply_pairing(SlackBridgeConfig::default(), DEFAULT_RELAY_URL, &json!({})).is_err());
+        // Old config files keep working.
+        let old: SlackBridgeConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert_eq!(old.mode, SlackTransportMode::SocketMode);
+        let status = status_json(&after, &Default::default(), false, true, true);
+        assert_eq!((status["mode"].as_str(), status["has_relay_token"].as_bool()), (Some("relay"), Some(true)));
+        assert_eq!(status["synced_channels"][0]["channel"], "#api-contract");
+    }
+
+    async fn serve(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn pairing_start_poll_and_cancel() {
+        use axum::routing::post;
+        let answer: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!({"status": "pending"})));
+        let claim = answer.clone();
+        let base: Arc<Mutex<String>> = Default::default();
+        let own = base.clone();
+        let app = axum::Router::new()
+            .route("/pair/start", post(move || async move {
+                let url = format!("{}/oauth/start?state=ab", own.lock().unwrap());
+                axum::Json(json!({"state": "ab", "claim_secret": "s3cret", "authorize_url": url, "expires_in": 300}))
+            }))
+            .route("/pair/claim", post(move || async move { axum::Json(claim.lock().unwrap().clone()) }));
+        let relay = serve(app).await;
+        *base.lock().unwrap() = relay.clone();
+        let handle = SlackBridgeHandle::default();
+        async fn poll(h: &SlackBridgeHandle) -> Value {
+            claim_pair(h).await.map(|(_, v)| v).unwrap_or_else(|v| v)
+        }
+        assert_eq!(poll(&handle).await["status"], "idle");
+        let started = oauth_start(&handle, relay.clone()).await.unwrap();
+        assert!(!started.to_string().contains("s3cret"), "{started}");
+        assert_eq!(poll(&handle).await["status"], "pending");
+        *handle.pending() = None; // what `oauth/cancel` does
+        assert_eq!(poll(&handle).await["status"], "idle");
+        oauth_start(&handle, relay.clone()).await.unwrap();
+        *answer.lock().unwrap() = json!({"status": "error", "error": "access_denied"});
+        assert_eq!(poll(&handle).await["error"], "access_denied");
+        assert!(handle.pending().is_none());
+        // A relay must not send the browser anywhere else.
+        *base.lock().unwrap() = "https://evil.example".into();
+        assert!(oauth_start(&handle, relay).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn channel_sync_creates_reuses_joins_and_invites() {
+        use axum::extract::Path as AxPath;
+        use axum::routing::post;
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+        let log = calls.clone();
+        let app = axum::Router::new().route("/:method", post(
+            move |AxPath(method): AxPath<String>, axum::Json(body): axum::Json<Value>| async move {
+                log.lock().unwrap().push((method.clone(), body.clone()));
+                axum::Json(match (method.as_str(), body["name"].as_str()) {
+                    ("conversations.create", Some("taken")) => json!({"ok": false, "error": "name_taken"}),
+                    ("conversations.create", Some("locked")) => json!({"ok": false, "error": "missing_scope"}),
+                    ("conversations.create", Some(n)) => json!({"ok": true, "channel": {"id": format!("C_{n}")}}),
+                    _ => json!({"ok": true}),
+                })
+            },
+        ));
+        let api = serve(app).await;
+        let mut c = cfg(&["U01234567"]);
+        c.channel_map = BTreeMap::from([("C0KEEP".to_string(), "proj:a/#kept".to_string())]);
+        let listed = [
+            json!({"id": "C0KEEP", "name": "renamed"}),
+            json!({"id": "C0DEV", "name": "dev"}),
+            json!({"id": "C0GEN", "name": "memnos-general", "is_general": true}),
+        ];
+        let desired = pairs(&[("proj:a", "#kept"), ("proj:a", "#dev"), ("proj:a", "#new"), ("proj:a", "#taken")]);
+        let out = sync_with_slack(&api, "xoxb-FAKE", &c, &desired, &listed, true).await.unwrap();
+        assert_eq!(
+            out.channel_map,
+            BTreeMap::from([
+                ("C0KEEP".to_string(), "proj:a/#kept".to_string()),
+                ("C0DEV".to_string(), "proj:a/#dev".to_string()),
+                ("C_new".to_string(), "proj:a/#new".to_string()),
+                ("C_memnos-taken".to_string(), "proj:a/#taken".to_string()),
+            ])
+        );
+        assert_eq!(out.synced[0]["slack_channel_name"], "renamed");
+        assert_eq!(out.synced[2]["created"], true);
+        assert!(out.warnings.iter().any(|w| w.contains("#dev")), "{:?}", out.warnings);
+        let count = |m: &str| calls.lock().unwrap().iter().filter(|(n, _)| n == m).count();
+        assert_eq!((count("conversations.join"), count("conversations.invite")), (4, 4));
+        let err = sync_with_slack(&api, "xoxb-FAKE", &c, &pairs(&[("proj:a", "#locked")]), &[], true).await;
+        assert!(err.unwrap_err().contains("Connect with Slack"));
+    }
+
+    #[tokio::test]
+    async fn relay_socket_authenticates_and_routes_events() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut seen = None;
+            #[allow(clippy::result_large_err)]
+            let record = |req: &Request, res: Response| {
+                let h = |k: &str| req.headers()[k].to_str().unwrap().to_string();
+                seen = Some((req.uri().path().to_string(), h("authorization"), h("x-slack-team-id")));
+                Ok(res)
+            };
+            let mut ws = tokio_tungstenite::accept_hdr_async(tcp, record).await.unwrap();
+            ws.send(Message::Text(r#"{"type":"hello"}"#.into())).await.unwrap();
+            let event = json!({"envelope_id": "e1", "type": "events_api", "payload": {"event": {"type": "app_mention"}}});
+            ws.send(Message::Text(event.to_string())).await.unwrap();
+            ws.close(None).await.unwrap();
+            // Nothing is ACKed back: only control frames may follow.
+            while let Some(Ok(m)) = ws.next().await {
+                assert!(!matches!(m, Message::Text(_)), "{m}");
+            }
+            seen.unwrap()
+        });
+        let mut c = cfg(&["U01234567"]);
+        c.mode = SlackTransportMode::Relay;
+        c.relay_url = Some(url);
+        c.team_id = Some("T0000001".into());
+        let bridge = Bridge {
+            cfg: c,
+            memnos_url: String::new(),
+            memnos_token: String::new(),
+            app_token: "relay-token".into(),
+            bot_token: String::new(),
+            state: SharedState::default(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut backoff = 8;
+        bridge.connect_once(&tx, &mut backoff).await.unwrap();
+        assert_eq!(backoff, 1);
+        assert!(bridge.state.lock().unwrap().connected);
+        assert!(matches!(rx.try_recv(), Ok(Envelope::Events { event, .. }) if event["type"] == "app_mention"));
+        let (path, auth, team) = server.await.unwrap();
+        assert_eq!((path.as_str(), auth.as_str(), team.as_str()), ("/connect", "Bearer relay-token", "T0000001"));
     }
 
     #[tokio::test]

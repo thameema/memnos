@@ -8225,6 +8225,10 @@ mod tests {
             (reqwest::Method::POST, "start"),
             (reqwest::Method::POST, "stop"),
             (reqwest::Method::POST, "disconnect"),
+            (reqwest::Method::POST, "oauth/start"),
+            (reqwest::Method::GET, "oauth/poll"),
+            (reqwest::Method::POST, "oauth/cancel"),
+            (reqwest::Method::POST, "sync-channels"),
         ] {
             let r = client
                 .request(method, format!("{base}/{path}"))
