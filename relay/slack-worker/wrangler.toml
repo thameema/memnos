@@ -1,0 +1,18 @@
+name = "memnos-slack-relay"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+routes = [{ pattern = "relay.memnos.net", custom_domain = true }]
+
+[durable_objects]
+bindings = [
+  { name = "PAIRING_SESSION", class_name = "PairingSession" },
+  { name = "WORKSPACE_RELAY", class_name = "WorkspaceRelay" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PairingSession", "WorkspaceRelay"]
+
+# Secrets (never commit them): `wrangler secret put SLACK_CLIENT_ID`,
+# `wrangler secret put SLACK_CLIENT_SECRET`, `wrangler secret put SLACK_SIGNING_SECRET`.
