@@ -36,7 +36,7 @@
           ${navLinksHtml}
         </nav>
         <div class="site-actions">
-          <a href="https://github.com/thameema/memnos/releases/latest" class="site-dl-pill" data-memnos-dl="auto" title="Download MEMNOS Desktop App">
+          <a href="https://relay.memnos.net/download/macos?src=nav" class="site-dl-pill" data-memnos-dl="auto" data-memnos-src="nav" title="Download MEMNOS Desktop App">
             <img src="media/memnos-logo.svg" alt="" width="20" height="20" aria-hidden="true" />
             <span>Download App</span>
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -56,7 +56,7 @@
     <div class="mobile-drawer" id="mobileDrawer" aria-hidden="true">
       <a href="index.html">Home</a>
       ${navLinksHtml}
-      <a href="https://github.com/thameema/memnos/releases/latest" data-memnos-dl="auto">Download MEMNOS App</a>
+      <a href="https://relay.memnos.net/download/macos?src=nav" data-memnos-dl="auto" data-memnos-src="nav">Download MEMNOS App</a>
       <a href="pricing.html#cloud-access" style="color: var(--accent);">Request early access</a>
     </div>
   `;
@@ -142,51 +142,75 @@
     });
   }
 
-  // Auto-detect OS & resolve latest MEMNOS.app release installers across all download CTAs.
+  // Auto-detect OS, route downloads through the zero-404 tracked redirector, and fire GA4 events.
   const FALLBACK_VER = "0.3.3";
-  const RELEASE_BASE = "https://github.com/thameema/memnos/releases";
+  const DL_RELAY = "https://relay.memnos.net/download";
   const ua = (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || "").toLowerCase();
   const detectedOs = ua.includes("win") ? "windows" : (ua.includes("linux") && !ua.includes("android")) ? "linux" : "macos";
+  let liveVersion = FALLBACK_VER;
 
-  function applyDownloadUrls(ver, assetsByOs) {
+  const labels = {
+    macos: "macOS (.dmg)",
+    linux: "Linux (.deb)",
+    windows: "Windows (.zip)",
+  };
+  const exts = { macos: "dmg", linux: "deb", windows: "zip" };
+
+  function applyDownloadLinks(ver) {
     const cleanVer = String(ver || FALLBACK_VER).replace(/^v/, "");
-    const urls = {
-      macos: assetsByOs?.macos || `${RELEASE_BASE}/download/v${cleanVer}/MEMNOS-${cleanVer}-darwin-arm64.dmg`,
-      linux: assetsByOs?.linux || `${RELEASE_BASE}/download/v${cleanVer}/memnos-${cleanVer}-linux-amd64.deb`,
-      windows: assetsByOs?.windows || `${RELEASE_BASE}/latest/download/memnos-windows-amd64.zip`,
-    };
-    const labels = {
-      macos: "macOS (.dmg)",
-      linux: "Linux (.deb)",
-      windows: "Windows (.zip)",
-    };
+    liveVersion = cleanVer;
     document.querySelectorAll("[data-memnos-ver]").forEach((el) => {
       el.textContent = `v${cleanVer}`;
     });
     document.querySelectorAll("[data-memnos-dl]").forEach((el) => {
       const target = el.getAttribute("data-memnos-dl");
       const os = target === "auto" ? detectedOs : target;
-      if (urls[os]) el.setAttribute("href", urls[os]);
+      const src = el.getAttribute("data-memnos-src") || (pageKey === "desktop.html" ? "desktop" : "web");
+      if (labels[os]) {
+        el.setAttribute("href", `${DL_RELAY}/${os}?src=${encodeURIComponent(src)}`);
+        el.setAttribute("data-resolved-os", os);
+      }
       const prefix = el.getAttribute("data-memnos-dl-label");
       const textEl = el.querySelector("[data-memnos-dl-text]");
-      if (target === "auto" && textEl && prefix) {
+      if (target === "auto" && textEl && prefix && labels[os]) {
         textEl.textContent = prefix === "Download for" ? `Download for ${labels[os]}` : `${prefix} (${labels[os]})`;
       }
     });
   }
 
-  applyDownloadUrls(FALLBACK_VER, null);
+  applyDownloadLinks(FALLBACK_VER);
 
-  fetch("https://api.github.com/repos/thameema/memnos/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
+  // Track download clicks in Google Analytics (GA4) in addition to server-side country/OS telemetry.
+  document.querySelectorAll("[data-memnos-dl]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const os = el.getAttribute("data-resolved-os") || detectedOs;
+      const src = el.getAttribute("data-memnos-src") || (pageKey === "desktop.html" ? "desktop" : "web");
+      if (typeof window.gtag === "function") {
+        window.gtag("event", "file_download", {
+          file_name: `memnos-${liveVersion}-${os}.${exts[os] || "bin"}`,
+          file_extension: exts[os] || "bin",
+          link_url: el.getAttribute("href") || "",
+          platform: os,
+          version: `v${liveVersion}`,
+          source: src,
+        });
+        window.gtag("event", "memnos_app_download", {
+          platform: os,
+          version: `v${liveVersion}`,
+          source: src,
+        });
+      }
+    });
+  });
+
+  // Update displayed version badge from the newest release that actually has desktop installers uploaded.
+  fetch("https://api.github.com/repos/thameema/memnos/releases?per_page=5", { headers: { Accept: "application/vnd.github+json" } })
     .then((r) => (r.ok ? r.json() : null))
-    .then((rel) => {
-      if (!rel || !rel.tag_name || !Array.isArray(rel.assets)) return;
-      const find = (re) => rel.assets.find((a) => re.test(a.name || ""))?.browser_download_url;
-      applyDownloadUrls(rel.tag_name, {
-        macos: find(/\.dmg$/i),
-        linux: find(/\.deb$/i),
-        windows: find(/windows.*\.zip$/i),
-      });
+    .then((rels) => {
+      if (!Array.isArray(rels)) return;
+      const re = detectedOs === "windows" ? /windows.*\.zip$/i : detectedOs === "linux" ? /\.deb$/i : /\.dmg$/i;
+      const ready = rels.find((r) => !r.draft && !r.prerelease && Array.isArray(r.assets) && r.assets.some((a) => re.test(a.name || "")));
+      if (ready?.tag_name) applyDownloadLinks(ready.tag_name);
     })
     .catch(() => {});
 
@@ -197,6 +221,9 @@
       const orig = btn.textContent;
       navigator.clipboard.writeText(cmd).then(() => {
         btn.textContent = "Copied!";
+        if (typeof window.gtag === "function") {
+          window.gtag("event", "memnos_brew_copy", { version: `v${liveVersion}` });
+        }
         setTimeout(() => { btn.textContent = orig; }, 1600);
       }).catch(() => {});
     });

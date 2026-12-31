@@ -4,7 +4,7 @@ import { createHmac } from "node:crypto";
 import * as entry from "../src/index.js";
 import { escapeHtml, safeEqual, sha256Hex, verifySlackSignature } from "../src/lib.js";
 
-const { default: worker, PairingSession, WorkspaceRelay } = entry;
+const { default: worker, DownloadStats, PairingSession, WorkspaceRelay } = entry;
 
 const ORIGIN = "https://relay.example.test";
 const SECRET = "test-signing-secret";
@@ -45,9 +45,10 @@ function namespace(Class, env) {
 }
 
 function setup() {
-  const env = { SLACK_CLIENT_ID: "111.222", SLACK_CLIENT_SECRET: "shh", SLACK_SIGNING_SECRET: SECRET };
+  const env = { SLACK_CLIENT_ID: "111.222", SLACK_CLIENT_SECRET: "shh", SLACK_SIGNING_SECRET: SECRET, STATS_API_KEY: "stats-secret" };
   env.PAIRING_SESSION = namespace(PairingSession, env);
   env.WORKSPACE_RELAY = namespace(WorkspaceRelay, env);
+  env.DOWNLOAD_STATS = namespace(DownloadStats, env);
   const pending = [];
   const ctx = { waitUntil: (p) => pending.push(p) };
   const call = async (path, init) => {
@@ -96,7 +97,7 @@ test("escaping and constant-time comparison", () => {
 });
 
 test("the entry module exports only what the Workers runtime accepts", () => {
-  assert.deepEqual(Object.keys(entry).sort(), ["PairingSession", "WorkspaceRelay", "default"]);
+  assert.deepEqual(Object.keys(entry).sort(), ["DownloadStats", "PairingSession", "WorkspaceRelay", "default"]);
 });
 
 /** Slack's side of the sign-in: the code exchange and `users.info`. */
@@ -277,4 +278,42 @@ test("healthz and unknown routes", async () => {
   const { call } = setup();
   assert.deepEqual(await (await call("/healthz")).json(), { ok: true, service: "memnos-slack-relay" });
   assert.equal((await call("/nope")).status, 404);
+});
+
+test("download redirector skips incomplete release, records country/os stats, and protects /stats/downloads", async (t) => {
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json([
+      { tag_name: "v0.3.4", draft: false, prerelease: false, assets: [] },
+      {
+        tag_name: "v0.3.3",
+        draft: false,
+        prerelease: false,
+        assets: [
+          { name: "MEMNOS-0.3.3-darwin-arm64.dmg", browser_download_url: "https://github.com/thameema/memnos/releases/download/v0.3.3/MEMNOS-0.3.3-darwin-arm64.dmg" },
+          { name: "memnos-0.3.3-linux-amd64.deb", browser_download_url: "https://github.com/thameema/memnos/releases/download/v0.3.3/memnos-0.3.3-linux-amd64.deb" },
+        ],
+      },
+    ]),
+  );
+  const { call } = setup();
+  const res = await call("/download/macos?src=hero");
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get("location"), "https://github.com/thameema/memnos/releases/download/v0.3.3/MEMNOS-0.3.3-darwin-arm64.dmg");
+
+  // HEAD does not increment stats
+  const head = await call("/download/linux?src=readme", { method: "HEAD" });
+  assert.equal(head.status, 302);
+
+  // /stats/downloads requires STATS_API_KEY
+  assert.equal((await call("/stats/downloads")).status, 401);
+  assert.equal((await call("/stats/downloads", { headers: { authorization: "Bearer wrong" } })).status, 401);
+
+  const statsRes = await call("/stats/downloads", { headers: { authorization: "Bearer stats-secret" } });
+  assert.equal(statsRes.status, 200);
+  const stats = await statsRes.json();
+  assert.equal(stats.total, 1);
+  assert.equal(stats.by_platform.macos, 1);
+  assert.equal(stats.by_version["v0.3.3"], 1);
+  assert.equal(stats.by_source.hero, 1);
+  assert.equal(stats.by_country.XX, 1);
 });

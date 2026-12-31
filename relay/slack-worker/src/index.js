@@ -14,6 +14,64 @@ const MAX_CODE_ATTEMPTS = 5;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const HEX64 = /^[0-9a-f]{64}$/;
 const TEAM_ID = /^[A-Z0-9]{2,32}$/;
+const DL_RELEASES_API = "https://api.github.com/repos/thameema/memnos/releases?per_page=8";
+const DL_FALLBACK_URL = "https://github.com/thameema/memnos/releases/latest";
+const DL_CACHE_TTL_SEC = 180;
+const DL_PATTERNS = {
+  macos: /\.dmg$/i,
+  linux: /\.deb$/i,
+  windows: /windows.*\.zip$/i,
+};
+const sanitizeSrc = (v) => {
+  const clean = String(v || "direct").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24);
+  return clean || "direct";
+};
+
+async function resolveLatestAsset(platform) {
+  const re = DL_PATTERNS[platform];
+  if (!re) return null;
+  const cacheKey = new Request("https://relay.memnos.net/__internal/releases-cache");
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  let releases = null;
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) releases = await cached.json().catch(() => null);
+  }
+  if (!Array.isArray(releases)) {
+    const res = await fetch(DL_RELEASES_API, {
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "memnos-download-relay/1.0" },
+    }).catch(() => null);
+    if (res?.ok) {
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data)) {
+        releases = data
+          .filter((r) => !r.draft && !r.prerelease)
+          .map((r) => ({
+            tag: String(r.tag_name || ""),
+            assets: (Array.isArray(r.assets) ? r.assets : []).map((a) => ({
+              name: String(a.name || ""),
+              url: String(a.browser_download_url || ""),
+            })),
+          }));
+        if (cache) {
+          await cache.put(
+            cacheKey,
+            new Response(JSON.stringify(releases), {
+              headers: { "content-type": "application/json", "cache-control": `public, max-age=${DL_CACHE_TTL_SEC}` },
+            }),
+          );
+        }
+      }
+    }
+  }
+  if (Array.isArray(releases)) {
+    for (const rel of releases) {
+      const hit = rel.assets.find((a) => re.test(a.name) && a.url.startsWith("https://github.com/thameema/memnos/releases/download/"));
+      if (hit) return { url: hit.url, version: rel.tag, file: hit.name };
+    }
+  }
+  return { url: DL_FALLBACK_URL, version: "latest", file: "releases" };
+}
 
 const isHex64 = (v) => typeof v === "string" && HEX64.test(v);
 const randomHex = () => hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -67,6 +125,46 @@ export default {
     switch (route) {
       case "GET /healthz":
         return json({ ok: true, service: "memnos-slack-relay" });
+      case "GET /download/macos":
+      case "GET /download/linux":
+      case "GET /download/windows":
+      case "HEAD /download/macos":
+      case "HEAD /download/linux":
+      case "HEAD /download/windows": {
+        const platform = url.pathname.slice("/download/".length);
+        const resolved = await resolveLatestAsset(platform);
+        if (!resolved) return json({ error: "not found" }, 404);
+        if (request.method === "GET" && env.DOWNLOAD_STATS) {
+          const cf = request.cf || {};
+          const event = {
+            ts: new Date().toISOString(),
+            platform,
+            version: resolved.version,
+            source: sanitizeSrc(url.searchParams.get("src")),
+            country: String(cf.country || "XX").slice(0, 8),
+            region: String(cf.region || "").slice(0, 48),
+            city: String(cf.city || "").slice(0, 48),
+          };
+          ctx.waitUntil(
+            stubFor(env.DOWNLOAD_STATS, "global").fetch(`${url.origin}/record`, {
+              method: "POST",
+              body: JSON.stringify(event),
+            }).catch(() => {}),
+          );
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { location: resolved.url, "cache-control": "no-store" },
+        });
+      }
+      case "GET /stats/downloads": {
+        if (!env.STATS_API_KEY) return json({ error: "stats not configured" }, 503);
+        const token = /^Bearer (.+)$/.exec(request.headers.get("authorization") || "");
+        if (!token || !safeEqual(await sha256Hex(token[1]), await sha256Hex(env.STATS_API_KEY))) {
+          return json({ error: "unauthorized" }, 401);
+        }
+        return stubFor(env.DOWNLOAD_STATS, "global").fetch(request);
+      }
       case "POST /pair/start": {
         // shortcut: unauthenticated; add a Cloudflare rate-limiting rule if it gets abused.
         const state = randomHex();
@@ -345,5 +443,94 @@ export class WorkspaceRelay {
     } catch {
       // already closed
     }
+  }
+}
+
+/**
+ * Aggregate download telemetry (zero IPs, zero PII) keyed by a single "global" instance.
+ * Records counts by country, region, platform, version, source, and day.
+ */
+export class DownloadStats {
+  constructor(state) {
+    this.ctx = state;
+  }
+
+  async load() {
+    return (await this.ctx.storage.get("stats")) || {
+      total: 0,
+      by_platform: {},
+      by_country: {},
+      by_region: {},
+      by_version: {},
+      by_source: {},
+      by_day: {},
+      recent: [],
+    };
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/record") {
+      const ev = await request.json().catch(() => null);
+      if (!ev || typeof ev.platform !== "string") return json({ error: "bad request" }, 400);
+      const s = await this.load();
+      const bump = (map, key) => {
+        if (!key) return;
+        map[key] = (map[key] || 0) + 1;
+      };
+      s.total += 1;
+      bump(s.by_platform, ev.platform);
+      bump(s.by_country, ev.country || "XX");
+      if (ev.region) bump(s.by_region, `${ev.country || "XX"}/${ev.region}`);
+      bump(s.by_version, ev.version || "unknown");
+      bump(s.by_source, ev.source || "direct");
+      const day = String(ev.ts || new Date().toISOString()).slice(0, 10);
+      bump(s.by_day, day);
+      const days = Object.keys(s.by_day).sort();
+      while (days.length > 365) delete s.by_day[days.shift()];
+      s.recent.unshift({
+        ts: ev.ts,
+        country: ev.country || "XX",
+        city: ev.city || "",
+        platform: ev.platform,
+        version: ev.version || "unknown",
+        source: ev.source || "direct",
+      });
+      if (s.recent.length > 50) s.recent.length = 50;
+      await this.ctx.storage.put("stats", s);
+      return json({ ok: true, total: s.total });
+    }
+    if (request.method === "GET") {
+      const s = await this.load();
+      const sortEntries = (obj) =>
+        Object.fromEntries(Object.entries(obj).sort((a, b) => b[1] - a[1]));
+      const out = {
+        total: s.total,
+        by_platform: sortEntries(s.by_platform),
+        by_country: sortEntries(s.by_country),
+        by_region: sortEntries(s.by_region),
+        by_version: sortEntries(s.by_version),
+        by_source: sortEntries(s.by_source),
+        by_day: s.by_day,
+        recent: s.recent,
+      };
+      if (url.searchParams.get("format") === "text") {
+        const fmt = (obj) => Object.entries(obj).map(([k, v]) => `  ${k}: ${v}`).join("\n") || "  (none)";
+        const text = [
+          `MEMNOS App Downloads — Total: ${out.total}`,
+          "",
+          "By Platform:", fmt(out.by_platform),
+          "",
+          "By Country:", fmt(out.by_country),
+          "",
+          "By Version:", fmt(out.by_version),
+          "",
+          "By Source:", fmt(out.by_source),
+        ].join("\n");
+        return new Response(text + "\n", { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+      }
+      return json(out);
+    }
+    return json({ error: "not found" }, 404);
   }
 }
