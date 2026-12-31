@@ -51,7 +51,7 @@ To use your own relay, set `MEMNOS_SLACK_RELAY_URL` for both the memnos server a
 
 ### Self-hosted private app (no relay)
 
-Open **Advanced** and follow the three steps to create your own Slack app and paste its App-Level (`xapp-`) and Bot (`xoxb-`) tokens. memnos then connects to Slack directly over Socket Mode.
+Open **Advanced** and follow the three steps to create your own Slack app and paste its App-Level (`xapp-`) and Bot (`xoxb-`) tokens. Then press **Save Access Settings** and **Start**: memnos connects to Slack directly over Socket Mode.
 
 ### Notes
 

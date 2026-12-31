@@ -4563,6 +4563,7 @@ function pollSlackPair(pair) {
     if (slackUi.pair !== pair) return;
     if (res.status === "awaiting_code") {
       $("#slack-pair-hint").textContent = `✓ Approved ${res.team_name || "Slack"}. Paste your 6-character code below.`;
+      $("#slack-pair-link").hidden = true; // the sign-in link is spent
     }
     if (res.status === "pending" || res.status === "awaiting_code") return pollSlackPair(pair);
     endSlackPair();
@@ -4607,6 +4608,7 @@ $("#slack-connect").addEventListener("click", (ev) => slackRun(ev.currentTarget,
   slackUi.pair = { url: res.authorize_url, until: Date.now() + 300000, timer: null };
   $("#slack-code").value = "";
   $("#slack-pair-hint").textContent = "Approve Memnos in your browser…";
+  $("#slack-pair-link").hidden = false;
   renderSlackStatus(slackUi.status);
   pollSlackPair(slackUi.pair);
   if (popup) popup.location = res.authorize_url;
