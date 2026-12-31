@@ -36,7 +36,7 @@ MEMNOS_BIND=100.64.0.2 memnos start
 
 ## Mobile (Slack)
 
-Admins connect Slack from **Settings → Mobile (Slack)**, with no commands or config files:
+Admins with write access connect Slack from **Settings → Mobile (Slack)**, with no commands or config files:
 
 1. **Open Slack (Pre-Filled App)**, create the app, install it, and generate an App-Level Token with `connections:write`.
 2. Paste the Bot Token and App-Level Token, then **Verify & Load Workspace**. Tokens go to the encrypted secret vault.

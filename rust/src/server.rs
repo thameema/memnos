@@ -2611,8 +2611,9 @@ async fn workspace_api_handler(
 
     // One gate for every Slack route: tokens and allowlist are admin-only.
     if let Some(action) = sub.strip_prefix("slack/") {
-        if !Control::is_admin(&st.pool, pid).await.unwrap_or(false) {
-            return json_resp(StatusCode::FORBIDDEN, json!({ "error": "admin role required for Slack setup" }));
+        // Write-admin: a read-only `*` grant must not allowlist itself into write access.
+        if !Control::is_write_admin(&st.pool, pid).await.unwrap_or(false) {
+            return json_resp(StatusCode::FORBIDDEN, json!({ "error": "write-admin role required for Slack setup" }));
         }
         let post = method == Method::POST;
         if !post && method != Method::GET {
@@ -8169,6 +8170,10 @@ mod tests {
             tokens.push(Control::mint_token(&pool, pid, None, Some(1)).await.unwrap());
             pids.push(pid);
         }
+        let reader = Control::create_principal(&pool, &format!("slack-test-reader-{id}"), "agent").await.unwrap();
+        Control::grant(&pool, reader, "*", true, false).await.unwrap();
+        tokens.push(Control::mint_token(&pool, reader, None, Some(1)).await.unwrap());
+        pids.push(reader);
         // A stored token must never come back out of `status`.
         env::set_var("MEMNOS_SECRET_KEY", crate::vault::Vault::keygen());
         let c = pool.get().await.unwrap();
@@ -8229,6 +8234,10 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN, "{path}");
         }
+        for (method, path) in [(reqwest::Method::GET, "status"), (reqwest::Method::POST, "configure")] {
+            let r = client.request(method, format!("{base}/{path}")).bearer_auth(&tokens[2]).send().await.unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN, "read-only admin: {path}");
+        }
         let r = client.get(format!("{base}/status")).bearer_auth(&tokens[0]).send().await.unwrap();
         assert_eq!(r.status(), reqwest::StatusCode::OK);
         let body = r.text().await.unwrap();
@@ -8237,7 +8246,7 @@ mod tests {
         for pid in pids {
             Control::delete_principal(&db, pid, 0).await.unwrap();
         }
-srv.abort();
+        srv.abort();
     }
 
     #[tokio::test]

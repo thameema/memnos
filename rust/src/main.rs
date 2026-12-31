@@ -6768,12 +6768,19 @@ async fn run_slack(verb: SlackVerb, cfg: &Config) -> Result<(), String> {
                 .await
                 .ok_or("no Slack bot token: run `memnos slack setup --bot-token xoxb-...`")?;
             // A server on this database may already be running the bridge itself.
-            let _lock = match build_pool(&dsn(cfg), 1) {
-                Ok(pool) => match slack::try_bridge_lock(&pool).await {
-                    Ok(None) => return Err("a Slack bridge is already running (in `memnos serve` or another `slack start`)".to_string()),
-                    Ok(lock) => lock,
-                    Err(_) => None,
-                },
+            let has_database = cfg.dsn.is_some() || env::var_os("MEMNOS_DSN").is_some();
+            let locked = match build_pool(&dsn(cfg), 1) {
+                Ok(pool) => slack::try_bridge_lock(&pool).await,
+                Err(e) => Err(e),
+            };
+            let lock = match locked {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return Err("a Slack bridge is already running (in `memnos serve` or another `slack start`)".to_string()),
+                Err(e) if has_database => {
+                    let e = memnos_core::redact::redact(&e).0;
+                    return Err(format!("cannot check for another running Slack bridge, is Postgres up? {e}"));
+                }
+                // No database here: nothing on this machine can be running a second bridge.
                 Err(_) => None,
             };
             let bridge = slack::Bridge {
@@ -6784,7 +6791,23 @@ async fn run_slack(verb: SlackVerb, cfg: &Config) -> Result<(), String> {
                 bot_token,
                 state: Default::default(),
             };
-            slack::run_slack_bridge(bridge, slack::shutdown_signal()).await?;
+            let mut lost = false;
+            let shutdown = async {
+                let watch_lock = async {
+                    match &lock {
+                        Some(lock) => slack::lock_lost(lock).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = slack::shutdown_signal() => {}
+                    _ = watch_lock => lost = true,
+                }
+            };
+            slack::run_slack_bridge(bridge, shutdown).await?;
+            if lost {
+                return Err("lost the database lock: restart `memnos slack start`".to_string());
+            }
         }
     }
     Ok(())

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -355,8 +356,17 @@ async fn slack_get(method: &str, token: &str, query: &[(&str, &str)]) -> Result<
     }
 }
 
-/// Every item under `key` across all pages.
-async fn slack_pages(method: &str, token: &str, key: &str, query: &[(&str, &str)]) -> Result<Vec<Value>, String> {
+/// Longest discovery may take; the setup UI gives up on the whole request after 60s.
+const DISCOVER_DEADLINE: Duration = Duration::from_secs(25);
+
+/// Every item under `key` across all pages. A failed page keeps what came before it.
+async fn slack_pages(
+    method: &str,
+    token: &str,
+    key: &str,
+    query: &[(&str, &str)],
+    deadline: tokio::time::Instant,
+) -> (Vec<Value>, Option<String>) {
     let (mut out, mut cursor) = (vec![], String::new());
     // shortcut: 25 pages (5000 items); add search-as-you-type for bigger workspaces.
     for _ in 0..25 {
@@ -365,14 +375,18 @@ async fn slack_pages(method: &str, token: &str, key: &str, query: &[(&str, &str)
         if !cursor.is_empty() {
             q.push(("cursor", &cursor));
         }
-        let v = slack_get(method, token, &q).await?;
+        let v = match tokio::time::timeout_at(deadline, slack_get(method, token, &q)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return (out, Some(red(e))),
+            Err(_) => return (out, Some(format!("slack {method}: timed out"))),
+        };
         out.extend(v[key].as_array().cloned().unwrap_or_default());
         cursor = v["response_metadata"]["next_cursor"].as_str().unwrap_or("").to_string();
         if cursor.is_empty() {
             break;
         }
     }
-    Ok(out)
+    (out, None)
 }
 
 /// Human, active members only.
@@ -405,28 +419,33 @@ pub fn parse_channels(channels: &[Value]) -> Vec<Value> {
 
 /// Names for the setup UI. A missing scope yields an empty list and a warning, not a failure.
 pub async fn discover_slack_workspace(bot_token: &str) -> Result<Value, String> {
-    let auth = slack_call("auth.test", bot_token, json!({})).await?;
+    let deadline = tokio::time::Instant::now() + DISCOVER_DEADLINE;
+    let auth = tokio::time::timeout_at(deadline, slack_call("auth.test", bot_token, json!({})))
+        .await
+        .map_err(|_| "slack auth.test: timed out".to_string())?
+        .map_err(red)?;
     let mut warnings = vec![];
-    let users = match slack_pages("users.list", bot_token, "members", &[]).await {
-        Ok(m) => parse_users(&m),
-        Err(e) => {
-            warnings.push(e);
-            vec![]
-        }
-    };
+    let (users, err) = slack_pages("users.list", bot_token, "members", &[], deadline).await;
+    warnings.extend(err);
     let list = |types| async move {
         let q = [("types", types), ("exclude_archived", "true")];
-        slack_pages("conversations.list", bot_token, "channels", &q).await
+        slack_pages("conversations.list", bot_token, "channels", &q, deadline).await
     };
-    let mut channels = list("public_channel,private_channel").await;
-    if let Err(e) = &channels {
-        warnings.push(e.clone());
-        channels = list("public_channel").await;
+    let (mut channels, err) = list("public_channel,private_channel").await;
+    if let Some(e) = err {
+        warnings.push(format!("private channels may be missing: {e}"));
+        // Nothing at all usually means no `groups:read`: public channels alone still work.
+        if channels.is_empty() {
+            let (public, err) = list("public_channel").await;
+            channels = public;
+            warnings.extend(err);
+        }
     }
+    let users = parse_users(&users);
     Ok(json!({
         "team_name": auth["team"], "bot_name": auth["user"], "bot_user_id": auth["user_id"],
         "users": users,
-        "channels": parse_channels(&channels.unwrap_or_default()),
+        "channels": parse_channels(&channels),
         "warnings": warnings,
     }))
 }
@@ -448,8 +467,13 @@ fn update(state: &SharedState, f: impl FnOnce(&mut SlackBridgeRuntimeState)) {
     f(&mut state.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Error text on its way to a log or a client.
+fn red(e: impl std::fmt::Display) -> String {
+    crate::redact::redact(&e.to_string()).0
+}
+
 fn record_error(state: &SharedState, e: &str) {
-    update(state, |s| s.last_error = Some(crate::redact::redact(e).0));
+    update(state, |s| s.last_error = Some(red(e)));
 }
 
 /// Database-wide "one bridge at a time": two servers overlap during a zero-downtime restart.
@@ -475,6 +499,10 @@ async fn stopped(mut rx: watch::Receiver<bool>) {
 #[derive(Default)]
 pub struct SlackBridgeHandle {
     pub state: SharedState,
+    /// Held by everything that changes `slack.json`, the tokens or the running bridge.
+    admin: tokio::sync::Mutex<()>,
+    /// Counts stop/disconnect, so a `configure` overtaken by one is dropped.
+    cancels: std::sync::atomic::AtomicU64,
     task: tokio::sync::Mutex<Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
 }
 
@@ -519,29 +547,47 @@ async fn stop_task(task: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()
     }
 }
 
+/// Resolves once the lock's connection stops answering: Postgres has then released the lock.
+pub async fn lock_lost(lock: &deadpool_postgres::ClientWrapper) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let ping = tokio::time::timeout(Duration::from_secs(5), lock.simple_query("SELECT 1")).await;
+        if !matches!(ping, Ok(Ok(_))) {
+            return;
+        }
+    }
+}
+
 async fn supervise(bridge: Bridge, pool: Pool, rx: watch::Receiver<bool>) {
     let state = bridge.state.clone();
     let mut backoff = 2;
-    let _lock = loop {
-        match try_bridge_lock(&pool).await {
-            Ok(Some(lock)) => break lock,
-            Ok(None) => record_error(&state, "waiting for another running Slack bridge to stop"),
-            Err(e) => record_error(&state, &e),
-        }
-        tokio::select! {
-            _ = stopped(rx.clone()) => return,
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-        }
-    };
     loop {
-        match run_slack_bridge(bridge.clone(), stopped(rx.clone())).await {
-            Ok(()) => return,
-            Err(e) => {
-                eprintln!("[slack] {e}; restarting in {backoff}s");
-                record_error(&state, &e);
-                update(&state, |s| s.connected = false);
+        let lock = loop {
+            match try_bridge_lock(&pool).await {
+                Ok(Some(lock)) => break lock,
+                Ok(None) => record_error(&state, "waiting for another running Slack bridge to stop"),
+                Err(e) => record_error(&state, &e),
             }
-        }
+            tokio::select! {
+                _ = stopped(rx.clone()) => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        };
+        let shutdown = async {
+            tokio::select! {
+                _ = stopped(rx.clone()) => {}
+                _ = lock_lost(&lock) => {}
+            }
+        };
+        let error = match run_slack_bridge(bridge.clone(), shutdown).await {
+            Ok(()) if *rx.borrow() => return,
+            Ok(()) => "lost the database lock".to_string(),
+            Err(e) => e,
+        };
+        eprintln!("[slack] {}; restarting in {backoff}s", red(&error));
+        record_error(&state, &error);
+        update(&state, |s| s.connected = false);
+        drop(lock);
         tokio::select! {
             _ = stopped(rx.clone()) => return,
             _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
@@ -606,8 +652,9 @@ async fn bridge_token(pool: &Pool, cfg: &SlackBridgeConfig) -> Result<String, Ap
     use crate::control::Control;
     let mut namespaces = BTreeSet::from([cfg.default_namespace.clone()]);
     namespaces.extend(cfg.channel_map.keys().filter_map(|id| cfg.mapping(id)).map(|(ns, _)| ns));
-    if namespaces.iter().any(|n| n.contains('*')) {
-        return Err((400, "wildcard namespaces are not allowed for the Slack bridge".into()));
+    // `slack.json` may have been written by the CLI, so check again before granting.
+    if !namespaces.iter().all(|n| valid_namespace(n)) {
+        return Err((400, "wildcard and secret namespaces are not allowed for the Slack bridge".into()));
     }
     let pid = Control::create_principal(pool, PRINCIPAL, "agent").await.map_err(|e| internal(format!("{e:?}")))?;
     let keep: Vec<&String> = namespaces.iter().collect();
@@ -657,6 +704,7 @@ async fn start_in_server(ctx: &ServerCtx<'_>, cfg: SlackBridgeConfig) -> Result<
 /// Server boot: resume an enabled bridge. A config pointing at a remote server belongs
 /// to `memnos slack start`, not to this one.
 pub async fn autostart(ctx: ServerCtx<'_>) {
+    let _admin = ctx.handle.admin.lock().await;
     let cfg = match SlackBridgeConfig::load_from(&SlackBridgeConfig::path()) {
         Ok(c) => c,
         Err(e) => return record_error(&ctx.handle.state, &e),
@@ -666,7 +714,7 @@ pub async fn autostart(ctx: ServerCtx<'_>) {
         return;
     }
     if let Err((_, e)) = start_in_server(&ctx, cfg).await {
-        eprintln!("[slack] not started: {e}");
+        eprintln!("[slack] not started: {}", red(&e));
         record_error(&ctx.handle.state, &e);
     }
 }
@@ -682,7 +730,11 @@ fn valid_id(id: &str, prefixes: &[char]) -> bool {
 }
 
 fn valid_namespace(ns: &str) -> bool {
-    !ns.is_empty() && !ns.contains('*') && !ns.contains(char::is_whitespace)
+    // `secret:` is the reserved pseudo-namespace of the secret ACL.
+    !ns.is_empty()
+        && !ns.contains('*')
+        && !ns.contains(char::is_whitespace)
+        && !ns.to_ascii_lowercase().starts_with("secret:")
 }
 
 /// Validate a `configure` body into a new config and the tokens to store. No side effects.
@@ -781,7 +833,72 @@ fn set_enabled(on: bool) -> Result<SlackBridgeConfig, ApiError> {
     Ok(cfg)
 }
 
-/// `/workspace/api/slack/*`. The caller has already required an admin principal.
+/// Ask Slack whether a submitted token works, before it can replace a saved one.
+async fn verify_token(secret: &str, token: &str) -> Result<(), ApiError> {
+    let (method, field) = if secret == APP_TOKEN_SECRET {
+        ("apps.connections.open", "app token")
+    } else {
+        ("auth.test", "bot token")
+    };
+    let call = slack_call(method, token, json!({}));
+    let result = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .map_err(|_| format!("slack {method}: timed out"))
+        .and_then(|r| r);
+    result.map(drop).map_err(|e| (400, format!("{field} not saved: {}", red(e))))
+}
+
+/// Slack is only called outside the admin lock, so stop and disconnect never wait for it.
+async fn configure(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiError> {
+    let cancels = ctx.handle.cancels.load(Ordering::SeqCst);
+    let path = SlackBridgeConfig::path();
+    let load = || SlackBridgeConfig::load_from(&path).map_err(internal);
+    let (_, tokens) = apply_configure(load()?, body).map_err(|e| (400, e))?;
+    for (name, value) in &tokens {
+        verify_token(name, value).await?;
+    }
+    {
+        let _admin = ctx.handle.admin.lock().await;
+        if ctx.handle.cancels.load(Ordering::SeqCst) != cancels {
+            return Err((409, "cancelled: Slack was stopped or disconnected meanwhile".into()));
+        }
+        let (cfg, _) = apply_configure(load()?, body).map_err(|e| (400, e))?;
+        for (name, value) in &tokens {
+            vault_set(ctx.pool, name, value).await?;
+        }
+        // Written before (re)starting: the bridge re-reads the allowlist from disk.
+        cfg.save_to(&path).map_err(internal)?;
+        if !cfg.enabled {
+            ctx.handle.stop().await;
+        } else if let Err(e) = start_in_server(ctx, cfg).await {
+            ctx.handle.stop().await;
+            if body["enabled"] == true {
+                set_enabled(false)?;
+                return Err(e);
+            }
+            record_error(&ctx.handle.state, &e.1);
+        }
+    }
+    let (mut workspace, mut discover_error) = (Value::Null, Value::Null);
+    if let Some(bot) = vault_get(ctx.pool, BOT_TOKEN_SECRET).await? {
+        match discover_slack_workspace(&bot).await {
+            Ok(w) => {
+                update(&ctx.handle.state, |s| {
+                    s.team_name = w["team_name"].as_str().map(str::to_string);
+                    s.bot_name = w["bot_name"].as_str().map(str::to_string);
+                });
+                workspace = w;
+            }
+            Err(e) => discover_error = json!(red(e)),
+        }
+    }
+    let mut out = status(ctx).await?;
+    out["workspace"] = workspace;
+    out["discover_error"] = discover_error;
+    Ok(out)
+}
+
+/// `/workspace/api/slack/*`. The caller has already required a write-admin principal.
 pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Value) -> Result<Value, ApiError> {
     match (action, post) {
         ("status", false) => status(&ctx).await,
@@ -789,55 +906,24 @@ pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Valu
             let bot = vault_get(ctx.pool, BOT_TOKEN_SECRET).await?.ok_or((400, "no bot token saved yet".to_string()))?;
             discover_slack_workspace(&bot).await.map_err(|e| (502, e))
         }
-        ("configure", true) => {
-            let path = SlackBridgeConfig::path();
-            let current = SlackBridgeConfig::load_from(&path).map_err(internal)?;
-            let (cfg, tokens) = apply_configure(current, body).map_err(|e| (400, e))?;
-            for (name, value) in &tokens {
-                vault_set(ctx.pool, name, value).await?;
-            }
-            // Written before (re)starting: the bridge re-reads the allowlist from disk.
-            cfg.save_to(&path).map_err(internal)?;
-            let (mut workspace, mut discover_error) = (Value::Null, Value::Null);
-            if let Some(bot) = vault_get(ctx.pool, BOT_TOKEN_SECRET).await? {
-                match discover_slack_workspace(&bot).await {
-                    Ok(w) => {
-                        update(&ctx.handle.state, |s| {
-                            s.team_name = w["team_name"].as_str().map(str::to_string);
-                            s.bot_name = w["bot_name"].as_str().map(str::to_string);
-                        });
-                        workspace = w;
-                    }
-                    Err(e) => discover_error = json!(e),
-                }
-            }
-            if !cfg.enabled {
-                ctx.handle.stop().await;
-            } else if let Err(e) = start_in_server(&ctx, cfg).await {
-                ctx.handle.stop().await;
-                if body["enabled"] == true {
-                    set_enabled(false)?;
-                    return Err(e);
-                }
-                record_error(&ctx.handle.state, &e.1);
-            }
-            let mut out = status(&ctx).await?;
-            out["workspace"] = workspace;
-            out["discover_error"] = discover_error;
-            Ok(out)
-        }
+        ("configure", true) => configure(&ctx, body).await,
         ("start", true) => {
+            let _admin = ctx.handle.admin.lock().await;
             let cfg = SlackBridgeConfig::load_from(&SlackBridgeConfig::path()).map_err(internal)?;
             start_in_server(&ctx, cfg).await?;
             set_enabled(true)?;
             status(&ctx).await
         }
         ("stop", true) => {
+            ctx.handle.cancels.fetch_add(1, Ordering::SeqCst);
+            let _admin = ctx.handle.admin.lock().await;
             set_enabled(false)?;
             ctx.handle.stop().await;
             status(&ctx).await
         }
         ("disconnect", true) => {
+            ctx.handle.cancels.fetch_add(1, Ordering::SeqCst);
+            let _admin = ctx.handle.admin.lock().await;
             set_enabled(false)?;
             ctx.handle.stop().await;
             update(&ctx.handle.state, |s| *s = SlackBridgeRuntimeState::default());
@@ -884,7 +970,7 @@ pub async fn resolve_slack_token(
                 return Some(v);
             }
         }
-        Err(e) => eprintln!("[slack] local vault lookup for {secret} failed ({e}); trying {env_var}"),
+        Err(e) => eprintln!("[slack] local vault lookup for {secret} failed ({}); trying {env_var}", red(e)),
     }
     std::env::var(env_var).ok().and_then(non_empty)
 }
@@ -1176,6 +1262,8 @@ impl Bridge {
                     .post(url)
                     .json(&json!({
                         "response_type": "ephemeral",
+                        "unfurl_links": false,
+                        "unfurl_media": false,
                         "text": outbound_text(&reply),
                     }))
                     .send()
@@ -1223,8 +1311,18 @@ impl Bridge {
                         Ok(v) => {
                             seen.insert(ns.clone(), max_id(&v));
                             beat.insert(ns.clone(), Instant::now());
+                            update(&self.state, |s| {
+                                let prefix = format!("cannot watch {ns}:");
+                                if s.last_error.as_ref().is_some_and(|e| e.starts_with(&prefix)) {
+                                    s.last_error = None;
+                                }
+                            });
                         }
-                        Err(e) => eprintln!("[slack] cannot watch {ns}: {e}"),
+                        Err(e) => {
+                            let e = format!("cannot watch {ns}: {e}");
+                            eprintln!("[slack] {}", red(&e));
+                            record_error(&self.state, &e);
+                        }
                     }
                     continue;
                 }
@@ -1238,14 +1336,14 @@ impl Bridge {
                         Ok(()) => {
                             beat.insert(ns.clone(), Instant::now());
                         }
-                        Err(e) => eprintln!("[slack] heartbeat {ns}: {e}"),
+                        Err(e) => eprintln!("[slack] heartbeat {ns}: {}", red(e)),
                     }
                 }
                 let mut last = seen[ns];
                 let v = match self.memnos("/channel/poll", poll(last)).await {
                     Ok(v) => v,
                     Err(e) => {
-                        eprintln!("[slack] poll {ns}: {e}");
+                        eprintln!("[slack] poll {ns}: {}", red(e));
                         continue;
                     }
                 };
@@ -1254,7 +1352,7 @@ impl Bridge {
                     eprintln!("[slack] {ns}: subscription lost for {lost:?}; resubscribing");
                     let body = json!({"namespace": ns, "session_name": SESSION, "channels": lost});
                     if let Err(e) = self.memnos("/channel/subscribe", body).await {
-                        eprintln!("[slack] resubscribe {ns}: {e}");
+                        eprintln!("[slack] resubscribe {ns}: {}", red(e));
                     }
                 }
                 if page_stalled(&v, last) {
@@ -1280,7 +1378,7 @@ impl Bridge {
                             if let Err(e) = self.post(target, None, &text).await {
                                 let n = failures.entry(key.clone()).or_insert(0);
                                 *n += 1;
-                                eprintln!("[slack] mirror #{id} to {target}: {e}");
+                                eprintln!("[slack] mirror #{id} to {target}: {}", red(&e));
                                 if should_retry_post(&e, *n) {
                                     break 'messages; // retry next tick
                                 }
@@ -1454,7 +1552,7 @@ pub async fn run_slack_bridge(
         let mut denied = HashMap::new();
         while let Some(env) = rx.recv().await {
             if let Err(e) = bridge.handle(env, &bot_user_id, &mut denied).await {
-                eprintln!("[slack] {e}");
+                eprintln!("[slack] {}", red(e));
             }
         }
     }));
@@ -1467,7 +1565,7 @@ pub async fn run_slack_bridge(
                 Ok(()) => println!("[slack] reconnecting"),
                 Err(e) => {
                     record_error(&socket_side.state, &e);
-                    eprintln!("[slack] {e}; retry in {backoff}s");
+                    eprintln!("[slack] {}; retry in {backoff}s", red(&e));
                 }
             }
             tokio::time::sleep(Duration::from_secs(backoff)).await;
@@ -1706,6 +1804,8 @@ mod tests {
             json!({"allowed_user_ids": ["sam"]}),
             json!({"channel_map": {"general": "#x"}}),
             json!({"channel_map": {"C01234567": "*/#x"}}),
+            json!({"default_namespace": "Secret:slack_bot_token"}),
+            json!({"channel_map": {"C01234567": "secret:x/#y"}}),
         ] {
             assert!(apply_configure(SlackBridgeConfig::default(), &bad).is_err(), "{bad}");
         }
@@ -1715,6 +1815,21 @@ mod tests {
         };
         let out = status_json(&c, &state, true, true).to_string();
         assert!(!out.contains("xoxb-FAKE"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_lock_connection_is_noticed() {
+        let Ok(dsn) = std::env::var("MEMNOS_TEST_DSN") else {
+            return;
+        };
+        let pool = crate::db::build_pool(&dsn, 4).unwrap();
+        let lock = try_bridge_lock(&pool).await.unwrap().expect("lock free");
+        assert!(try_bridge_lock(&pool).await.unwrap().is_none());
+        let pid: i32 = lock.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+        let other = pool.get().await.unwrap();
+        other.execute("SELECT pg_terminate_backend($1)", &[&pid]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), lock_lost(&lock)).await.expect("loss noticed");
+        assert!(try_bridge_lock(&pool).await.unwrap().is_some());
     }
 
     #[test]
