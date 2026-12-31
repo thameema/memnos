@@ -8,11 +8,17 @@ routes = [{ pattern = "relay.memnos.net", custom_domain = true }]
 bindings = [
   { name = "PAIRING_SESSION", class_name = "PairingSession" },
   { name = "WORKSPACE_RELAY", class_name = "WorkspaceRelay" },
+  { name = "DOWNLOAD_STATS", class_name = "DownloadStats" },
 ]
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["PairingSession", "WorkspaceRelay"]
 
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["DownloadStats"]
+
 # Secrets (never commit them): `wrangler secret put SLACK_CLIENT_ID`,
-# `wrangler secret put SLACK_CLIENT_SECRET`, `wrangler secret put SLACK_SIGNING_SECRET`.
+# `wrangler secret put SLACK_CLIENT_SECRET`, `wrangler secret put SLACK_SIGNING_SECRET`,
+# `wrangler secret put STATS_API_KEY`.
