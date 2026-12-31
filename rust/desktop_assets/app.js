@@ -5407,8 +5407,8 @@ const TOUR_STEPS = [
     init: (stage) => setTourMode(stage, "with") },
   { pill: "⚙ 1-Click Setup", title: "Connect every AI tool you already pay for — in one click.", go: "harnesses", cta: "Open Harnesses & Setup →",
     text: "Keep your favorite subscriptions. Memnos finds installed tools on your machine and wires them to one shared memory — no manual config files.",
-    stage: () => `<div class="tools">${[["Claude Code", "#f97316", 1], ["Codex", "#10b981", 1], ["Gemini CLI", "#3b82f6", 1], ["Cursor", "#06b6d4"], ["Windsurf", "#14b8a6"], ["Local LLMs", "#a855f7"]]
-      .map(([n, hue, on]) => `<button type="button" class="tool" data-act="tool" aria-pressed="${!!on}" style="--hue:${hue}"><b>${n}</b><span></span></button>`).join("")}</div>
+    stage: () => `<div class="tools">${[["Claude Code", "#f97316"], ["Codex", "#10b981"], ["Gemini CLI", "#3b82f6"], ["Cursor", "#06b6d4"], ["Windsurf", "#14b8a6"], ["Local LLMs", "#a855f7"]]
+      .map(([n, hue]) => `<button type="button" class="tool" data-act="tool" aria-pressed="false" style="--hue:${hue}"><b>${n}</b><span></span></button>`).join("")}</div>
       <div class="count" role="status"></div>`,
     init: (stage) => paintTourTools(stage) },
   { pill: "# Live Team", title: "Watch your agents work together — and step in anytime.", go: "channels", cta: "Explore #Channels →",
@@ -5453,7 +5453,7 @@ function paintTourTools(stage) {
     b.querySelector("span").textContent = on ? "✓ Wired to Memnos" : "Ready";
     n += on;
   });
-  stage.querySelector(".count").textContent = `${n} tool${n === 1 ? "" : "s"} sharing one memory`;
+  stage.querySelector(".count").textContent = n ? `Demo: ${n} tool${n === 1 ? "" : "s"} sharing one memory` : "Demo only: click a tool to preview. Nothing changes on your computer.";
 }
 
 function showTourCommand(stage, cmd) {
