@@ -469,14 +469,17 @@ pub fn desktop_ipc(action: &str, payload: &Value) -> Value {
 /// value comes from the web view. `relay` is an explicitly configured self-hosted relay.
 fn allowed_external_url(url: &str, relay: Option<&str>) -> bool {
     let own = relay.and_then(|r| url::Url::parse(r).ok()).filter(|r| {
-        r.scheme() == "https" || (r.scheme() == "http" && matches!(r.host_str(), Some("127.0.0.1" | "localhost")))
+        r.scheme() == "https"
+            || (r.scheme() == "http" && matches!(r.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
     });
     let own = own.map(|r| format!("{}/oauth/start?", r.origin().ascii_serialization()));
+    // The configured prefix is trusted as is (an IPv6 host has brackets); the rest is checked.
+    let rest = own.as_deref().and_then(|p| url.strip_prefix(p));
     url.len() <= 8000
         && (url.starts_with("https://api.slack.com/")
             || url.starts_with(&format!("{}/oauth/start?", crate::slack::DEFAULT_RELAY_URL))
-            || own.is_some_and(|p| url.starts_with(&p)))
-        && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#=&%+".contains(&b))
+            || rest.is_some())
+        && rest.unwrap_or(url).bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#=&%+".contains(&b))
 }
 
 fn open_external_url(payload: &Value) -> Result<Value, String> {
@@ -1502,6 +1505,10 @@ mod tests {
         assert!(allowed_external_url("https://relay.example.test/oauth/start?state=ab", own));
         assert!(!allowed_external_url("https://relay.example.test/oauth/start?state=ab", None));
         assert!(!allowed_external_url("http://evil.example/oauth/start?state=ab", Some("http://evil.example")));
+        let v6 = Some("http://[::1]:8787");
+        assert!(allowed_external_url("http://[::1]:8787/oauth/start?state=ab", v6));
+        assert!(!allowed_external_url("http://[::1]:8787/oauth/start?state=$(id)", v6));
+        assert!(!allowed_external_url("http://[::1]:8787/oauth/start?state=ab", None));
         for bad in [
             "https://evil.com",
             "https://api.slack.com.evil.com/apps",

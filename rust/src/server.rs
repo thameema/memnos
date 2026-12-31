@@ -8228,6 +8228,7 @@ mod tests {
             (reqwest::Method::POST, "oauth/start"),
             (reqwest::Method::GET, "oauth/poll"),
             (reqwest::Method::POST, "oauth/cancel"),
+            (reqwest::Method::POST, "oauth/complete"),
             (reqwest::Method::POST, "sync-channels"),
         ] {
             let r = client

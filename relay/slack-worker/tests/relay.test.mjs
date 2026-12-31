@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import worker, { PairingSession, WorkspaceRelay, verifySlackSignature, sha256Hex, escapeHtml, safeEqual } from "../src/index.js";
+import * as entry from "../src/index.js";
+import { escapeHtml, safeEqual, sha256Hex, verifySlackSignature } from "../src/lib.js";
+
+const { default: worker, PairingSession, WorkspaceRelay } = entry;
 
 const ORIGIN = "https://relay.example.test";
 const SECRET = "test-signing-secret";
@@ -92,56 +95,120 @@ test("escaping and constant-time comparison", () => {
   assert.equal(safeEqual(undefined, undefined), false);
 });
 
-test("pairing: start, redirect, callback, claim once", async (t) => {
-  const { env, call, post } = setup();
-  const start = await (await post("/pair/start", {})).json();
-  assert.match(start.state, /^[0-9a-f]{64}$/);
-  assert.match(start.claim_secret, /^[0-9a-f]{64}$/);
-  assert.equal(start.authorize_url, `${ORIGIN}/oauth/start?state=${start.state}`);
-  assert.equal(start.expires_in, 300);
-  const claim = (secret = start.claim_secret) => post("/pair/claim", { state: start.state, claim_secret: secret });
+test("the entry module exports only what the Workers runtime accepts", () => {
+  assert.deepEqual(Object.keys(entry).sort(), ["PairingSession", "WorkspaceRelay", "default"]);
+});
 
-  const redirect = await call(`/oauth/start?state=${start.state}`);
-  assert.equal(redirect.status, 302);
-  const to = new URL(redirect.headers.get("location"));
-  assert.equal(to.origin + to.pathname, "https://slack.com/oauth/v2/authorize");
-  assert.equal(to.searchParams.get("client_id"), "111.222");
-  assert.equal(to.searchParams.get("redirect_uri"), `${ORIGIN}/slack/callback`);
-  for (const s of ["channels:manage", "channels:join", "groups:write", "commands"]) {
-    assert.ok(to.searchParams.get("scope").split(",").includes(s), s);
-  }
-
-  assert.deepEqual(await (await claim()).json(), { status: "pending" });
-  assert.equal((await claim("0".repeat(64))).status, 403);
-
+/** Slack's side of the sign-in: the code exchange and `users.info`. */
+function mockSlack(t, user = { is_admin: true }) {
   t.mock.method(globalThis, "fetch", async (url, init) => {
-    assert.equal(String(url), "https://slack.com/api/oauth.v2.access");
+    const u = new URL(url);
+    if (u.pathname === "/api/users.info") {
+      assert.equal(u.searchParams.get("user"), "U0000001");
+      assert.equal(init.headers.authorization, "Bearer xoxb-FAKE");
+      return Response.json({ ok: true, user });
+    }
+    assert.equal(u.href, "https://slack.com/api/oauth.v2.access");
     assert.equal(new URLSearchParams(init.body).get("code"), "the-code");
     return Response.json({
       ok: true, access_token: "xoxb-FAKE", bot_user_id: "UBOT",
       team: { id: "T0000001", name: "Acme <script>" }, authed_user: { id: "U0000001" },
     });
   });
+}
+
+/** Start a pairing and approve it in "Slack". */
+async function approve({ call, post }) {
+  const start = await (await post("/pair/start", {})).json();
   const page = await call(`/slack/callback?code=the-code&state=${start.state}`);
   const html = await page.text();
-  assert.equal(page.status, 200);
-  assert.ok(html.includes("Acme &lt;script&gt;") && !html.includes("<script>") && !html.includes("xoxb-FAKE"), html);
-  assert.ok(html.includes("#7C5CFF") && html.includes("#EC4899"), "brand logo");
-  // A second callback with the same state is refused.
-  assert.equal((await call(`/slack/callback?code=the-code&state=${start.state}`)).status, 400);
+  const code = /id="code">([A-Z2-9]{3}-[A-Z2-9]{3})</.exec(html)?.[1];
+  const claim = (extra = {}, secret = start.claim_secret) =>
+    post("/pair/claim", { state: start.state, claim_secret: secret, ...extra });
+  return { start, page, html, code, claim };
+}
 
-  // A wrong secret burns nothing.
-  assert.equal((await claim("0".repeat(64))).status, 403);
-  const ready = await (await claim()).json();
+const workspaceData = (env) => [...(env.WORKSPACE_RELAY.objects.get("T0000001")?.state.data.entries() ?? [])];
+
+test("pairing: start, redirect, callback, confirm, claim once", async (t) => {
+  const s = setup();
+  const { env, call, post } = s;
+  mockSlack(t);
+  const start = await (await post("/pair/start", {})).json();
+  assert.match(start.state, /^[0-9a-f]{64}$/);
+  assert.equal(start.authorize_url, `${ORIGIN}/oauth/start?state=${start.state}`);
+  assert.equal(start.expires_in, 300);
+  const redirect = await call(`/oauth/start?state=${start.state}`);
+  assert.equal(redirect.status, 302);
+  const to = new URL(redirect.headers.get("location"));
+  assert.equal(to.origin + to.pathname, "https://slack.com/oauth/v2/authorize");
+  assert.equal(to.searchParams.get("redirect_uri"), `${ORIGIN}/slack/callback`);
+  for (const scope of ["channels:manage", "channels:join", "groups:write", "users:read", "commands"]) {
+    assert.ok(to.searchParams.get("scope").split(",").includes(scope), scope);
+  }
+
+  const { page, html, code, claim, start: started } = await approve(s);
+  assert.equal(page.status, 200);
+  assert.match(code, /^[A-Z2-9]{3}-[A-Z2-9]{3}$/);
+  assert.doesNotMatch(code, /[01IO]/);
+  assert.ok(html.includes("Acme &lt;script&gt;") && !html.includes("Acme <script>") && !html.includes("xoxb-FAKE"), html);
+  assert.ok(html.includes("Copy Code") && html.includes("#7C5CFF"));
+  const nonce = /<script nonce="([0-9a-f]+)">/.exec(html)[1];
+  assert.ok(page.headers.get("content-security-policy").includes(`'nonce-${nonce}'`));
+  // A second callback with the same state is refused.
+  assert.equal((await call(`/slack/callback?code=the-code&state=${started.state}`)).status, 400);
+
+  // Approval alone registers nothing and hands out no token.
+  assert.deepEqual(await (await claim()).json(), { status: "awaiting_code", team_name: "Acme <script>" });
+  assert.deepEqual(workspaceData(env), []);
+  assert.equal((await claim({ confirm_code: code }, "0".repeat(64))).status, 403);
+  const wrong = await claim({ confirm_code: "AAA-AAA" });
+  assert.equal(wrong.status, 403);
+  assert.deepEqual(await wrong.json(), { error: "invalid_code", attempts_remaining: 4 });
+  assert.deepEqual(workspaceData(env), []);
+
+  // Typed loosely, as people do.
+  const ready = await (await claim({ confirm_code: ` ${code.toLowerCase().replace("-", " ")} ` })).json();
   assert.equal(ready.status, "ready");
   assert.equal(ready.bot_token, "xoxb-FAKE");
   assert.equal(ready.authed_user_id, "U0000001");
   assert.match(ready.relay_token, /^[0-9a-f]{64}$/);
-  assert.equal(env.PAIRING_SESSION.objects.get(start.state).state.data.size, 0, "burned");
-  assert.equal((await claim()).status, 404);
-  // The workspace keeps the hash only.
-  const stored = [...env.WORKSPACE_RELAY.objects.get("T0000001").state.data.entries()];
-  assert.deepEqual(stored, [["relay_token_hash", await sha256Hex(ready.relay_token)]]);
+  for (const hidden of ["claim_secret_hash", "confirm_code_hash", "attempts", "expires_at"]) assert.ok(!(hidden in ready), hidden);
+  assert.equal(env.PAIRING_SESSION.objects.get(started.state).state.data.size, 0, "burned");
+  assert.equal((await claim({ confirm_code: code })).status, 404);
+  assert.deepEqual(workspaceData(env), [["relay_token_hash", await sha256Hex(ready.relay_token)]]);
+});
+
+test("pairing: five wrong codes burn it, even sent in parallel", async (t) => {
+  const s = setup();
+  mockSlack(t);
+  const { code, claim } = await approve(s);
+  const guesses = await Promise.all(Array.from({ length: 20 }, () => claim({ confirm_code: "AAAAAA" })));
+  assert.equal(guesses.filter((r) => r.status === 403).length, 5);
+  assert.equal(guesses.filter((r) => r.status === 404).length, 15);
+  assert.equal((await claim({ confirm_code: code })).status, 404);
+  assert.deepEqual(workspaceData(s.env), []);
+});
+
+test("pairing: non-admins are refused and nothing is kept", async (t) => {
+  const s = setup();
+  mockSlack(t, { is_admin: false, is_owner: false });
+  const { page, html, claim, start } = await approve(s);
+  assert.equal(page.status, 400);
+  assert.ok(html.includes("Only a Slack workspace admin or owner can connect Memnos."));
+  const stored = JSON.stringify([...s.env.PAIRING_SESSION.objects.get(start.state).state.data.values()]);
+  assert.ok(!stored.includes("xoxb-FAKE") && !stored.includes("relay_token"), stored);
+  assert.deepEqual(await (await claim()).json(), { status: "error", error: "not_admin" });
+  assert.deepEqual(workspaceData(s.env), []);
+});
+
+test("pairing: non-string fields are rejected", async () => {
+  const { post } = setup();
+  const hex = "a".repeat(64);
+  for (const body of [{ state: [hex], claim_secret: hex }, { state: hex, claim_secret: [hex] },
+    { state: hex, claim_secret: hex, confirm_code: ["ABCDEF"] }]) {
+    assert.equal((await post("/pair/claim", body)).status, 400);
+  }
 });
 
 test("pairing: cancel in Slack, bad state, expiry", async () => {

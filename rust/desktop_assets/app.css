@@ -1865,6 +1865,7 @@ input.masked-secret {
 .slack-users { border: 1px solid var(--border); border-radius: 9px; margin: 0 0 10px; max-height: 220px; overflow: auto; }
 .slack-users > div { display: flex; flex-wrap: wrap; gap: 6px 16px; }
 .slack-mark { width: 26px; height: 26px; }
+#slack-code { flex: 0 0 140px; text-transform: uppercase; letter-spacing: 2px; font-family: ui-monospace, monospace; }
 .slack-cta { font-size: 15px; padding: 10px 22px; }
 .slack-channels { list-style: none; padding: 0; margin: 10px 0; max-height: 320px; overflow: auto; }
 .slack-channels label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 4px 0; cursor: pointer; }

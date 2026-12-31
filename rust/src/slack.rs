@@ -464,16 +464,16 @@ async fn relay_forget(relay_url: &str, relay_token: &str, team_id: &str) {
     }
 }
 
-async fn release_relay(pool: &Pool, cfg: &SlackBridgeConfig) -> Result<(), ApiError> {
+/// What `relay_forget` needs, read under the admin lock and sent after it is released.
+async fn relay_credential(pool: &Pool, cfg: &SlackBridgeConfig) -> Result<Option<(String, String, String)>, ApiError> {
     if cfg.mode != SlackTransportMode::Relay {
-        return Ok(());
+        return Ok(None);
     }
-    if let (Some(token), Some(team), Ok(url)) =
-        (vault_get(pool, RELAY_TOKEN_SECRET).await?, &cfg.team_id, saved_relay_url(cfg))
-    {
-        relay_forget(&url, &token, team).await;
-    }
-    Ok(())
+    let token = vault_get(pool, RELAY_TOKEN_SECRET).await?;
+    Ok(match (saved_relay_url(cfg), token, &cfg.team_id) {
+        (Ok(url), Some(token), Some(team)) => Some((url, token, team.clone())),
+        _ => None,
+    })
 }
 
 // ---------------------------------------------------------------- one-click pairing
@@ -492,7 +492,9 @@ impl SlackBridgeHandle {
     }
 }
 
+/// The relay is called without the admin lock; a stop or disconnect meanwhile wins.
 async fn oauth_start(handle: &SlackBridgeHandle, relay_url: String) -> Result<Value, ApiError> {
+    let cancels = handle.cancels.load(Ordering::SeqCst);
     let unreachable = |e: reqwest::Error| (502, format!("cannot reach the Slack relay: {}", e.without_url()));
     let v: Value = http()
         .post(format!("{relay_url}/pair/start"))
@@ -510,13 +512,23 @@ async fn oauth_start(handle: &SlackBridgeHandle, relay_url: String) -> Result<Va
     if state.is_empty() || claim_secret.is_empty() || !authorize_url.starts_with(&format!("{relay_url}/oauth/start?")) {
         return Err((502, "the Slack relay sent an unexpected answer".into()));
     }
+    let _admin = handle.admin.lock().await;
+    if handle.cancels.load(Ordering::SeqCst) != cancels {
+        return Err((409, "cancelled: Slack was stopped or disconnected meanwhile".into()));
+    }
     *handle.pending() = Some(PendingPair { state: state.clone(), claim_secret, relay_url, started_at: Instant::now() });
     Ok(json!({ "authorize_url": authorize_url, "state": state, "expires_in": v["expires_in"] }))
 }
 
-/// Ask the relay for the pairing result. `Err` holds the answer for the UI when there is
-/// nothing to save yet.
-async fn claim_pair(handle: &SlackBridgeHandle) -> Result<(PendingPair, Value), Value> {
+/// The 6-character code from the relay's success page, however it was typed.
+fn normalize_code(raw: &str) -> Option<String> {
+    let code: String = raw.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_uppercase();
+    (code.len() == 6).then_some(code)
+}
+
+/// Ask the relay about the pending pairing. Without a `code` this only reports progress;
+/// with the right one it returns the tokens (once). `Err` is an answer for the UI.
+async fn claim_pair(handle: &SlackBridgeHandle, code: Option<&str>) -> Result<(PendingPair, Value), Value> {
     let Some(p) = handle.pending().clone() else {
         return Err(json!({ "status": "idle" }));
     };
@@ -527,23 +539,40 @@ async fn claim_pair(handle: &SlackBridgeHandle) -> Result<(PendingPair, Value), 
         }
         json!({ "status": "error", "error": error })
     };
+    const EXPIRED: &str = "the sign-in expired, press Connect with Slack again";
     if p.started_at.elapsed() > PAIR_TTL {
-        return Err(fail("the sign-in link expired, try again"));
+        return Err(fail(EXPIRED));
     }
     let wait = || json!({ "status": "pending" });
+    let mut body = json!({ "state": p.state, "claim_secret": p.claim_secret });
+    if let Some(code) = code {
+        body["confirm_code"] = json!(code);
+    }
     let sent = http()
         .post(format!("{}/pair/claim", p.relay_url))
         .timeout(Duration::from_secs(15))
-        .json(&json!({ "state": p.state, "claim_secret": p.claim_secret }))
+        .json(&body)
         .send()
         .await;
     let Ok(resp) = sent else { return Err(wait()) };
-    if matches!(resp.status().as_u16(), 400 | 403 | 404) {
-        return Err(fail("the sign-in link expired, try again"));
-    }
+    let http_status = resp.status().as_u16();
     let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if v["error"] == "invalid_code" {
+        let left = v["attempts_remaining"].as_u64().unwrap_or(0);
+        return Err(match left {
+            0 => fail("too many wrong codes, press Connect with Slack again"),
+            _ => json!({ "status": "invalid_code", "attempts_remaining": left }),
+        });
+    }
+    if matches!(http_status, 400 | 403 | 404) {
+        return Err(fail(EXPIRED));
+    }
     match v["status"].as_str() {
         Some("ready") => Ok((p, v)),
+        Some("awaiting_code") => Err(json!({ "status": "awaiting_code", "team_name": v["team_name"] })),
+        Some("error") if v["error"] == "not_admin" => {
+            Err(fail("Only a Slack workspace admin or owner can connect Memnos."))
+        }
         Some("error") => Err(fail(&red(v["error"].as_str().unwrap_or("Slack sign-in failed")))),
         _ => Err(wait()),
     }
@@ -572,38 +601,55 @@ fn apply_pairing(mut cfg: SlackBridgeConfig, relay_url: &str, v: &Value) -> Resu
 }
 
 async fn oauth_poll(ctx: &ServerCtx<'_>) -> Result<Value, ApiError> {
-    // The claim works once: overlapping polls must not race for it.
+    // A completion in flight burns the pairing: a poll beside it would read that as expiry.
     let Ok(_one) = ctx.handle.poll_lock.try_lock() else {
         return Ok(json!({ "status": "pending" }));
     };
-    let (pair, v) = match claim_pair(ctx.handle).await {
+    Ok(match claim_pair(ctx.handle, None).await {
+        Err(answer) => answer,
+        // The relay hands out tokens only against a code.
+        Ok(_) => json!({ "status": "error", "error": "the Slack relay sent an unexpected answer" }),
+    })
+}
+
+/// Claim the pairing with the code the user pasted, then save and start.
+async fn oauth_complete(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiError> {
+    let code = normalize_code(body["code"].as_str().unwrap_or(""))
+        .ok_or((400, "enter the 6-character code shown in your browser".to_string()))?;
+    let one = ctx.handle.poll_lock.lock().await;
+    let (pair, v) = match claim_pair(ctx.handle, Some(&code)).await {
         Ok(ready) => ready,
         Err(answer) => return Ok(answer),
     };
     let (bot, relay) = (v["bot_token"].as_str().unwrap_or(""), v["relay_token"].as_str().unwrap_or(""));
-    {
+    let cancelled = {
         let _admin = ctx.handle.admin.lock().await;
-        if ctx.handle.pending().as_ref().map_or(true, |p| p.state != pair.state) {
-            relay_forget(&pair.relay_url, relay, v["team_id"].as_str().unwrap_or("")).await;
-            return Ok(json!({ "status": "idle" }));
+        let cancelled = ctx.handle.pending().as_ref().map_or(true, |p| p.state != pair.state);
+        if !cancelled {
+            *ctx.handle.pending() = None;
+            if !bot.starts_with("xoxb-") || relay.is_empty() {
+                return Ok(json!({ "status": "error", "error": "the relay sent no Slack token" }));
+            }
+            let path = SlackBridgeConfig::path();
+            let cfg = SlackBridgeConfig::load_from(&path).map_err(internal)?;
+            let cfg = apply_pairing(cfg, &pair.relay_url, &v).map_err(|e| (502, e))?;
+            vault_set(ctx.pool, BOT_TOKEN_SECRET, bot).await?;
+            vault_set(ctx.pool, RELAY_TOKEN_SECRET, relay).await?;
+            // An older app-level token belongs to a different Slack app.
+            let c = ctx.pool.get().await.map_err(internal)?;
+            crate::vault::Vault::delete(&c, APP_TOKEN_SECRET).await.map_err(internal)?;
+            cfg.save_to(&path).map_err(internal)?;
+            if let Err((_, e)) = start_in_server(ctx, cfg).await {
+                ctx.handle.stop().await;
+                record_error(&ctx.handle.state, &e);
+            }
         }
-        *ctx.handle.pending() = None;
-        if !bot.starts_with("xoxb-") || relay.is_empty() {
-            return Ok(json!({ "status": "error", "error": "the relay sent no Slack token" }));
-        }
-        let path = SlackBridgeConfig::path();
-        let cfg = SlackBridgeConfig::load_from(&path).map_err(internal)?;
-        let cfg = apply_pairing(cfg, &pair.relay_url, &v).map_err(|e| (502, e))?;
-        vault_set(ctx.pool, BOT_TOKEN_SECRET, bot).await?;
-        vault_set(ctx.pool, RELAY_TOKEN_SECRET, relay).await?;
-        // An older app-level token belongs to a different Slack app.
-        let c = ctx.pool.get().await.map_err(internal)?;
-        crate::vault::Vault::delete(&c, APP_TOKEN_SECRET).await.map_err(internal)?;
-        cfg.save_to(&path).map_err(internal)?;
-        if let Err((_, e)) = start_in_server(ctx, cfg).await {
-            ctx.handle.stop().await;
-            record_error(&ctx.handle.state, &e);
-        }
+        cancelled
+    };
+    drop(one);
+    if cancelled {
+        relay_forget(&pair.relay_url, relay, v["team_id"].as_str().unwrap_or("")).await;
+        return Ok(json!({ "status": "idle" }));
     }
     let workspace = discover_slack_workspace(bot).await.unwrap_or(Value::Null);
     Ok(json!({
@@ -630,7 +676,8 @@ pub fn parse_sync_targets(body: &Value) -> Result<Vec<(String, String)>, String>
         if !ch.starts_with('#') || ch.contains("/#") {
             return Err(format!("invalid channel {ch:?}: use #name"));
         }
-        let ch = crate::control::validate_channel(ch).map_err(|e| format!("{e:?}"))?;
+        // No wildcards: every entry becomes one Slack channel.
+        let ch = crate::control::validate_channel_opts(ch, false).map_err(|e| format!("{e:?}"))?;
         let pair = (ns.to_string(), ch);
         if !out.contains(&pair) {
             out.push(pair);
@@ -660,8 +707,10 @@ struct SyncOutcome {
 const NEEDS_SCOPES: &str = "your Slack app is missing permissions to manage channels. Press Disconnect, then \
     Connect with Slack again (self-hosted app: update its manifest and reinstall it)";
 
-/// Make Slack match `desired`. `listed` is the workspace's non-archived channels; when
-/// `complete` is false an unlisted mapped channel is assumed to still exist.
+/// Make Slack match `desired`. A target keeps the channels it is already mapped to; anything
+/// else gets a new private channel, never an existing one, whose members did not ask for this.
+/// `listed` is the workspace's non-archived channels; when `complete` is false an unlisted
+/// mapped channel is assumed to still exist.
 async fn sync_with_slack(
     api: &str,
     bot: &str,
@@ -671,94 +720,88 @@ async fn sync_with_slack(
     complete: bool,
 ) -> Result<SyncOutcome, String> {
     let mut out = SyncOutcome::default();
-    let by_name = |name: &str| {
-        listed
-            .iter()
-            .find(|c| c["name"] == name && c["is_archived"] != true && c["is_general"] != true)
-            .and_then(|c| c["id"].as_str())
-    };
-    let mapped = |ns: &str, ch: &str| {
-        cfg.channel_map.keys().find(|id| cfg.mapping(id).is_some_and(|(n, c)| n == ns && c == ch)).cloned()
-    };
-    // Channels kept from earlier syncs are off limits to the others.
-    let mut used: HashSet<String> = desired.iter().filter_map(|(ns, ch)| mapped(ns, ch)).collect();
+    let find = |id: &str| listed.iter().find(|c| c["id"] == id && c["is_archived"] != true);
     let fatal = |e: &str| e.ends_with(": missing_scope");
     for (ns, ch) in desired {
-        let previous = mapped(ns, ch);
-        let exists = |id: &String| !complete || listed.iter().any(|c| c["id"] == id.as_str() && c["is_archived"] != true);
+        let previous: Vec<String> = cfg
+            .channel_map
+            .keys()
+            .filter(|id| cfg.mapping(id).is_some_and(|(n, c)| n == *ns && c == *ch))
+            .cloned()
+            .collect();
         let mut name = slack_channel_name_for(ns, ch, desired);
         let mut created = false;
-        let mut found = previous.clone().filter(exists);
-        if found.is_none() {
-            for attempt in [name.clone(), clip(&format!("memnos-{name}"))] {
-                name = attempt;
-                if let Some(id) = by_name(&name) {
-                    if used.insert(id.to_string()) {
-                        out.warnings.push(format!(
-                            "reused the existing Slack channel #{name}: its members can read what is mirrored there"
-                        ));
-                        found = Some(id.to_string());
-                        break;
-                    }
-                }
-                let body = json!({ "name": name, "is_private": false });
+        let mut ids: Vec<String> =
+            previous.iter().filter(|id| !complete || find(id).is_some()).cloned().collect();
+        if ids.is_empty() {
+            let base = name.strip_prefix("memnos-").unwrap_or(&name).to_string();
+            let short = slug(ns.rsplit(':').next().unwrap_or(ns));
+            let mut candidates =
+                vec![name.clone(), clip(&format!("memnos-{base}")), clip(&format!("memnos-{short}-{base}"))];
+            candidates.dedup();
+            let mut problem = "every candidate name is taken in Slack".to_string();
+            for candidate in candidates {
+                let body = json!({ "name": candidate, "is_private": true });
                 match slack_patient(api, "conversations.create", bot, body).await {
                     Ok(v) => {
-                        found = v["channel"]["id"].as_str().map(str::to_string);
-                        used.extend(found.clone());
+                        ids.extend(v["channel"]["id"].as_str().map(str::to_string));
+                        name = candidate;
                         created = true;
                         break;
                     }
                     Err(e) if e.ends_with(": name_taken") => continue,
                     Err(e) if fatal(&e) => return Err(NEEDS_SCOPES.to_string()),
                     Err(e) => {
-                        out.warnings.push(format!("{ch}: {}", red(e)));
+                        problem = red(e);
                         break;
                     }
                 }
             }
+            if ids.is_empty() {
+                out.warnings.push(format!("{ch}: not synced: {problem}"));
+            }
+        }
+        let target = format!("{ns}/{ch}");
+        if ids.is_empty() {
+            out.channel_map.extend(previous.iter().map(|id| (id.clone(), target.clone())));
+            continue;
         }
         // An app without the newer scopes must still be able to keep, or drop, what it already mirrors.
-        let abort = |e: &str| fatal(e) && previous.is_none();
-        let target = format!("{ns}/{ch}");
-        let Some(id) = found else {
-            out.warnings.push(format!("{ch}: not synced, could not create a Slack channel for it"));
-            if let Some(old) = previous.clone() {
-                out.channel_map.insert(old, target);
+        let abort = |e: &str| fatal(e) && previous.is_empty();
+        for id in ids {
+            // Only public channels can be joined; the bot is a member of private ones it made or sees.
+            let public = find(&id).is_some_and(|c| c["is_private"] != true);
+            if public {
+                if let Err(e) = slack_patient(api, "conversations.join", bot, json!({ "channel": id })).await {
+                    if abort(&e) {
+                        return Err(NEEDS_SCOPES.to_string());
+                    }
+                    if !["already_in_channel", "is_archived", "method_not_supported_for_channel_type"]
+                        .iter()
+                        .any(|ok| e.ends_with(ok))
+                    {
+                        out.warnings.push(format!("{ch}: the bot could not join: {}", red(e)));
+                    }
+                }
             }
-            continue;
-        };
-        if let Err(e) = slack_patient(api, "conversations.join", bot, json!({ "channel": id })).await {
-            if abort(&e) {
-                return Err(NEEDS_SCOPES.to_string());
+            let mut invited = 0;
+            for user in &cfg.allowed_user_ids {
+                let body = json!({ "channel": id, "users": user });
+                match slack_patient(api, "conversations.invite", bot, body).await {
+                    Ok(_) => invited += 1,
+                    Err(e) if abort(&e) => return Err(NEEDS_SCOPES.to_string()),
+                    Err(e) if ["already_in_channel", "cant_invite_self", "user_not_found"].iter().any(|ok| e.ends_with(ok)) => {}
+                    Err(e) => out.warnings.push(format!("{ch}: could not invite {user}: {}", red(e))),
+                }
             }
-            // Private channels cannot be joined; the bot is already in the ones it can see.
-            if !["already_in_channel", "is_archived", "method_not_supported_for_channel_type"]
-                .iter()
-                .any(|ok| e.ends_with(ok))
-            {
-                out.warnings.push(format!("{ch}: the bot could not join: {}", red(e)));
-            }
+            // A kept channel may have been renamed in Slack since.
+            let current = find(&id).and_then(|c| c["name"].as_str()).unwrap_or(&name);
+            out.synced.push(json!({
+                "namespace": ns, "channel": ch, "slack_channel_id": id,
+                "slack_channel_name": current, "created": created, "invited": invited,
+            }));
+            out.channel_map.insert(id, target.clone());
         }
-        let mut invited = 0;
-        for user in &cfg.allowed_user_ids {
-            let body = json!({ "channel": id, "users": user });
-            match slack_patient(api, "conversations.invite", bot, body).await {
-                Ok(_) => invited += 1,
-                Err(e) if abort(&e) => return Err(NEEDS_SCOPES.to_string()),
-                Err(e) if ["already_in_channel", "cant_invite_self", "user_not_found"].iter().any(|ok| e.ends_with(ok)) => {}
-                Err(e) => out.warnings.push(format!("{ch}: could not invite {user}: {}", red(e))),
-            }
-        }
-        // A kept channel may have been renamed in Slack since.
-        if let Some(n) = listed.iter().find(|c| c["id"] == id.as_str()).and_then(|c| c["name"].as_str()) {
-            name = n.to_string();
-        }
-        out.synced.push(json!({
-            "namespace": ns, "channel": ch, "slack_channel_id": id,
-            "slack_channel_name": name, "created": created, "invited": invited,
-        }));
-        out.channel_map.insert(id, target);
     }
     Ok(out)
 }
@@ -1370,6 +1413,7 @@ async fn configure(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiError>
     for (name, value) in &tokens {
         verify_token(name, value).await?;
     }
+    let mut left_relay = None;
     {
         let _admin = ctx.handle.admin.lock().await;
         if ctx.handle.cancels.load(Ordering::SeqCst) != cancels {
@@ -1381,7 +1425,7 @@ async fn configure(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiError>
             vault_set(ctx.pool, name, value).await?;
         }
         if old.mode != cfg.mode {
-            release_relay(ctx.pool, &old).await?;
+            left_relay = relay_credential(ctx.pool, &old).await?;
             let c = ctx.pool.get().await.map_err(internal)?;
             crate::vault::Vault::delete(&c, RELAY_TOKEN_SECRET).await.map_err(internal)?;
         }
@@ -1397,6 +1441,9 @@ async fn configure(ctx: &ServerCtx<'_>, body: &Value) -> Result<Value, ApiError>
             }
             record_error(&ctx.handle.state, &e.1);
         }
+    }
+    if let Some((url, token, team)) = left_relay {
+        relay_forget(&url, &token, &team).await;
     }
     let (mut workspace, mut discover_error) = (Value::Null, Value::Null);
     if let Some(bot) = vault_get(ctx.pool, BOT_TOKEN_SECRET).await? {
@@ -1427,11 +1474,11 @@ pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Valu
         }
         ("configure", true) => configure(&ctx, body).await,
         ("oauth/start", true) => {
-            let _admin = ctx.handle.admin.lock().await;
             let cfg = SlackBridgeConfig::load_from(&SlackBridgeConfig::path()).map_err(internal)?;
             oauth_start(ctx.handle, pairing_relay_url(&cfg).map_err(|e| (400, e))?).await
         }
         ("oauth/poll", false) => oauth_poll(&ctx).await,
+        ("oauth/complete", true) => oauth_complete(&ctx, body).await,
         ("oauth/cancel", true) => {
             let _admin = ctx.handle.admin.lock().await;
             *ctx.handle.pending() = None;
@@ -1448,17 +1495,22 @@ pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Valu
         ("stop", true) => {
             ctx.handle.cancels.fetch_add(1, Ordering::SeqCst);
             let _admin = ctx.handle.admin.lock().await;
+            // A sign-in finishing late must not switch the bridge back on.
+            *ctx.handle.pending() = None;
             set_enabled(false)?;
             ctx.handle.stop().await;
             status(&ctx).await
         }
         ("disconnect", true) => {
             ctx.handle.cancels.fetch_add(1, Ordering::SeqCst);
-            let _admin = ctx.handle.admin.lock().await;
+            let admin = ctx.handle.admin.lock().await;
             *ctx.handle.pending() = None;
             let mut cfg = set_enabled(false)?;
             ctx.handle.stop().await;
-            release_relay(ctx.pool, &cfg).await?;
+            let relay = relay_credential(ctx.pool, &cfg).await?;
+            // The next connection may be another workspace: nothing carries over.
+            cfg.allowed_user_ids.clear();
+            cfg.channel_map.clear();
             cfg.mode = SlackTransportMode::SocketMode;
             cfg.relay_url = None;
             cfg.team_id = None;
@@ -1471,6 +1523,10 @@ pub async fn admin_api(ctx: ServerCtx<'_>, action: &str, post: bool, body: &Valu
             let c = ctx.pool.get().await.map_err(internal)?;
             for name in [APP_TOKEN_SECRET, BOT_TOKEN_SECRET, RELAY_TOKEN_SECRET, BRIDGE_TOKEN_SECRET] {
                 crate::vault::Vault::delete(&c, name).await.map_err(internal)?;
+            }
+            drop(admin);
+            if let Some((url, token, team)) = relay {
+                relay_forget(&url, &token, &team).await;
             }
             status(&ctx).await
         }
@@ -2422,6 +2478,8 @@ mod tests {
             one("proj:a", "#has space"),
             one("", "#dev"),
             one("proj:a", "secret:x/#dev"),
+            one("proj:a", "#pay*"),
+            one("proj:a", "#*"),
             json!({"channels": "#dev"}),
         ] {
             assert!(parse_sync_targets(&bad).is_err(), "{bad}");
@@ -2464,10 +2522,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pairing_start_poll_and_cancel() {
+    async fn pairing_needs_the_confirmation_code() {
+        use axum::http::StatusCode;
         use axum::routing::post;
-        let answer: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!({"status": "pending"})));
-        let claim = answer.clone();
+        let approved: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!({"status": "pending"})));
+        let relay_state = approved.clone();
         let base: Arc<Mutex<String>> = Default::default();
         let own = base.clone();
         let app = axum::Router::new()
@@ -2475,22 +2534,35 @@ mod tests {
                 let url = format!("{}/oauth/start?state=ab", own.lock().unwrap());
                 axum::Json(json!({"state": "ab", "claim_secret": "s3cret", "authorize_url": url, "expires_in": 300}))
             }))
-            .route("/pair/claim", post(move || async move { axum::Json(claim.lock().unwrap().clone()) }));
+            .route("/pair/claim", post(move |axum::Json(body): axum::Json<Value>| async move {
+                let current = relay_state.lock().unwrap().clone();
+                let (code, answer) = match body["confirm_code"].as_str() {
+                    _ if current["status"] != "awaiting_code" => (StatusCode::OK, current),
+                    None => (StatusCode::OK, current),
+                    Some("ABC234") => (StatusCode::OK, json!({"status": "ready", "bot_token": "xoxb-FAKE"})),
+                    Some(_) => (StatusCode::FORBIDDEN, json!({"error": "invalid_code", "attempts_remaining": 4})),
+                };
+                (code, axum::Json(answer))
+            }));
         let relay = serve(app).await;
         *base.lock().unwrap() = relay.clone();
         let handle = SlackBridgeHandle::default();
-        async fn poll(h: &SlackBridgeHandle) -> Value {
-            claim_pair(h).await.map(|(_, v)| v).unwrap_or_else(|v| v)
+        async fn ask(h: &SlackBridgeHandle, code: Option<&str>) -> Value {
+            claim_pair(h, code).await.map(|(_, v)| v).unwrap_or_else(|v| v)
         }
-        assert_eq!(poll(&handle).await["status"], "idle");
+        assert_eq!(ask(&handle, None).await["status"], "idle");
         let started = oauth_start(&handle, relay.clone()).await.unwrap();
         assert!(!started.to_string().contains("s3cret"), "{started}");
-        assert_eq!(poll(&handle).await["status"], "pending");
-        *handle.pending() = None; // what `oauth/cancel` does
-        assert_eq!(poll(&handle).await["status"], "idle");
-        oauth_start(&handle, relay.clone()).await.unwrap();
-        *answer.lock().unwrap() = json!({"status": "error", "error": "access_denied"});
-        assert_eq!(poll(&handle).await["error"], "access_denied");
+        assert_eq!(ask(&handle, None).await["status"], "pending");
+        *approved.lock().unwrap() = json!({"status": "awaiting_code", "team_name": "AcmeApp"});
+        assert_eq!(ask(&handle, None).await["team_name"], "AcmeApp");
+        let wrong = ask(&handle, Some("ZZZZZZ")).await;
+        assert_eq!((wrong["status"].as_str(), wrong["attempts_remaining"].as_u64()), (Some("invalid_code"), Some(4)));
+        assert_eq!(ask(&handle, Some("ABC234")).await["status"], "ready");
+        assert_eq!(normalize_code(" abc-234 ").as_deref(), Some("ABC234"));
+        assert!(normalize_code("abc").is_none() && normalize_code("").is_none());
+        *approved.lock().unwrap() = json!({"status": "error", "error": "not_admin"});
+        assert!(ask(&handle, None).await["error"].as_str().unwrap().contains("admin or owner"));
         assert!(handle.pending().is_none());
         // A relay must not send the browser anywhere else.
         *base.lock().unwrap() = "https://evil.example".into();
@@ -2498,7 +2570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_sync_creates_reuses_joins_and_invites() {
+    async fn channel_sync_makes_private_channels_and_never_takes_over_others() {
         use axum::extract::Path as AxPath;
         use axum::routing::post;
         let calls: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
@@ -2507,7 +2579,10 @@ mod tests {
             move |AxPath(method): AxPath<String>, axum::Json(body): axum::Json<Value>| async move {
                 log.lock().unwrap().push((method.clone(), body.clone()));
                 axum::Json(match (method.as_str(), body["name"].as_str()) {
-                    ("conversations.create", Some("taken")) => json!({"ok": false, "error": "name_taken"}),
+                    // #dev already exists in the workspace; #full is taken under every name.
+                    ("conversations.create", Some("dev" | "full" | "memnos-full" | "memnos-a-full")) => {
+                        json!({"ok": false, "error": "name_taken"})
+                    }
                     ("conversations.create", Some("locked")) => json!({"ok": false, "error": "missing_scope"}),
                     ("conversations.create", Some(n)) => json!({"ok": true, "channel": {"id": format!("C_{n}")}}),
                     _ => json!({"ok": true}),
@@ -2516,28 +2591,34 @@ mod tests {
         ));
         let api = serve(app).await;
         let mut c = cfg(&["U01234567"]);
-        c.channel_map = BTreeMap::from([("C0KEEP".to_string(), "proj:a/#kept".to_string())]);
+        c.channel_map = BTreeMap::from([
+            ("C0KEEP".to_string(), "proj:a/#kept".to_string()),
+            ("C0ALSO".to_string(), "proj:a/#kept".to_string()),
+        ]);
         let listed = [
-            json!({"id": "C0KEEP", "name": "renamed"}),
+            json!({"id": "C0KEEP", "name": "renamed", "is_private": false}),
+            json!({"id": "C0ALSO", "name": "kept-too", "is_private": true}),
             json!({"id": "C0DEV", "name": "dev"}),
-            json!({"id": "C0GEN", "name": "memnos-general", "is_general": true}),
         ];
-        let desired = pairs(&[("proj:a", "#kept"), ("proj:a", "#dev"), ("proj:a", "#new"), ("proj:a", "#taken")]);
+        let desired = pairs(&[("proj:a", "#kept"), ("proj:a", "#dev"), ("proj:a", "#new"), ("proj:a", "#full")]);
         let out = sync_with_slack(&api, "xoxb-FAKE", &c, &desired, &listed, true).await.unwrap();
         assert_eq!(
             out.channel_map,
             BTreeMap::from([
                 ("C0KEEP".to_string(), "proj:a/#kept".to_string()),
-                ("C0DEV".to_string(), "proj:a/#dev".to_string()),
+                ("C0ALSO".to_string(), "proj:a/#kept".to_string()),
+                ("C_memnos-dev".to_string(), "proj:a/#dev".to_string()),
                 ("C_new".to_string(), "proj:a/#new".to_string()),
-                ("C_memnos-taken".to_string(), "proj:a/#taken".to_string()),
             ])
         );
-        assert_eq!(out.synced[0]["slack_channel_name"], "renamed");
-        assert_eq!(out.synced[2]["created"], true);
-        assert!(out.warnings.iter().any(|w| w.contains("#dev")), "{:?}", out.warnings);
-        let count = |m: &str| calls.lock().unwrap().iter().filter(|(n, _)| n == m).count();
-        assert_eq!((count("conversations.join"), count("conversations.invite")), (4, 4));
+        assert!(out.warnings.iter().any(|w| w.starts_with("#full")), "{:?}", out.warnings);
+        let sent = calls.lock().unwrap().clone();
+        let of = |m: &str| sent.iter().filter(|(n, _)| n == m).map(|(_, b)| b.clone()).collect::<Vec<_>>();
+        assert!(of("conversations.create").iter().all(|b| b["is_private"] == true));
+        // Only the public mapped channel is joined; #dev's existing channel is never touched.
+        assert_eq!(of("conversations.join"), [json!({"channel": "C0KEEP"})]);
+        assert_eq!(of("conversations.invite").len(), 4);
+        assert!(!sent.iter().any(|(_, b)| b["channel"] == "C0DEV"));
         let err = sync_with_slack(&api, "xoxb-FAKE", &c, &pairs(&[("proj:a", "#locked")]), &[], true).await;
         assert!(err.unwrap_err().contains("Connect with Slack"));
     }

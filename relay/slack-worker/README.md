@@ -8,7 +8,8 @@ you can run your own.
 
 - **Messages and events: never.** They are forwarded to the connected memnos server or dropped.
 - **Pairing (5 minutes at most):** during "Connect with Slack" the bot token is held until
-  memnos claims it once, then deleted. An unclaimed pairing is deleted after 5 minutes.
+  memnos claims it once with the confirmation code, then deleted. An unclaimed pairing is
+  deleted after 5 minutes, or after 5 wrong codes.
 - **Per workspace:** only the SHA-256 hash of the relay token.
 
 Events and the bot token pass through the relay in clear text (TLS in transit). If that is
@@ -17,11 +18,12 @@ directly over Socket Mode.
 
 ## Things to know
 
-- One memnos connection per Slack workspace: connecting again replaces the previous one.
-  Anyone allowed to install the app in a workspace can therefore take over that connection,
-  and then receives the workspace's events sent to the app.
-- Only press **Allow** in Slack right after you pressed *Connect with Slack* yourself. A link
-  sent to you by someone else would connect your workspace to *their* memnos.
+- Only a Slack workspace **admin or owner** can connect.
+- After **Allow**, Slack's page shows a 6-character code that must be pasted into MEMNOS.app.
+  Never send that code to anyone: it is what stops a sign-in link from another person
+  connecting your workspace to their memnos.
+- One memnos connection per workspace. A new confirmed connection replaces the previous one;
+  an unfinished sign-in changes nothing.
 
 ## Deploy
 
@@ -86,4 +88,12 @@ settings:
 
 ```sh
 npm test
+```
+
+To try it in the local Workers runtime, keep the local address as the Worker's own host
+(otherwise it builds links for the domain in `wrangler.toml`):
+
+```sh
+npx wrangler dev --port 8787 --local-upstream 127.0.0.1:8787
+MEMNOS_SLACK_RELAY_URL=http://127.0.0.1:8787 memnos start
 ```

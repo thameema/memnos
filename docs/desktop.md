@@ -40,13 +40,14 @@ Admins with write access connect Slack from **Settings → Mobile (Slack)**, wit
 
 ### 1-Click Connect with Slack
 
-1. Press **Connect with Slack** and approve memnos in your browser. You are added to the allowed users automatically.
-2. Under **Memnos #Channels on Slack**, tick channels and press **Sync Selected Channels to Slack**. Memnos creates the Slack channels (or reuses ones with the same name), joins the bot and invites the allowed users. `#general` and `#random` become `memnos-general` and `memnos-random`. Unticking a channel stops mirroring; nothing is deleted in Slack.
-3. Optionally adjust who may message memnos and the default namespace, then **Save Access Settings**.
+1. Press **Connect with Slack** and click **Allow** in your browser. Only a Slack workspace admin or owner can connect.
+2. Copy the 6-character code from the page that follows, paste it into memnos and press **Complete Connection**. Never send that code to anyone. You are added to the allowed users automatically.
+3. Under **Memnos #Channels on Slack**, tick channels and press **Sync Selected Channels to Slack**. Memnos creates **private** Slack channels and invites only the allowed users. It never takes over an existing Slack channel: if the name is taken, the new one is prefixed `memnos-`. `#general` and `#random` become `memnos-general` and `memnos-random`. Unticking a channel stops mirroring; nothing is deleted in Slack.
+4. Optionally adjust who may message memnos and the default namespace, then **Save Access Settings**.
 
-Events are forwarded to your server by the relay at `relay.memnos.net`, which never stores messages ([source and self-hosting](https://github.com/thameema/memnos/tree/master/relay/slack-worker)). Set `MEMNOS_SLACK_RELAY_URL` to use your own. Approve in Slack only right after you pressed the button yourself.
+Events are forwarded to your server by the relay at `relay.memnos.net`, which never stores messages ([source and self-hosting](https://github.com/thameema/memnos/tree/master/relay/slack-worker)). **Disconnect** forgets the allowed users and channel links.
 
-A reused Slack channel may already have other members: they can read what is mirrored there.
+To use your own relay, set `MEMNOS_SLACK_RELAY_URL` for both the memnos server and the desktop app. It must be `https`; plain `http` is accepted only on `127.0.0.1`, `localhost` or `[::1]`.
 
 ### Self-hosted private app (no relay)
 
