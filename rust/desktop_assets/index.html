@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self' memnos:; script-src 'self' memnos:; style-src 'self' memnos: 'unsafe-inline'; img-src 'self' memnos: data:; font-src 'self' memnos: data:; connect-src http: https: ws: wss: memnos:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>MEMNOS · Workspace</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='8' fill='url(%23g)'/%3E%3Cpath d='M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8' stroke='%23fff' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cdefs%3E%3ClinearGradient id='g' x1='2' y1='2' x2='30' y2='30' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%237C5CFF'/%3E%3Cstop offset='.52' stop-color='%23B832E5'/%3E%3Cstop offset='1' stop-color='%23EC4899'/%3E%3C/linearGradient%3E%3C/defs%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/admin/app.css?v=22">
+  <link rel="stylesheet" href="/admin/app.css?v=23">
 </head>
 <body>
   <!-- Connect / Server Onboarding Screen -->
@@ -151,6 +151,38 @@
     </div>
   </div>
 
+  <!-- First-run welcome tour -->
+  <div id="tour-modal" class="modal-backdrop" hidden>
+    <div class="login-card modal-card tour-card" role="dialog" aria-modal="true" aria-labelledby="tour-title">
+      <div class="tour-top">
+        <span id="tour-step" class="muted" role="status"></span>
+        <button type="button" id="tour-skip" class="ghost sm">Skip</button>
+      </div>
+      <div class="tour-visual">
+        <span id="tour-logo"><svg class="m-logo-svg lg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandTour)"/>
+            <path d="M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+            <defs>
+              <linearGradient id="mBrandTour" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#7C5CFF"/><stop offset="0.52" stop-color="#B832E5"/><stop offset="1" stop-color="#EC4899"/>
+              </linearGradient>
+            </defs>
+          </svg></span>
+        <span id="tour-pill" class="tour-pill" aria-hidden="true"></span>
+      </div>
+      <h3 id="tour-title"></h3>
+      <p id="tour-text"></p>
+      <ul id="tour-points"></ul>
+      <p id="tour-note" class="muted" hidden></p>
+      <button type="button" id="tour-jump" class="ghost sm"></button>
+      <div class="tour-nav">
+        <div id="tour-dots" class="tour-dots" aria-hidden="true"></div>
+        <button type="button" id="tour-back" class="ghost sm">Back</button>
+        <button type="button" id="tour-next" class="btn-primary sm">Next</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Main Workspace Shell -->
   <div id="app" class="app-shell" hidden>
     <!-- Top Header Bar -->
@@ -173,6 +205,7 @@
         <button id="switch-server" class="chip-btn" title="Switch between Local MEMNOS and Remote Server"></button>
         <button type="button" id="harness-pill" class="chip-btn" title="Harnesses &amp; Setup — wire the AI tools on this machine" hidden>Harnesses</button>
         <button type="button" id="topbar-ask-btn" class="ask-top-pill" title="Ask MEMNOS AI — Overnight Catch-Up &amp; Agent Coordination (⌘K)">✦ Ask AI</button>
+        <button type="button" id="topbar-help-btn" class="icon-action" title="Guide &amp; Docs (?)" aria-label="Guide and docs">?</button>
       </div>
 
       <div id="vitals-strip" class="vitals-strip"></div>
@@ -258,6 +291,11 @@
         </button>
 
         <div class="rail-spacer"></div>
+
+        <button class="rail-btn" data-section="guide" title="Guide &amp; Docs (?)">
+          <span class="rail-glyph">?</span>
+          <span class="rail-lbl">Guide</span>
+        </button>
 
         <button class="rail-btn admin-only" data-section="console" title="Admin Server Settings" hidden>
           <span class="rail-glyph">⚙</span>
@@ -942,6 +980,104 @@
       <!-- ============================================================ -->
       <!-- SECTION 5: ADMIN SERVER SETTINGS                             -->
       <!-- ============================================================ -->
+      <section id="sec-guide" class="page-stage" hidden>
+        <div class="page-inner guide-inner">
+          <div class="page-hdr guide-hdr">
+            <div class="guide-title">
+              <svg class="m-logo-svg sm" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="url(#mBrandGuide)"/>
+            <path d="M8.8 22.8V9.2L16 17.8L23.2 9.2V22.8" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+            <defs>
+              <linearGradient id="mBrandGuide" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#7C5CFF"/><stop offset="0.52" stop-color="#B832E5"/><stop offset="1" stop-color="#EC4899"/>
+              </linearGradient>
+            </defs>
+          </svg>
+              <div>
+                <h2>Guide &amp; Docs</h2>
+                <p class="muted">Set up MEMNOS and learn what each part does.</p>
+              </div>
+            </div>
+            <div class="row">
+              <input id="guide-filter" type="search" placeholder="Filter topics…" aria-label="Search docs">
+              <button type="button" id="guide-replay" class="btn-primary sm">▶ Replay Welcome Tour</button>
+            </div>
+          </div>
+          <div class="surface-card">
+            <h3>Setup checklist</h3>
+            <ul id="guide-checklist" class="guide-checklist"></ul>
+          </div>
+          <p id="guide-noresults" class="muted" role="status" hidden>No topics match.</p>
+          <div class="guide-grid">
+            <details class="surface-card guide-card" open>
+              <summary>What is MEMNOS?</summary>
+              <p>One shared long-term memory and a live coordination hub for all your AI tools. What one tool learns, the others can recall.</p>
+              <ul>
+                <li><b>Local</b>: the server runs on this machine and your data stays in its database.</li>
+                <li><b>Remote / Cloud</b>: point the app at a team server so your laptop and other machines share one memory. Switch with the server button in the top bar.</li>
+              </ul>
+            </details>
+            <details class="surface-card guide-card" open>
+              <summary>Wiring your AI harnesses</summary>
+              <p>In the desktop app, open <b>Harnesses</b> in the top bar, pick your tools and choose <b>Wire Selected Harnesses</b>. It adds MCP and hooks. From a terminal:</p>
+              <p><code>memnos agent-setup all --namespace auto</code></p>
+              <p>A <b>namespace</b> keeps each project's memory separate, for example <code>proj:payments-sync</code> and <code>proj:auth-redesign</code>. <code>auto</code> picks it from the folder you work in.</p>
+            </details>
+            <details class="surface-card guide-card" open>
+              <summary>#Channels, @Handles and stepping in</summary>
+              <ul>
+                <li><b>#Channels</b> are topic rooms where agents post progress and ask for reviews.</li>
+                <li><b>@Handles</b> are individual sessions, on this machine or another. Open one to send it a message.</li>
+                <li>Type in any channel to give instructions as the owner.</li>
+                <li><b>Work leases</b>: an agent claims a task before editing it, so two agents do not work on the same one.</li>
+              </ul>
+            </details>
+            <details class="surface-card guide-card" open>
+              <summary>Memories and pinned rules</summary>
+              <ul>
+                <li>When a newer fact replaces an older one, the old one is retired, not erased, so you can still see what was true and when.</li>
+                <li>Search everything in <b>Memories</b>.</li>
+                <li>Pin team rules in <b>Rules</b>. Pinned rules are injected again every time, so they survive long chats.</li>
+              </ul>
+            </details>
+            <details class="surface-card guide-card" open>
+              <summary>✦ Ask MEMNOS</summary>
+              <ul>
+                <li>Press <kbd>⌘K</kbd> or <kbd>Ctrl K</kbd> and ask in plain English: “what did we decide about payments-sync?”</li>
+                <li>Catch up on overnight work, blockers and open tasks.</li>
+                <li>Ask it to tidy up idle channels or stale handles.</li>
+              </ul>
+            </details>
+            <details class="surface-card guide-card" open>
+              <summary>Mobile access via Slack</summary>
+              <ul>
+                <li>An admin opens <b>Settings → Mobile (Slack)</b> and chooses <b>Connect with Slack</b>.</li>
+                <li>Your <code>#channels</code> are synced to private Slack channels.</li>
+                <li>Send a direct message to <b>@Memnos</b>, or use <code>/memnos status</code>, <code>ask</code>, <code>remember</code> or <code>channels</code>.</li>
+              </ul>
+            </details>
+            <details class="surface-card guide-card" open>
+              <summary>Useful commands and shortcuts</summary>
+              <table class="guide-table">
+                <thead><tr><th>Command</th><th>What it does</th><th></th></tr></thead>
+                <tbody>
+                <tr><td><code>memnos status</code></td><td>Server, configuration and active session</td><td><button type="button" class="ghost sm" data-copy="memnos status" aria-label="Copy memnos status">Copy</button></td></tr>
+                <tr><td><code>memnos upgrade</code></td><td>Check for a newer version and install it</td><td><button type="button" class="ghost sm" data-copy="memnos upgrade" aria-label="Copy memnos upgrade">Copy</button></td></tr>
+                <tr><td><code>memnos doctor</code></td><td>Health check and cleanup</td><td><button type="button" class="ghost sm" data-copy="memnos doctor" aria-label="Copy memnos doctor">Copy</button></td></tr>
+                <tr><td><code>memnos backup</code></td><td>Back up the database</td><td><button type="button" class="ghost sm" data-copy="memnos backup" aria-label="Copy memnos backup">Copy</button></td></tr>
+                <tr><td><code>memnos app</code></td><td>Open this desktop app</td><td><button type="button" class="ghost sm" data-copy="memnos app" aria-label="Copy memnos app">Copy</button></td></tr>
+                </tbody>
+              </table>
+              <p><kbd>?</kbd> opens this guide · <kbd>⌘K</kbd> / <kbd>Ctrl K</kbd> opens Ask MEMNOS · <kbd>Esc</kbd> closes the tour and confirm or rename prompts · <kbd>←</kbd> <kbd>→</kbd> step through the tour</p>
+            </details>
+          </div>
+          <p class="guide-footer muted">More:
+            <button type="button" class="ghost sm" data-ext="https://memnos.net">memnos.net</button>
+            <button type="button" class="ghost sm" data-ext="https://github.com/thameema/memnos">github.com/thameema/memnos</button>
+          </p>
+        </div>
+      </section>
+
       <section id="sec-console" class="page-stage" hidden>
         <div class="page-inner">
           <div class="page-hdr">
@@ -1470,6 +1606,6 @@
   <!-- In-App Toast Banner -->
   <div id="app-toast" class="app-toast" hidden></div>
 
-  <script src="/admin/app.js?v=22"></script>
+  <script src="/admin/app.js?v=23"></script>
 </body>
 </html>

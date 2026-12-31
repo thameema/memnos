@@ -231,7 +231,11 @@ function saveDesktopPrefs(url, token) {
   desktopIpc("save_desktop_prefs", prefs).catch((e) => console.warn("saving server choice failed", e));
 }
 
+let lastHarnessScan = null;
+
 function renderHarnesses(scan) {
+  lastHarnessScan = scan;
+  renderGuideChecklist();
   const found = scan.harnesses.filter((h) => h.installed);
   const wired = found.filter((h) => h.wired).length;
   const pill = $("#harness-pill");
@@ -587,6 +591,7 @@ function disconnectToLogin(errMsg = "") {
   localStorage.removeItem("memnos_admin_token");
   $("#app").hidden = true;
   $("#server-modal").hidden = true;
+  $("#tour-modal").hidden = true;
   $("#login").hidden = false;
   const cur = serverBase();
   $("#server-url").value = cur;
@@ -608,6 +613,7 @@ async function connectWorkspace(tokenVal, urlVal) {
     saveDesktopPrefs(serverBase(), tok());
     loadInitialActivity();
     startRealtime();
+    maybeAutoTour();
   } catch (e) {
     localStorage.removeItem("memnos_admin_token");
     $("#app").hidden = true;
@@ -1154,7 +1160,7 @@ function switchSection(sec) {
   }
   activeSection = sec;
   $$(".rail-btn").forEach(b => b.classList.toggle("active", b.dataset.section === sec));
-  ["ask", "channels", "handles", "namespaces", "live", "memories", "constraints", "telemetry", "doctor", "console"].forEach(k => {
+  ["ask", "channels", "handles", "namespaces", "live", "memories", "constraints", "telemetry", "doctor", "guide", "console"].forEach(k => {
     const el = $("#sec-" + k);
     if (el) el.hidden = (k !== sec);
   });
@@ -1184,6 +1190,8 @@ function switchSection(sec) {
     renderTelemetry();
   } else if (sec === "doctor") {
     loadDoctorScan();
+  } else if (sec === "guide") {
+    renderGuideChecklist();
   } else if (sec === "console") {
     const activeTab = $("#console-tabs button.active")?.dataset.ctab || "access";
     switchConsoleTab(activeTab);
@@ -1315,7 +1323,7 @@ async function refreshOverview(pickDefaults = false) {
   if (!data.is_admin && activeSection === "console") {
     switchSection("channels");
   }
-  ["ask", "channels", "handles", "namespaces", "live", "memories", "constraints", "telemetry", "doctor", "console"].forEach(k => {
+  ["ask", "channels", "handles", "namespaces", "live", "memories", "constraints", "telemetry", "doctor", "guide", "console"].forEach(k => {
     const el = $("#sec-" + k);
     if (el) el.hidden = (k !== activeSection);
   });
@@ -1420,6 +1428,7 @@ async function refreshOverview(pickDefaults = false) {
     loadNamespaceDetail(selectedNamespace, false);
   }
   if (activeSection === "telemetry") renderTelemetry();
+  renderGuideChecklist();
 }
 
 $("#ws-ns-filter").onchange = () => refreshOverview(true);
@@ -4535,7 +4544,7 @@ async function slackRun(btn, fn) {
   btn.disabled = false;
 }
 
-async function openSlackUrl(url) {
+async function openExternalUrl(url) {
   if (IPC) await desktopIpc("open_external_url", { url });
   else window.open(url, "_blank", "noopener");
 }
@@ -4612,17 +4621,17 @@ $("#slack-connect").addEventListener("click", (ev) => slackRun(ev.currentTarget,
   renderSlackStatus(slackUi.status);
   pollSlackPair(slackUi.pair);
   if (popup) popup.location = res.authorize_url;
-  else await openSlackUrl(res.authorize_url);
+  else await openExternalUrl(res.authorize_url);
 }));
 $("#slack-pair-link").addEventListener("click", (ev) => {
   ev.preventDefault();
-  if (slackUi.pair) openSlackUrl(slackUi.pair.url).catch(e => slackShowError(e.message));
+  if (slackUi.pair) openExternalUrl(slackUi.pair.url).catch(e => slackShowError(e.message));
 });
 $("#slack-cancel").addEventListener("click", (ev) => slackRun(ev.currentTarget, async () => {
   endSlackPair();
   await wapi("POST", "slack/oauth/cancel", {});
 }));
-$("#slack-open").addEventListener("click", (ev) => slackRun(ev.currentTarget, () => openSlackUrl(slackUi.status.manifest_url)));
+$("#slack-open").addEventListener("click", (ev) => slackRun(ev.currentTarget, () => openExternalUrl(slackUi.status.manifest_url)));
 $("#slack-copy").addEventListener("click", async () => {
   const ok = await copyTextSafe(slackUi.status?.manifest_url || "");
   showToast(ok ? "Link copied" : "Could not copy the link", !ok);
@@ -5352,6 +5361,171 @@ document.addEventListener("keydown", (e) => {
       setTimeout(() => $("#ask-input")?.focus(), 40);
     }
   }
+});
+
+// ---- Welcome tour and Guide & Docs ----
+const TOUR_KEY = "memnos_tour_seen_v1";
+// Static copy only: nothing from the server or the user goes into the tour.
+const TOUR_STEPS = [
+  { pill: "Shared memory", title: "Welcome to MEMNOS", go: "guide", cta: "Open Guide & Docs →",
+    text: "MEMNOS is one long-term memory and live coordination hub shared by all your AI tools. It runs on this machine or on a remote server.",
+    points: ["Claude Code, Codex, Gemini CLI, Cursor and local models", "What one tool learns, the others can recall"] },
+  { pill: "⚙ Harnesses", title: "Connect your AI tools in 1 click", go: "harnesses", cta: "Open Harnesses →",
+    text: "The Harnesses button in the top bar finds the coding tools installed here and wires MCP and hooks for them.",
+    points: ["Installed tools are detected for you", "Every wired tool shares memory immediately"] },
+  { pill: "# @", title: "Live #Channels and @Handles", go: "channels", cta: "Explore #Channels →",
+    text: "#Channels are topic rooms where agents post progress. @Handles are their live sessions, on your laptop or remote machines.",
+    points: ["Jump into any channel as the owner", "Message one session directly"] },
+  { pill: "✦ Ask", title: "Memories, Rules and ✦ Ask MEMNOS", go: "ask", cta: "Try Ask MEMNOS →",
+    text: "MEMNOS keeps facts current by retiring outdated decisions. Browse memories, pin team rules, or just ask.",
+    points: ["Instant catch-up briefings", "Pinned rules survive long chats"] },
+  { pill: "📱 Slack", title: "Take MEMNOS on your phone", go: "slack", cta: "Set Up Slack →",
+    text: "Settings → Mobile (Slack) has 1-click Connect with Slack, which creates private Slack channels for your #channels.",
+    points: ["Follow agents from your phone", "Reply to them from Slack"] },
+];
+let tourStep = 0;
+let tourReturnFocus = null;
+
+function renderTour() {
+  const s = TOUR_STEPS[tourStep];
+  const last = tourStep === TOUR_STEPS.length - 1;
+  let note = "";
+  if (s.go === "harnesses" && !IPC) note = "In a browser, run: memnos agent-setup all --namespace auto";
+  if (s.go === "slack" && !wsData?.is_admin) note = "Setting up Slack needs an admin. Ask your server admin to connect it.";
+  $("#tour-step").textContent = `${tourStep + 1} of ${TOUR_STEPS.length}`;
+  $("#tour-logo").hidden = tourStep !== 0;
+  $("#tour-pill").textContent = s.pill;
+  $("#tour-title").textContent = s.title;
+  $("#tour-text").textContent = s.text;
+  $("#tour-points").innerHTML = s.points.map(p => `<li>${esc(p)}</li>`).join("");
+  $("#tour-note").textContent = note;
+  $("#tour-note").hidden = !note;
+  $("#tour-jump").textContent = s.cta;
+  $("#tour-jump").hidden = !!note;
+  $("#tour-dots").innerHTML = TOUR_STEPS.map((_, i) => `<i class="${i === tourStep ? "on" : ""}"></i>`).join("");
+  $("#tour-back").disabled = tourStep === 0;
+  $("#tour-next").textContent = last ? "Get Started" : "Next";
+}
+
+function openTour() {
+  tourStep = 0;
+  tourReturnFocus = document.activeElement;
+  localStorage.setItem(TOUR_KEY, "1");
+  // The Linux app serves a new port (so a new localStorage) each launch; cookies ignore the port.
+  document.cookie = `${TOUR_KEY}=1; max-age=31536000; path=/; SameSite=Strict`;
+  renderTour();
+  $("#tour-modal").hidden = false;
+  $("#tour-next").focus();
+}
+
+function closeTour() {
+  $("#tour-modal").hidden = true;
+  tourReturnFocus?.focus?.();
+}
+
+function moveTour(delta) {
+  tourStep = Math.min(TOUR_STEPS.length - 1, Math.max(0, tourStep + delta));
+  renderTour();
+  // Back is disabled on step 1 and the jump button can be hidden: never leave focus outside.
+  if (!$("#tour-modal").contains(document.activeElement) || document.activeElement.disabled) $("#tour-next").focus();
+}
+
+function maybeAutoTour() {
+  if (localStorage.getItem(TOUR_KEY) === "1" || document.cookie.includes(`${TOUR_KEY}=1`) || $("#app").hidden || $(".modal-backdrop:not([hidden])")) return;
+  openTour();
+}
+
+function guideGo(target) {
+  if (target === "server") return openServerModal();
+  if (target === "harnesses") return IPC ? $("#harness-pill").click() : switchSection("guide");
+  if (target === "slack") {
+    if (!wsData?.is_admin) return;
+    switchConsoleTab("slack"); // selected first, so entering Settings loads this tab only
+    return switchSection("console");
+  }
+  switchSection(target);
+  if (target === "ask") setTimeout(() => $("#ask-input")?.focus(), 40);
+}
+
+function guideChecklistItems() {
+  const v = wsData?.vitals || {};
+  const channels = (wsData?.channels || []).filter(isChannelActive).length;
+  const online = (wsData?.sessions || []).filter(s => s.alive && !s.namespace.startsWith("test:")).length;
+  const found = (lastHarnessScan?.harnesses || []).filter(h => h.installed);
+  const wired = found.filter(h => h.wired).length;
+  const slack = slackUi.status;
+  const where = isLoopbackUrl(serverBase()) ? "Local" : "Remote";
+  return [
+    { done: !!wsData, title: "Server connected", go: "server", cta: "Server",
+      detail: `${where} server ${serverBase()}${serverVerState.version ? " · " + fmtVerTag(serverVerState.version) : ""}` },
+    { done: wired > 0, title: "AI tools wired", go: IPC ? "harnesses" : "", cta: "Harnesses",
+      detail: !IPC ? "Run: memnos agent-setup all --namespace auto"
+        : lastHarnessScan ? `${wired} of ${found.length} installed tools wired` : "Checking installed tools…" },
+    { done: (v.total_facts || 0) + (v.total_turns || 0) > 0, title: "First memories stored", go: "memories", cta: "Memories",
+      detail: `${(v.total_facts || 0).toLocaleString()} facts in the current scope`, go2: "ask", cta2: "✦ Ask" },
+    { done: channels + online > 0, title: "Active #Channels or @Handles", go: "channels", cta: "#Channels",
+      detail: `${channels} active channels · ${online} handles online` },
+    { done: !!slack?.connected, title: "Mobile (Slack) bridge", go: wsData?.is_admin ? "slack" : "", cta: "Set up",
+      detail: !wsData?.is_admin ? "Ask your server admin to connect Slack."
+        : slack ? (slack.connected ? `Connected to ${slack.team_name || "Slack"}` : "Not connected") : "Open Settings to check or connect." },
+  ];
+}
+
+function renderGuideChecklist() {
+  if (activeSection !== "guide") return;
+  const btn = (go, cta) => go ? `<button type="button" class="ghost sm" data-go="${esc(go)}">${esc(cta)}</button>` : "";
+  const html = guideChecklistItems().map(i =>
+    `<li><span class="pill ${i.done ? "ok" : "warn"}">${i.done ? "✓ Done" : "To do"}</span>` +
+    `<span class="guide-step"><b>${esc(i.title)}</b><br><span class="muted">${esc(i.detail)}</span></span>` +
+    btn(i.go, i.cta) + btn(i.go2, i.cta2) + `</li>`).join("");
+  setHtmlBySig($("#guide-checklist"), html, html);
+}
+
+function filterGuide() {
+  const q = $("#guide-filter").value.trim().toLowerCase();
+  let shown = 0;
+  $$(".guide-card").forEach(card => {
+    const hit = !q || card.textContent.toLowerCase().includes(q);
+    card.hidden = !hit;
+    if (hit) shown++;
+    if (hit && q) card.open = true;
+  });
+  $("#guide-noresults").hidden = shown > 0;
+}
+
+$("#guide-filter").oninput = filterGuide;
+$("#guide-replay").onclick = openTour;
+$("#topbar-help-btn").onclick = () => switchSection("guide");
+$("#sec-guide").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.go) guideGo(b.dataset.go);
+  if (b.dataset.copy) copyTextSafe(b.dataset.copy).then(ok => showToast(ok ? "Copied" : "Copy failed", !ok));
+  if (b.dataset.ext) openExternalUrl(b.dataset.ext).catch(err => showToast(err.message, true));
+});
+$("#tour-skip").onclick = closeTour;
+$("#tour-back").onclick = () => moveTour(-1);
+$("#tour-next").onclick = () => (tourStep === TOUR_STEPS.length - 1 ? closeTour() : moveTour(1));
+$("#tour-jump").onclick = () => { const go = TOUR_STEPS[tourStep].go; closeTour(); guideGo(go); };
+
+document.addEventListener("keydown", (e) => {
+  if (!$("#tour-modal").hidden) {
+    if (e.key === "Escape") { e.preventDefault(); closeTour(); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); moveTour(1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); moveTour(-1); }
+    else if (e.key === "Tab") {
+      const items = $$("#tour-modal button").filter(b => !b.disabled && !b.hidden);
+      const i = items.indexOf(document.activeElement);
+      e.preventDefault();
+      items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
+    }
+    return;
+  }
+  if (e.key !== "?" || e.metaKey || e.ctrlKey || e.altKey || $("#app").hidden) return;
+  if (e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+  if ($(".modal-backdrop:not([hidden])")) return;
+  e.preventDefault();
+  switchSection("guide");
 });
 
 // ---- Boot ----

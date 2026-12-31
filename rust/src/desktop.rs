@@ -465,8 +465,19 @@ pub fn desktop_ipc(action: &str, payload: &Value) -> Value {
     out.unwrap_or_else(|e| json!({ "error": e }))
 }
 
-/// Only Slack's own site and the Slack relay's sign-in page, and only URL characters: the
-/// value comes from the web view. `relay` is an explicitly configured self-hosted relay.
+/// The project's site and repository. The path is checked after parsing, so dot segments
+/// (`..`, `%2e%2e`) cannot climb out of the repository.
+fn project_url(url: &str) -> bool {
+    let under = |base: &str| url.strip_prefix(base).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    under("https://memnos.net")
+        || (under("https://github.com/thameema/memnos")
+            && url::Url::parse(url).is_ok_and(|u| {
+                u.path() == "/thameema/memnos" || u.path().starts_with("/thameema/memnos/")
+            }))
+}
+
+/// Only Slack's own site, the Slack relay's sign-in page and the project's pages, and only URL
+/// characters: the value comes from the web view. `relay` is an explicitly configured self-hosted relay.
 fn allowed_external_url(url: &str, relay: Option<&str>) -> bool {
     let own = relay.and_then(|r| url::Url::parse(r).ok()).filter(|r| {
         r.scheme() == "https"
@@ -476,7 +487,8 @@ fn allowed_external_url(url: &str, relay: Option<&str>) -> bool {
     // The configured prefix is trusted as is (an IPv6 host has brackets); the rest is checked.
     let rest = own.as_deref().and_then(|p| url.strip_prefix(p));
     url.len() <= 8000
-        && (url.starts_with("https://api.slack.com/")
+        && (project_url(url)
+            || url.starts_with("https://api.slack.com/")
             || url.starts_with(&format!("{}/oauth/start?", crate::slack::DEFAULT_RELAY_URL))
             || rest.is_some())
         && rest.unwrap_or(url).bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#=&%+".contains(&b))
@@ -1497,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn external_urls_are_slack_only() {
+    fn external_urls_are_allowlisted() {
         use super::allowed_external_url;
         assert!(allowed_external_url(&crate::slack::render_slack_manifest_url(), None));
         assert!(allowed_external_url("https://relay.memnos.net/oauth/start?state=ab12", None));
@@ -1523,6 +1535,31 @@ mod tests {
             "https://relay.memnos.net.evil.example/oauth/start?state=ab",
             "https://relay.memnos.net/oauth/start?state=$(id)",
             "https://evil.example/oauth/start?state=ab",
+        ] {
+            assert!(!allowed_external_url(bad, None), "{bad}");
+        }
+        for good in [
+            "https://memnos.net",
+            "https://memnos.net/",
+            "https://memnos.net/docs?x=1#y",
+            "https://github.com/thameema/memnos",
+            "https://github.com/thameema/memnos/blob/master/README.md",
+        ] {
+            assert!(allowed_external_url(good, None), "{good}");
+        }
+        for bad in [
+            "https://memnos.net.evil.com/",
+            "https://memnos.network/",
+            "https://memnos.net@evil.com/",
+            "https://memnos.net:8443/",
+            "http://memnos.net/",
+            "https://memnos.net/a b",
+            "https://memnos.net/$(id)",
+            "https://github.com/other/repo",
+            "https://github.com/thameema/memnos-evil",
+            "https://github.com/thameema/memnos/../../other/repo",
+            "https://github.com/thameema/memnos/%2e%2e/%2E%2E/other/repo",
+            "https://github.com.evil.com/thameema/memnos",
         ] {
             assert!(!allowed_external_url(bad, None), "{bad}");
         }
