@@ -4385,7 +4385,8 @@ async function loadSettings() {
 
 // ---- Settings → Mobile (Slack) ----
 // `edits`: what the user changed and has not saved, so a late workspace load keeps it.
-const slackNoEdits = () => ({ picks: new Map(), manual: false, ns: false });
+// `picks`: explicit ticks/unticks. `shown`: the IDs last written to the manual field.
+const slackNoEdits = () => ({ picks: new Map(), shown: [], ns: false });
 let slackUi = { status: null, workspace: null, map: {}, edits: slackNoEdits() };
 
 const slackManualIds = () => $("#slack-manual").value.split(",").map(v => v.trim().toUpperCase()).filter(Boolean);
@@ -4421,14 +4422,21 @@ function slackNamespaces() {
 function renderSlackForm() {
   const s = slackUi.status, w = slackUi.workspace;
   const users = w?.users || [];
-  const { picks, manual, ns } = slackUi.edits;
-  const allowed = new Set(manual ? slackManualIds() : s.allowed_user_ids);
-  if (!allowed.size && !manual && !picks.size) users.filter(u => u.is_owner).forEach(u => allowed.add(u.id));
+  const { picks, shown, ns } = slackUi.edits;
+  const typed = slackManualIds();
+  // Deleting an ID from the field revokes it, even once it has a checkbox.
+  shown.filter(id => !typed.includes(id)).forEach(id => picks.set(id, false));
+  typed.forEach(id => picks.delete(id));
+  const allowed = new Set([...s.allowed_user_ids, ...typed]);
+  if (!allowed.size && !picks.size) users.filter(u => u.is_owner).forEach(u => allowed.add(u.id));
   picks.forEach((on, id) => on ? allowed.add(id) : allowed.delete(id));
   $("#slack-users").innerHTML = users.map(u =>
     `<label class="chk"><input type="checkbox" value="${esc(u.id)}" ${allowed.has(u.id) ? "checked" : ""}> ${esc(u.real_name)} <span class="muted">@${esc(u.name)}</span></label>`
   ).join("") || `<span class="muted">Verify your tokens to list workspace members.</span>`;
-  if (!manual) $("#slack-manual").value = [...allowed].filter(id => !users.some(u => u.id === id)).join(", ");
+  const unlisted = [...allowed].filter(id => !users.some(u => u.id === id));
+  slackUi.edits.shown = unlisted;
+  // Rewritten only when the IDs change, so typing is left as typed.
+  if ([...unlisted].sort().join() !== [...typed].sort().join()) $("#slack-manual").value = unlisted.join(", ");
 
   const chosen = ns ? $("#slack-ns").value : s.default_namespace;
   const names = [...new Set([chosen, ...slackNamespaces()])];
@@ -4465,6 +4473,7 @@ async function loadSlack() {
     slackUi.map = { ...slackUi.status.channel_map };
     slackUi.workspace = null;
     slackUi.edits = slackNoEdits();
+    $("#slack-manual").value = "";
     renderSlackForm();
     if (slackUi.status.has_bot_token) {
       slackUi.workspace = await wapi("GET", "slack/discover", null, 60000);
@@ -4528,7 +4537,6 @@ $("#slack-tokens").addEventListener("submit", (ev) => {
   });
 });
 $("#slack-users").addEventListener("change", (ev) => slackUi.edits.picks.set(ev.target.value, ev.target.checked));
-$("#slack-manual").addEventListener("input", () => { slackUi.edits.manual = true; });
 $("#slack-ns").addEventListener("change", () => { slackUi.edits.ns = true; });
 $("#slack-map-add").addEventListener("click", () => {
   const from = $("#slack-map-from").value, to = $("#slack-map-to").value;

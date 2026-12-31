@@ -527,6 +527,13 @@ impl SlackBridgeHandle {
         *task = Some((tx, join));
     }
 
+    /// Server exit: cancels an in-flight `configure` and waits out any other admin action.
+    pub async fn shutdown(&self) {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        let _admin = self.admin.lock().await;
+        self.stop().await;
+    }
+
     pub async fn stop(&self) {
         let mut task = self.task.lock().await;
         stop_task(task.take()).await;

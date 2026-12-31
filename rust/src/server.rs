@@ -6726,7 +6726,7 @@ pub async fn run_server_opts(
                 }
             }
             // Stopped while requests are still served, so it can unregister its session.
-            slack_state.slack.stop().await;
+            slack_state.slack.shutdown().await;
             // Notify all active `/wake/stream` SSE subscribers to reconnect cleanly
             let _ = shutdown_tx.send(true);
         })
